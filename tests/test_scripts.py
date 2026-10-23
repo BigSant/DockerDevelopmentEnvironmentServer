@@ -505,6 +505,14 @@ class AddProjectTargetTest(ScriptTest):
         self.assertIn(f"would write {build_root}/target.prod.env:", remote.stdout)
         self.assertIn("DEPLOY_CONTEXT=setup-alpha_tracker-prod\n    DEPLOY_SSH=deploy@shop.example\n"
                       "    DEPLOY_PATH=/home/deploy/shop", remote.stdout)
+        demo = self.run_script("add-project", "--target", "local", "--check", "--target", "demo=ssh://deploy@demo.example/home/deploy/demo",
+                              "git@bitbucket.org:example-team/alpha_tracker.git")
+        self.assertEqual(demo.returncode, 0, demo.stdout + demo.stderr)
+        self.assertIn(f"would write {build_root}/target.demo.env:", demo.stdout)
+        self.assertIn("DEPLOY_CONTEXT=setup-alpha_tracker-demo\n", demo.stdout)
+        reserved = self.run_script("add-project", "--check", "--target", "test=local", "git@bitbucket.org:example-team/alpha_tracker.git")
+        self.assertEqual(reserved.returncode, 64)
+        self.assertIn("test is not a deploy environment", reserved.stderr)
         bad = self.run_script("add-project", "--target", "local", "--check", "--target", "ftp://x/y", "git@bitbucket.org:example-team/alpha_tracker.git")
         self.assertEqual(bad.returncode, 64)
         self.assertIn("expected local, local:/PATH or ssh://USER@HOST/ABSOLUTE/PATH", bad.stderr)
