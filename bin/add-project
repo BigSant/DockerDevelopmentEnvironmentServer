@@ -33,7 +33,7 @@ Usage: sudo $0 [--check] [--shared-key] [--monorepo] [--target [ENV=]local|ssh:/
        sudo $0 [--check] --remove-target ENV --name NAME|NAME
   NAME          directory under $ROOT/projects; defaults to the repository slug of ENV_REPO_URL,
                  which is what pipelines use (BITBUCKET_REPO_SLUG; on GitHub the repository name in
-                 lower case) — give it only to deviate, or when the slug is no NAME (demo.example: --name demo)
+                 lower case) — give it only to deviate, or when the slug is no NAME (gamma.example: --name gamma)
   --name NAME    the same as NAME in front of the URL
   ENV_REPO_URL   git URL of the environment repository (cloned into app/)
   CODE_REPO_URL  git URL of a separate code repository (cloned into app/public/); omit when the

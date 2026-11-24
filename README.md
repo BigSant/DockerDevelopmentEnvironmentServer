@@ -186,11 +186,11 @@ and change nothing. Run them with `--check` first.
 4. **Project:**
 
    ```bash
-   sudo bin/add-project --target local git@ssh.bitbucket.org:example-team/alpha_tracker.git
+   sudo bin/add-project --target local git@ssh.bitbucket.org:example-team/alpha_shop.git
    sudo bin/add-project --target prod=ssh://deploy@shop.example/home/deploy/shop git@ssh.bitbucket.org:example-team/beta_docker.git git@ssh.bitbucket.org:example-team/beta.git
    ```
 
-   The build directory is named after the repo (`/srv/setup-server/projects/alpha_tracker`), so
+   The build directory is named after the repo (`/srv/setup-server/projects/alpha_shop`), so
    the pipeline finds it by itself: `BUILD_ROOT=${BUILD_ROOT:-$SETUP_SERVER_ROOT/projects/$BITBUCKET_REPO_SLUG}`
    (`SETUP_SERVER_ROOT` is passed by the runner service, `BITBUCKET_REPO_SLUG` – by Bitbucket). The repository
    variable `BUILD_ROOT` is needed only when another name is given (`add-project NAME URL`). Put the passwords
@@ -206,7 +206,7 @@ and change nothing. Run them with `--check` first.
    rejects such an example):
 
    ```bash
-   sudo bin/add-project --target local git@ssh.bitbucket.org:example-team/alpha_tracker.git   # this server
+   sudo bin/add-project --target local git@ssh.bitbucket.org:example-team/alpha_shop.git   # this server
    sudo bin/add-project --target prod=ssh://deploy@shop.example/home/deploy/shop git@ssh.bitbucket.org:example-team/beta_docker.git
    ```
 
@@ -259,24 +259,24 @@ and change nothing. Run them with `--check` first.
    Under another name – the Actions variable `BUILD_ROOT`. Passwords – GitHub environment secrets. The job must have
    `runs-on: [self-hosted, linux, setup.build]`. `unset DOCKER_HOST` is not needed: GitHub does not set it.
 
-   **A repo name with a dot** (`demo.example`) is not a valid NAME (only `a-z`, `0-9`, `_`, `-`): the script stops and
-   suggests a name. Give it as `--name demo` (or `demo` before the URL). The build directory then does not match the repo
-   name: the workflow writes it itself (`${SETUP_SERVER_ROOT}/projects/demo`) or gets it through the Actions variable `BUILD_ROOT`.
+   **A repo name with a dot** (`gamma.example`) is not a valid NAME (only `a-z`, `0-9`, `_`, `-`): the script stops and
+   suggests a name. Give it as `--name gamma` (or `gamma` before the URL). The build directory then does not match the repo
+   name: the workflow writes it itself (`${SETUP_SERVER_ROOT}/projects/gamma`) or gets it through the Actions variable `BUILD_ROOT`.
 
    **A monorepo GitHub project** – one repo containing both the DDE environment `app/` and the code `app/public/` (e.g.
-   `BigSant/demo.example`). On this server (`SETUP_SERVER_ROOT=/home/user/Projects/runtime/setup-server`, account
+   `example-team/gamma.example`). On this server (`SETUP_SERVER_ROOT=/home/user/Projects/runtime/setup-server`, account
    `tomas`):
 
    ```bash
    sudo SETUP_SERVER_ROOT=/home/user/Projects/runtime/setup-server SETUP_SERVER_USER=tomas \
        bin/add-project --check --monorepo \
-       --target stage=local:/home/user/Projects/runtime/demo/stage \
-       --target prod=local:/home/user/Projects/runtime/demo/prod \
-       --name demo git@github.com:BigSant/demo.example.git
+       --target stage=local:/home/user/Projects/runtime/gamma/stage \
+       --target prod=local:/home/user/Projects/runtime/gamma/prod \
+       --name gamma git@github.com:example-team/gamma.example.git
    # then the same without --check: the first time it stops at the deploy key (see above), after adding it – once more
    ```
 
-   - `--monorepo` clones the repo **as the build directory** (`projects/demo/`), not into `app/` (otherwise it would be `app/app/`).
+   - `--monorepo` clones the repo **as the build directory** (`projects/gamma/`), not into `app/` (otherwise it would be `app/app/`).
      The repo must have `app/Makefile`; any other repo is rejected and nothing is left behind. No code repo URL is given – the code is already in
      `app/public/`. `--check` shows the clone and the targets without changing anything.
    - **The target – its own `local:/PATH` (or `ssh://`) for each environment.** `local` (the build directory itself) is
@@ -298,22 +298,22 @@ and change nothing. Run them with `--check` first.
      accepted without `--monorepo`.
    - Then in the project: `app/env/stage.env.example`, `app/env/prod.env.example` (without `DEPLOY_*`), GitHub environments
      `staging`/`production` with secrets and a runner for this repo (`bin/install-runner --provider github`, scope
-     `bigsant.demo.example`). Backups, metrics, the overview and `remove-project` read a monorepo build directory like any
+     `example-team.gamma.example`). Backups, metrics, the overview and `remove-project` read a monorepo build directory like any
      other (the environment – `app/`).
 
-   **AI OS deployments** (AI OS `docs/development-delivery-contract.md`) go only through GitHub: AI OS runs the project's
+   **example-app deployments** (example-app's `docs/development-delivery-contract.md`) go only through GitHub: example-app runs the project's
    `deploy.yml` (`workflow_dispatch` with `operation` `deploy|status`, `environment` `stage|prod`, `sha`, `attempt_id`,
-   `request_id`, `expected_live`, `health_paths`; name `zetaos <operation> <environment> <request_id>`), the job on this
+   `request_id`, `expected_live`, `health_paths`; name `example-app <operation> <environment> <request_id>`), the job on this
    server's runner runs `make -C <build directory>/app pipeline-deploy`, and returns the status as the artifact
-   `zetaos-<request_id>` (`dde-deploy-status/v1`, setup's `make deploy-status`). Server OPS gives it only the build
-   directory, the targets and the runner; AI OS gets no server, SSH or Docker access.
+   `example-app-<request_id>` (`dde-deploy-status/v1`, setup's `make deploy-status`). Server OPS gives it only the build
+   directory, the targets and the runner; example-app gets no server, SSH or Docker access.
 
 5. **Removing a project:**
 
    ```bash
    ls /srv/setup-server/projects/
-   sudo bin/remove-project --check alpha_tracker    # shows the size, backups, deploy history
-   sudo bin/remove-project alpha_tracker
+   sudo bin/remove-project --check alpha_shop    # shows the size, backups, deploy history
+   sudo bin/remove-project alpha_shop
    ```
 
    If the directory holds DB backups or deploy history (`app/.generated` or in the older layout
@@ -336,7 +336,7 @@ and change nothing. Run them with `--check` first.
    Each series is rotated separately, rotation does not touch other files. One backup at a time is made for a project and
    environment (lock `.generated/backups/.lock-<env>`): if the nightly one is still running, the weekly or "fresh" one
    waits for it. A full backup may take up to 8 h, the others – up to 4. In a terminal (`sudo setup-server-backup --full
-   alpha_tracker prod`) a bar is shown: the bytes written, compared with the size of the previous backup of the same kind.
+   alpha_shop prod`) a bar is shown: the bytes written, compared with the size of the previous backup of the same kind.
 
    **Which projects and environments.** Every environment of `/srv/setup-server/projects/<name>` is backed up
    for which the environment repo (`app/`, in the older layout `app/docker/`) has `env/stage.env`, `env/prod.env` or
@@ -477,7 +477,7 @@ and change nothing. Run them with `--check` first.
    is younger than 30 min., that one is returned; if a backup is being made at that moment, it waits for it to finish (lock). It needs
    the installed `/usr/local/sbin/setup-server-backup` (`sudo bin/install-backups`). Every request (including rejected ones)
    is written to `/srv/setup-server/backup-pulls.log`: time, key name, address, request, result. The project
-   name is the build directory name (`projects/<name>`, e.g. `alpha_tracker`).
+   name is the build directory name (`projects/<name>`, e.g. `alpha_shop`).
 
    The backups contain real customer data (stage/prod according to the table registry): allow them only to those who need them,
    and revoke the permission (`--remove`) when it is no longer needed. The installed copy of the command is updated by `bin/update`.
@@ -492,7 +492,7 @@ and change nothing. Run them with `--check` first.
        --grant beta:prod=phpfpm-readonly --grant beta:stage=docker --check     # shows what it would change
    sudo bin/add-backup-key ~/tomas.pub --name tomas --from 10.8.0.0/24 \
        --grant beta:prod=phpfpm-readonly --grant beta:stage=docker             # writes it
-   sudo bin/add-backup-key ~/tomas.pub --name tomas --from 10.8.0.0/24 --grant alpha_tracker=full   # both environments
+   sudo bin/add-backup-key ~/tomas.pub --name tomas --from 10.8.0.0/24 --grant alpha_shop=full   # both environments
    sudo bin/add-backup-key --list          # tomas  from 10.8.0.0/24  access beta:prod=phpfpm-readonly …
    ```
 
@@ -613,7 +613,7 @@ sudo bin/tool-access --allowed-ips 198.51.100.7                 # the VPN server
 sudo bin/tool-access --name tomas --password - < password.txt    # 12+ characters, via stdin; only the hash is stored
 sudo bin/tool-access --name tomas --tools shop:prod,blog         # without :ENV – stage and prod; the list is replaced
 sudo bin/tool-access --name tomas --no-tools                     # revokes all
-sudo bin/tool-access --name tomas --full-name 'Tomas Morgis' --login tomas@other.lt  # the person; '' – none / the key name
+sudo bin/tool-access --name jane --full-name 'Jane Doe' --login jane@example.com  # the person; '' – none / the key name
 sudo bin/tool-access --apply                                     # sends all files again (e.g. after an error)
 sudo bin/tool-access --show                                      # the state as JSON, without hashes
 ```
@@ -1219,7 +1219,7 @@ sudo systemctl restart setup-server-ui    # the service reads the tokens when it
 ```
 
 ```ini
-BITBUCKET_ACCESS_TOKEN_ALPHA_TRACKER=…    # for one build directory: the name in uppercase, - replaced with _
+BITBUCKET_ACCESS_TOKEN_ALPHA_SHOP=…    # for one build directory: the name in uppercase, - replaced with _
 BITBUCKET_ACCESS_TOKEN=…                  # for all others (e.g. a workspace access token)
 ```
 
@@ -1357,10 +1357,10 @@ SETUP_PROMTOOL_IMAGE=prom/prometheus:latest python3 -m unittest discover -s test
 When the DDE files are in the monorepo's `app/` and the code in `app/public/`, do not use `add-project` to clone into an already working directory (for a server stage/prod build directory of a monorepo – `add-project --monorepo`, see "GitHub project"). Run as its owner:
 
 ```sh
-SETUP_SERVER_ROOT=/home/user/Projects/runtime/setup-server bin/register-development-project zeta-os /home/user/Projects/zeta-os
+SETUP_SERVER_ROOT=/home/user/Projects/runtime/setup-server bin/register-development-project example-app /home/user/Projects/example-app
 ```
 
-Registration creates the `projects/zeta-os/app` link and `development.json`; the code, private env files and the DB are not moved. The web overview shows the `local` containers, their logs, the DDE-format deployment history and a link to GitHub Actions; deployment metrics are read too. This grants no server SSH, DB copy or backup permissions for the `local` environment. AI OS uses its own encrypted recovery backups. CI/CD is run by this repo's separate GitHub runner (`bin/install-runner --provider github`); the deployment of a specific product is described by the product's pipeline and its DDE commands.
+Registration creates the `projects/example-app/app` link and `development.json`; the code, private env files and the DB are not moved. The web overview shows the `local` containers, their logs, the DDE-format deployment history and a link to GitHub Actions; deployment metrics are read too. This grants no server SSH, DB copy or backup permissions for the `local` environment. example-app uses its own encrypted recovery backups. CI/CD is run by this repo's separate GitHub runner (`bin/install-runner --provider github`); the deployment of a specific product is described by the product's pipeline and its DDE commands.
 
 The automatic update systemd service uses `--wait-lock`: an active DDE CI or deployment lock postpones the update until the jobs finish. A plain `bin/auto-update` without this option stays non-blocking. If a local `ExecStartPost` is used to update the installed copies, its `flock` must also wait for the lock rather than use `-n`.
 

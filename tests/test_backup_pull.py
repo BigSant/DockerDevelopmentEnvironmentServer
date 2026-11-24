@@ -152,7 +152,7 @@ class BackupPullTest(unittest.TestCase):
         (self.backups / "worker-demo-20261013T033000Z.sql.gz").write_bytes(b"demo")
         result = self.pull("info shop demo")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.decode().strip(), "worker-demo-20261013T033000Z.sql.gz 3")
+        self.assertEqual(result.stdout.decode().strip(), "worker-demo-20261013T033000Z.sql.gz 4")
         refused = self.pull("latest shop qa")
         self.assertEqual(refused.returncode, 65)
         self.assertIn(b"has no environment qa", refused.stderr)

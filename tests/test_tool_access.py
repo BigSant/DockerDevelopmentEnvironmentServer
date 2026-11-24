@@ -185,19 +185,19 @@ class ToolAccessTest(unittest.TestCase):
     def test_a_login_of_their_own_replaces_the_keys_name_in_the_user_files(self):
         self.run_as_root("--name", "tomas", "--password", "-", "--tools", "shop:prod", stdin=PASSWORD + "\n")
         self.sent.clear()
-        code, output = self.run_as_root("--name", "tomas", "--full-name", " Tomas  Morgis ", "--login", "tomas@example.lt")
+        code, output = self.run_as_root("--name", "tomas", "--full-name", " Jane  Doe ", "--login", "tomas@example.lt")
         self.assertEqual(code, 0, output)
-        self.assertIn("tomas: full name Tomas Morgis", output)
+        self.assertIn("tomas: full name Jane Doe", output)
         self.assertIn("tomas: login tomas -> tomas@example.lt", output)
         self.assertEqual(self.sent, ["shop:prod"], "the new login reaches the target at once")
         self.assertRegex(self.files("shop", "prod")["users.htpasswd"], r"^tomas@example\.lt:\$6\$[^\n]+\n$")
         shown = json.loads(self.run_as_root("--show")[1])["users"]["tomas"]
-        self.assertEqual((shown["full_name"], shown["login"]), ("Tomas Morgis", "tomas@example.lt"))
+        self.assertEqual((shown["full_name"], shown["login"]), ("Jane Doe", "tomas@example.lt"))
         status = load("server_status", ROOT / "bin/server-status").tool_access()["users"]["tomas"]
-        self.assertEqual((status["full_name"], status["login"]), ("Tomas Morgis", "tomas@example.lt"))
+        self.assertEqual((status["full_name"], status["login"]), ("Jane Doe", "tomas@example.lt"))
         # A full name alone changes no file: nothing is sent.
         self.sent.clear()
-        self.assertEqual(self.run_as_root("--name", "tomas", "--full-name", "Tomas Ž.")[0], 0)
+        self.assertEqual(self.run_as_root("--name", "tomas", "--full-name", "Jane D.")[0], 0)
         self.assertEqual(self.sent, [])
         # Empty: no full name, the key's name again.
         code, output = self.run_as_root("--name", "tomas", "--full-name", "", "--login", "")

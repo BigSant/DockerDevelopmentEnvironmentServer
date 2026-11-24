@@ -201,7 +201,7 @@ class EndpointTest(ScriptTest):
 
     def fixtures(self):
         hour = 3600
-        alpha = self.tree.project("alpha_tracker", "prod")
+        alpha = self.tree.project("alpha_shop", "prod")
         for age, size in ((2 * hour, 4096), (26 * hour, 3000), (50 * hour, 2000)):
             stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(time.time() - age))
             self.tree.backup(alpha, f"worker-prod-{stamp}Z.sql.gz", age, size)
@@ -281,11 +281,11 @@ class EndpointTest(ScriptTest):
     def test_backup_age_size_and_count_come_from_the_newest_nightly_backup(self):
         self.fixtures()
         samples = parse(self.scrape())
-        age = value(samples, "setup_worker_backup_newest_age_seconds", project="alpha_tracker", environment="prod")
+        age = value(samples, "setup_worker_backup_newest_age_seconds", project="alpha_shop", environment="prod")
         self.assertAlmostEqual(age, 7200, delta=60)
-        self.assertEqual(value(samples, "setup_worker_backup_newest_size_bytes", project="alpha_tracker",
+        self.assertEqual(value(samples, "setup_worker_backup_newest_size_bytes", project="alpha_shop",
                                environment="prod"), 4096)
-        self.assertEqual(value(samples, "setup_worker_backups", project="alpha_tracker", environment="prod"), 3)
+        self.assertEqual(value(samples, "setup_worker_backups", project="alpha_shop", environment="prod"), 3)
         # Deployed to stage from here but never backed up: no age, a zero count the alert sees.
         self.assertEqual(value(samples, "setup_worker_backups", project="beta_docker", environment="stage"), 0)
         self.assertNotIn(("setup_worker_backup_newest_age_seconds",
@@ -294,14 +294,14 @@ class EndpointTest(ScriptTest):
 
     def test_the_weekly_full_series_has_metrics_of_its_own_and_fresh_backups_count_nowhere(self):
         self.fixtures()
-        alpha = self.tree.projects / "alpha_tracker/app"
+        alpha = self.tree.projects / "alpha_shop/app"
         day = 24 * 3600
         for age, size in ((2 * day, 9000), (9 * day, 8000)):
             stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(time.time() - age))
             self.tree.backup(alpha, f"full-prod-{stamp}Z.sql.gz", age, size)
         self.tree.backup(alpha, "fresh-prod-20261013T120000Z.sql.gz", 60, 5)
         samples = parse(self.scrape())
-        labels = {"project": "alpha_tracker", "environment": "prod"}
+        labels = {"project": "alpha_shop", "environment": "prod"}
         self.assertEqual(value(samples, "setup_worker_full_backups", **labels), 2)
         self.assertEqual(value(samples, "setup_worker_full_backup_newest_size_bytes", **labels), 9000)
         self.assertAlmostEqual(value(samples, "setup_worker_full_backup_newest_age_seconds", **labels), 2 * day, delta=60)
@@ -317,7 +317,7 @@ class EndpointTest(ScriptTest):
 
     def test_the_files_series_has_metrics_of_its_own_and_counts_zero_only_where_paths_are_set(self):
         self.fixtures()
-        alpha = self.tree.projects / "alpha_tracker/app"
+        alpha = self.tree.projects / "alpha_shop/app"
         (alpha / "env/common.env").write_text('BACKUP_FILE_PATHS="modules/*/translations/"\n')
         stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(time.time() - 3600))
         self.tree.backup(alpha, f"files-prod-{stamp}Z.tar.gz", 3600, 700)
@@ -326,7 +326,7 @@ class EndpointTest(ScriptTest):
         (beta / "env/stage.env").write_text("BACKUP_FILE_PATHS=themes/*/lang/  # translations\n")
         self.tree.project("shop", "prod")
         samples = parse(self.scrape())
-        labels = {"project": "alpha_tracker", "environment": "prod"}
+        labels = {"project": "alpha_shop", "environment": "prod"}
         self.assertEqual(value(samples, "setup_worker_files_backups", **labels), 1)
         self.assertEqual(value(samples, "setup_worker_files_backup_newest_size_bytes", **labels), 700)
         self.assertAlmostEqual(value(samples, "setup_worker_files_backup_newest_age_seconds", **labels), 3600, delta=60)
@@ -359,20 +359,20 @@ class EndpointTest(ScriptTest):
 
     def test_a_monorepo_build_root_has_its_backups_and_deploys(self):
         # bin/add-project --monorepo: the repository is the build root; app/ is the environment as in any other.
-        demo = self.tree.project("demo", "stage", "prod")
-        (demo.parent / ".git").mkdir()
+        gamma = self.tree.project("gamma", "stage", "prod")
+        (gamma.parent / ".git").mkdir()
         stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(time.time() - 3600))
-        self.tree.backup(demo, f"worker-prod-{stamp}Z.sql.gz", 3600, 512)
-        self.tree.deployments(demo, "stage", [entry("master", "d" * 40, "2026-11-05T10:00:00+00:00")])
+        self.tree.backup(gamma, f"worker-prod-{stamp}Z.sql.gz", 3600, 512)
+        self.tree.deployments(gamma, "stage", [entry("master", "d" * 40, "2026-11-05T10:00:00+00:00")])
         samples = parse(self.scrape())
-        self.assertEqual(value(samples, "setup_worker_backup_newest_size_bytes", project="demo", environment="prod"), 512)
-        self.assertEqual(value(samples, "setup_worker_backups", project="demo", environment="stage"), 0)
-        self.assertEqual(value(samples, "setup_worker_deploy_last_success", project="demo", environment="stage"), 1)
+        self.assertEqual(value(samples, "setup_worker_backup_newest_size_bytes", project="gamma", environment="prod"), 512)
+        self.assertEqual(value(samples, "setup_worker_backups", project="gamma", environment="stage"), 0)
+        self.assertEqual(value(samples, "setup_worker_deploy_last_success", project="gamma", environment="stage"), 1)
 
     def test_the_last_deploy_tells_a_rollback_and_a_failed_deploy_apart(self):
         self.fixtures()
         samples = parse(self.scrape())
-        alpha = dict(project="alpha_tracker", environment="prod")
+        alpha = dict(project="alpha_shop", environment="prod")
         self.assertEqual(value(samples, "setup_worker_deploy_last_timestamp_seconds", **alpha), 1791275400)
         self.assertEqual(value(samples, "setup_worker_deploy_last_success", **alpha), 1)
         self.assertEqual(value(samples, "setup_worker_deploy_last_rollback", **alpha), 1)
@@ -394,7 +394,7 @@ class EndpointTest(ScriptTest):
         samples = parse(self.scrape())
         self.assertEqual(value(samples, "setup_metrics_group_up", group="deploys"), 0)
         self.assertEqual(value(samples, "setup_metrics_group_up", group="backups"), 1)
-        self.assertEqual(value(samples, "setup_worker_deploy_last_success", project="alpha_tracker", environment="prod"), 1)
+        self.assertEqual(value(samples, "setup_worker_deploy_last_success", project="alpha_shop", environment="prod"), 1)
         self.assertFalse([key for key in samples if key[0].startswith("setup_worker_deploy")
                           and ("project", "beta_docker") in key[1]])
 
@@ -483,7 +483,7 @@ class EndpointTest(ScriptTest):
                                 env={**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
                                      "SETUP_SERVER_ROOT": str(self.tree.root), "SYSTEMCTL_LOG": str(self.systemctl_log)})
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('setup_worker_backups{project="alpha_tracker",environment="prod"} 3', result.stdout)
+        self.assertIn('setup_worker_backups{project="alpha_shop",environment="prod"} 3', result.stdout)
 
     def test_promtool_accepts_the_exposition_with_its_naming_lint(self):
         if not (shutil.which("promtool") or PROMTOOL):
@@ -572,7 +572,7 @@ chmod +x /stubs/systemctl
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq >/dev/null && apt-get install -y -qq systemd python3 curl >/dev/null
 useradd --system --create-home --home-dir /srv/setup-server --shell /bin/bash setup
-app=/srv/setup-server/projects/alpha_tracker/app
+app=/srv/setup-server/projects/alpha_shop/app
 mkdir -p $app/env $app/.generated/backups $app/.generated/release/prod
 touch $app/Makefile $app/env/prod.env
 printf 'dump' > $app/.generated/backups/worker-prod-20261009T013000Z.sql.gz
@@ -604,8 +604,8 @@ curl -sf -H "Authorization: Bearer $METRICS_TOKEN" http://127.0.0.1:9101/metrics
         self.assertIn("root 600 /etc/setup-server/metrics.env", result.stdout)
         self.assertIn("root 755 /usr/local/sbin/setup-server-metrics", result.stdout)
         self.assertIn("without: 401", result.stdout)
-        self.assertIn('setup_worker_backups{project="alpha_tracker",environment="prod"} 1', result.stdout)
-        self.assertIn('setup_worker_deploy_last_success{project="alpha_tracker",environment="prod"} 1', result.stdout)
+        self.assertIn('setup_worker_backups{project="alpha_shop",environment="prod"} 1', result.stdout)
+        self.assertIn('setup_worker_deploy_last_success{project="alpha_shop",environment="prod"} 1', result.stdout)
         self.assertIn('setup_metrics_group_up{group="backups"} 1', result.stdout)
 
 
