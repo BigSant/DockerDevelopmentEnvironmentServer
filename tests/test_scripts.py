@@ -226,6 +226,14 @@ class InstallRunnerTest(ScriptTest):
                 break
             output += chunk
             if pending and output.rstrip().endswith(b":"):
+                if b"not shown" in output.rstrip().rsplit(b"\n", 1)[-1]:
+                    # As a person types after the prompt: a secret only once read -s has turned the echo off (the
+                    # prompt may come first; typed in between, the terminal would echo it, on a loaded host).
+                    import termios
+                    import time
+                    deadline = time.monotonic() + 5
+                    while termios.tcgetattr(fd)[3] & termios.ECHO and time.monotonic() < deadline:
+                        time.sleep(0.01)
                 os.write(fd, (pending.pop(0) + "\n").encode())
         os.waitpid(pid, 0)
         return output.decode(errors="replace")
