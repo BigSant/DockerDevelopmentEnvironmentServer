@@ -27,11 +27,12 @@ ACCOUNT=${SETUP_SERVER_USER:-setup}
 check=0
 shared_key=0
 monorepo=0
+tests_only=0
 given_name=
 targets=()
 usage() {
     cat <<EOF
-Usage: sudo $0 [--check] [--shared-key] [--monorepo] [--target [ENV=][files:]local|ssh://USER@HOST/PATH] [--name NAME|NAME] ENV_REPO_URL [CODE_REPO_URL]
+Usage: sudo $0 [--check] [--shared-key] [--monorepo] [--target [ENV=][files:]local|ssh://USER@HOST/PATH | --tests-only] [--name NAME|NAME] ENV_REPO_URL [CODE_REPO_URL]
        sudo $0 [--check] --remove-target ENV --name NAME|NAME
   NAME          directory under $ROOT/projects; defaults to the repository slug of ENV_REPO_URL,
                  which is what pipelines use (BITBUCKET_REPO_SLUG; on GitHub the repository name in
@@ -43,6 +44,8 @@ Usage: sudo $0 [--check] [--shared-key] [--monorepo] [--target [ENV=][files:]loc
   --monorepo     ENV_REPO_URL holds the environment in app/ and the code in app/public/: it is cloned as the
                  build root itself (no CODE_REPO_URL; app/Makefile required). Each environment needs a target
                  of its own outside the checkout (stage=local:/PATH, prod=local:/PATH or ssh://), not local
+  --tests-only   a host for test sessions only (TEST_HOST_ROLE=dedicated): the build root without a deploy target;
+                 nothing of the project deploys from this host. Not with --target
   --shared-key   GitHub: clone with the account's own key (a machine user that reads every repository)
                  instead of a deploy key per repository
   --target       where stage/prod deploy (target.env), required for a new project: local = this host, the build root, the
@@ -69,6 +72,7 @@ while [ $# -gt 0 ]; do
         --remove-target) remove_target=${2:?--remove-target needs ENV}; shift ;;
         --shared-key) shared_key=1 ;;
         --monorepo) monorepo=1 ;;
+        --tests-only) tests_only=1 ;;
         --name) given_name=${2:?--name needs NAME}; shift ;;
         --target) targets+=("${2:?--target needs local, ssh://USER@HOST/PATH or files:…}"); shift ;;
         -h|--help) usage; exit 0 ;;
@@ -538,7 +542,10 @@ registered=
 for file in "$build_root/target.env" "$build_root"/target.*.env; do
     if [ -f "$file" ]; then registered+="$file "; fi
 done
-if [ ${#targets[@]} -eq 0 ] && [ -z "$registered" ]; then
+if [ "$tests_only" = 1 ]; then
+    [ ${#targets[@]} -eq 0 ] || { echo "--tests-only registers no deploy target: not with --target" >&2; exit 64; }
+    [ -z "$registered" ] || { echo "--tests-only: $build_root has a deploy target ($registered): this host deploys it" >&2; exit 65; }
+elif [ ${#targets[@]} -eq 0 ] && [ -z "$registered" ]; then
     echo "Name the deploy target: --target local (this host, the build root $build_root) or" >&2
     echo "--target ssh://USER@HOST/PATH (another server), files:ssh://USER@HOST/PATH for a server without Docker (only the" >&2
     echo "code is copied); stage=/prod=/demo= in front for one environment." >&2
@@ -549,7 +556,7 @@ if [ "$monorepo" = 0 ] && [ -d "$build_root/.git" ]; then
     exit 65
 fi
 # Every target is checked (and a remote one reached) before anything of the project is created.
-[ "$monorepo" = 0 ] || check_monorepo_targets
+[ "$monorepo" = 0 ] || [ "$tests_only" = 1 ] || check_monorepo_targets
 for target in "${targets[@]}"; do prepare_target "$target"; done
 if [ "$monorepo" = 1 ]; then
     clone_monorepo "$env_repo"
@@ -560,6 +567,9 @@ else
 fi
 if [ ${#targets[@]} -gt 0 ]; then
     for index in "${!planned_files[@]}"; do write_target "$index"; done
+elif [ "$tests_only" = 1 ]; then
+    echo "==> no deploy target (--tests-only): test sessions only (test-session create --project=$name)"
+    exit 0
 else
     echo "==> deploy target kept: $registered(change it with --target)"
 fi

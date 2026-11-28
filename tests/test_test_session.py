@@ -1530,6 +1530,24 @@ class RoundFourTest(Base):
         self.assertNotEqual(missing.returncode, 0, "the build root's objects are not touched")
 
     # T12
+    def test_a_host_declared_dedicated_to_tests_needs_no_acceptance_while_it_deploys_nothing(self):
+        (self.root / "etc/test-sessions.env").write_text("TEST_HOST_ROLE=dedicated\n")
+        self.assertIsNone(self.ts.host_separation(), "a dedicated test host is not a shared production host")
+        self.assertEqual(self.ts.create(self.options())[0]["status"], "creating")
+        for name, make in (("a deploy runner", lambda: (self.ts.ROOT / "runner/.runner").parent.mkdir(parents=True) or
+                                                       (self.ts.ROOT / "runner/.runner").write_text("x")),
+                           ("a deploy target", lambda: (self.ts.PROJECTS / "alpha/target.env").write_text("DEPLOY_CONTEXT=x\n"))):
+            with self.subTest(signal=name):
+                make()
+                answer = self.refused(503, self.ts.host_separation, reason="host_unconfigured")
+                self.assertIn("TEST_HOST_ROLE=dedicated, but this host deploys", answer["error"])
+                self.assertIn(name, answer["error"])
+                shutil.rmtree(self.ts.ROOT / "runner", ignore_errors=True)
+                (self.ts.PROJECTS / "alpha/target.env").unlink(missing_ok=True)
+        (self.root / "etc/test-sessions.env").write_text("TEST_HOST_ROLE=shared\n")
+        self.refused(503, self.ts.host_separation, reason="host_unconfigured")  # only "dedicated" counts
+        self.config("")
+
     def test_sessions_need_their_own_host_or_an_explicit_acceptance(self):
         (self.root / "etc/test-sessions.env").write_text("")
         self.refused(503, self.ts.create, self.options(), reason="host_unconfigured")

@@ -1368,9 +1368,11 @@ def same_filesystem(first, second):
 
 
 def host_separation():
-    """A Refusal (503 host_unconfigured) unless the operator has chosen where sessions run: TEST_WORK_DIRECTORY on a
-    filesystem of its own AND TEST_DOCKER_HOST (another daemon, whose id TEST_DOCKER_ID names), or the explicit
-    acceptance TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk. An invalid TEST_DOCKER_HOST is refused, never ignored."""
+    """A Refusal (503 host_unconfigured) unless the operator has chosen where sessions run: TEST_HOST_ROLE=dedicated (a
+    host for test sessions only: refused while it has a deploy runner or a project with a deploy target), or
+    TEST_WORK_DIRECTORY on a filesystem of its own AND TEST_DOCKER_HOST (another daemon, whose id TEST_DOCKER_ID names),
+    or the explicit acceptance TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk. An invalid TEST_DOCKER_HOST is refused,
+    never ignored."""
     text = config_text()
     given = env_value_of(text, 'TEST_DOCKER_HOST')
     if given and not docker_host():
@@ -1383,13 +1385,37 @@ def host_separation():
         if not expected or found != expected:
             raise Refusal(503, 'TEST_DOCKER_ID does not name the daemon TEST_DOCKER_HOST reaches (docker info --format '
                                '{{.ID}} there)', 'host_unconfigured')
+    if env_value_of(text, 'TEST_HOST_ROLE') == 'dedicated':
+        found = deploy_signals()
+        if found:
+            raise Refusal(503, 'TEST_HOST_ROLE=dedicated, but this host deploys: ' + '; '.join(found) + ' (a dedicated '
+                               'test host has no deploy runner and no deploy target)', 'host_unconfigured')
+        return
     if env_value_of(text, 'TEST_SESSIONS_SHARE_PRODUCTION_HOST') == 'accept-risk':
         return
     separate = given and configured('TEST_WORK_DIRECTORY') and not same_filesystem(WORK, ROOT)
     if not separate:
         raise Refusal(503, 'test sessions run client code: give them their own filesystem (TEST_WORK_DIRECTORY) and Docker '
-                           'daemon (TEST_DOCKER_HOST, TEST_DOCKER_ID), or accept sharing this production host with '
+                           'daemon (TEST_DOCKER_HOST, TEST_DOCKER_ID), declare a host for tests only with '
+                           'TEST_HOST_ROLE=dedicated, or accept sharing this production host with '
                            'TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk (README: Test environments)', 'host_unconfigured')
+
+
+def deploy_signals():
+    """What makes this host a deploying (production) one: an installed deploy runner (bin/install-runner: $ROOT/runner,
+    $ROOT/github-runner/<scope>) or a project with a deploy target (bin/add-project --target: target.env,
+    target.<env>.env). TEST_HOST_ROLE=dedicated holds only while there is none."""
+    found = []
+    for runner in (ROOT / 'runner', ROOT / 'github-runner'):
+        with contextlib.suppress(OSError):
+            if runner.is_dir() and any(runner.iterdir()):
+                found.append(f'a deploy runner in {runner}')
+    with contextlib.suppress(OSError):
+        for project in sorted(PROJECTS.iterdir()):
+            targets = sorted(path.name for path in project.glob('target*.env') if re.fullmatch(r'target(\.[a-z0-9]+)?\.env', path.name))
+            if targets:
+                found.append(f'{project.name} has a deploy target ({", ".join(targets)})')
+    return found
 
 
 GATEWAY_ISOLATION = (28, 2)  # Docker Engine with com.docker.network.bridge.gateway_mode_ipv4/6=isolated

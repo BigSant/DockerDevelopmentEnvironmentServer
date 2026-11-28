@@ -764,6 +764,21 @@ class InstallUiTest(ScriptTest):
         renewed = self.install("--check", "--new-password")
         self.assertIn("UI_PASSWORD_HASH=<new, hidden>", renewed.stdout)
 
+    def test_the_public_names_are_set_kept_removed_and_checked(self):
+        (self.root / "etc").mkdir()
+        (self.root / "etc/ui.env").write_text(f"UI_USER=ops\nUI_PASSWORD_HASH={PASSWORD_HASH}\nUI_PORT=9105\n")
+        given = self.install("--check", "--allowed-hosts", "tests.example.lt")
+        self.assertEqual(given.returncode, 0, given.stdout + given.stderr)
+        self.assertIn('UI_ALLOWED_HOSTS="tests.example.lt"', given.stdout)
+        (self.root / "etc/ui.env").write_text((self.root / "etc/ui.env").read_text() + 'UI_ALLOWED_HOSTS="ops.local"\n')
+        kept = self.install("--check")
+        self.assertIn('UI_ALLOWED_HOSTS="ops.local"', kept.stdout, "kept when not given")
+        removed = self.install("--check", "--allowed-hosts", "")
+        self.assertNotIn("UI_ALLOWED_HOSTS=", removed.stdout)
+        bad = self.install("--check", "--allowed-hosts", "*.example.lt")
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("UI_ALLOWED_HOSTS", bad.stderr)
+
     def test_refresh_rewrites_only_installed_copies_with_this_hosts_paths(self):
         nothing = self.install("--check", "--refresh")
         self.assertEqual(nothing.returncode, 0, nothing.stdout + nothing.stderr)
@@ -1903,6 +1918,40 @@ class WebUiTest(Worker):
         self.assertEqual(self.request("POST", "/preview", {**form, "csrf": self.csrf()}, headers={"Origin": "null"})[0], 403)
         tunnel = self.request("POST", "/preview", {**form, "csrf": self.csrf()}, headers={"Origin": f"http://127.0.0.1:{self.port}"})
         self.assertEqual(tunnel[0], 200, tunnel[2])
+
+    def test_a_reverse_proxys_public_name_is_served_exactly_and_nothing_else(self):
+        self.assertEqual(self.request("GET", "/", headers={"Host": "tests.example.lt"})[0], 400, "not allowed yet")
+        self.port = self.start(UI_ALLOWED_HOSTS="tests.example.lt, ops.local:8443")
+        form = {"action": "add-project", "env_repo": "git@bitbucket.org:ws/shop.git"}
+        for host, status in (("tests.example.lt", 200), ("TESTS.example.lt", 200), ("ops.local:8443", 200),
+                             ("tests.example.lt:8080", 400), ("ops.local", 400), ("evil.tests.example.lt", 400),
+                             ("tests.example.lt.evil.example", 400), ("attacker.example", 400), (f"127.0.0.1:{self.port}", 200)):
+            with self.subTest(host=host):
+                self.assertEqual(self.request("GET", "/", headers={"Host": host})[0], status)
+        for origin, status in (("https://tests.example.lt", 200), ("http://tests.example.lt", 200),
+                               ("https://ops.local:8443", 200), ("https://tests.example.lt:444", 403),
+                               ("https://tests.example.lt.evil.example", 403), ("ftp://tests.example.lt", 403),
+                               ("https://tests.example.lt/", 403), ("null", 403), ("https://attacker.example", 403)):
+            with self.subTest(origin=origin):
+                answer = self.request("POST", "/preview", {**form, "csrf": self.csrf()},
+                                      headers={"Host": "tests.example.lt", "Origin": origin})
+                self.assertEqual(answer[0], status, answer[2])
+        self.assertEqual(self.request("POST", "/preview", form, headers={"Host": "tests.example.lt",
+                                                                          "Origin": "https://tests.example.lt"})[0], 403,
+                         "the CSRF token is still needed")
+        for settings, message in (({"UI_ALLOWED_HOSTS": "Tests.Example"}, "UI_ALLOWED_HOSTS"),
+                                  ({"UI_ALLOWED_HOSTS": "*.example.lt"}, "UI_ALLOWED_HOSTS"),
+                                  ({"UI_ALLOWED_HOSTS": "https://tests.example.lt"}, "UI_ALLOWED_HOSTS"),
+                                  ({"UI_ALLOWED_HOSTS": "localhost"}, "UI_ALLOWED_HOSTS")):
+            with self.subTest(settings=settings):
+                result = subprocess.run([str(ROOT / "bin/web-ui"), "--check"], env=self.environment(**settings),
+                                        capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+        result = subprocess.run([str(ROOT / "bin/web-ui"), "--check"], env=self.environment(UI_ALLOWED_HOSTS="10.8.0.20 tests.local"),
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("served also as: 10.8.0.20, tests.local", result.stdout)
 
     def test_only_the_loopback_address_and_complete_settings_are_accepted(self):
         def run(*arguments, **settings):

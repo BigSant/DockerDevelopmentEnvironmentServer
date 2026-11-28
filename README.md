@@ -28,7 +28,7 @@ The first server is the VPN server (Ubuntu Desktop), the first project is alpha.
 | `bin/add-backup-key` | A developer's SSH key for downloading DB backups (`make db-pull`) – only for the allowed project environments (`--pull PROJECT:ENV=db`, `=fresh` – also to order a new backup, `make db-pull fresh=1`; `--pull-all` – all projects): only from the given network (VPN), only the command `/usr/local/sbin/setup-server-backup-pull` (a copy of `bin/backup-pull`), no shell and no Docker. With `--grant PROJECT:ENV=LEVEL` – also access to that project's target through this server (`make ssh`), via `/usr/local/sbin/setup-server-access` (a copy of `bin/server-access`). |
 | `bin/tool-access` | Who opens the projects' browser tools (pma, cron, mailpit, backup, metrics, the project's `PROXY_TOOLS`) and from which addresses: a key name with a password set by the administrator and the allowed project environments, this server's addresses. A change on the target takes effect immediately (setup 3.6.0+ `make tool-access`). See "Tool access". |
 | `bin/install-metrics` | The worker's Prometheus `/metrics`: systemd service `setup-server-metrics` (account `setup`, read-only), the command `/usr/local/sbin/setup-server-metrics` (a copy of `bin/worker-metrics`), settings `/etc/setup-server/metrics.env`. |
-| `bin/install-ui` | The web UI in a browser (only `127.0.0.1`, through an SSH tunnel): service `setup-server-ui` (a separate account `setup-ui`), the command `/usr/local/sbin/setup-server-ui` (a copy of `bin/web-ui`), command copies in `/usr/local/lib/setup-server/bin/`, a sudo rule, settings `/etc/setup-server/ui.env`. |
+| `bin/install-ui` | The web UI in a browser (only `127.0.0.1`, through an SSH tunnel or a reverse proxy under `--allowed-hosts` names): service `setup-server-ui` (a separate account `setup-ui`), the command `/usr/local/sbin/setup-server-ui` (a copy of `bin/web-ui`), command copies in `/usr/local/lib/setup-server/bin/`, a sudo rule, settings `/etc/setup-server/ui.env`. |
 | `bin/move-bitbucket-ssh` | Moves the build directories' Bitbucket remotes from `bitbucket.org` to `ssh.bitbucket.org` (Bitbucket SSH address since 2026-11-12); it moves them only when the new address responds. See "Bitbucket SSH address". |
 | `bin/server-status` | Server status in JSON (read-only): services, timers, versions, disk, projects, containers. The web UI uses it; it can also be run by hand. |
 
@@ -1110,7 +1110,11 @@ Also worth having: `up{job="setup-worker"} == 0` or "no data" (the VPN or the se
 ## Web UI
 
 The server status and the same `bin/` actions in a browser. The UI listens only on `127.0.0.1` (default port `9102`),
-so from a computer it is reachable only through an SSH tunnel.
+so from a computer it is reachable through an SSH tunnel, or through a reverse proxy on the host (nginx) under a public
+name the UI is told: `sudo bin/install-ui --allowed-hosts "tests.local"` (`UI_ALLOWED_HOSTS` in `ui.env`; names
+separated by spaces, a `:PORT` when the proxy uses one, `""` removes them). The proxy passes the request as it is
+(`proxy_set_header Host $host;`, no `Host` or `Origin` rewrite; `X-Forwarded-Proto https` makes the session cookie
+`Secure`).
 
 The pages are a dark monospace control board (amber accent, lamps, hazard tape for prod); every text colour keeps at least
 4.5:1 contrast on its background and nothing is smaller than 12 px. New pages reuse its parts as described in DESIGN.md.
@@ -1386,7 +1390,9 @@ not passed to commands, not shown on pages, not written to logs (the log has onl
   action continues.
 - **CSRF.** Every form (including sign-out) has a token – an HMAC of the user name with a key the service creates when it starts
   (after a restart open forms no longer work: refresh the page). A POST without it or with a foreign `Origin` – `403`. `Host` must be
-  `127.0.0.1` or `localhost` (protection against DNS rebinding), otherwise – `400`. The name, password and tokens are compared
+  `127.0.0.1` or `localhost`, or exactly a `UI_ALLOWED_HOSTS` name (protection against DNS rebinding: the name is the
+  operator's, a request's own name is never trusted), otherwise – `400`; an `Origin`, when a browser sends one, exactly
+  `http://<that name>` or `https://<that name>` (or a loopback one), otherwise – `403`. The name, password and tokens are compared
   in constant time.
 
 **Log.** Every action is written to `/srv/setup-server/ui-actions.log` (append-only): time, user,
@@ -1492,8 +1498,10 @@ and Docker Engine 28.2+ (an isolated network gateway; else `503 gate_unknown`).
 
 **Sessions are refused (`503 host_unconfigured`) until the operator has chosen where they run**: either
 `TEST_WORK_DIRECTORY` on a filesystem of its own together with `TEST_DOCKER_HOST` (another daemon) and `TEST_DOCKER_ID`
-(that daemon's `docker info --format {{.ID}}`, checked before use), or the explicit acceptance
-`TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk`. With the acceptance nothing of the following is protected by more
+(that daemon's `docker info --format {{.ID}}`, checked before use), or `TEST_HOST_ROLE=dedicated` – a host for test
+sessions only (*Dedicated test server* below), refused (`503 host_unconfigured`, naming what it found) while the host
+has a deploy runner (`$ROOT/runner`, `$ROOT/github-runner/`) or a project with a deploy target (`target.env`,
+`target.<env>.env`) – or the explicit acceptance `TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk`. With the acceptance nothing of the following is protected by more
 than the limits below: the disk under `$ROOT` and Docker's data root, the host's I/O and kernel, and that client code
 in php-fpm and Playwright runs with the host's `setup` uid (the Docker group and the deploy keys stay outside the
 containers, but files they write are that uid's). An invalid `TEST_DOCKER_HOST` is refused, never ignored. A remote
@@ -1759,6 +1767,98 @@ metadata, a spec filling `/tmp` and one filling the results directory, a failing
 during `make e2e`, snapshots against a site and a second server that count what they receive, a stage run, and expiry
 through reconcile.
 
+## Dedicated test server
+
+A second host that runs setup and Server OPS **only for test sessions**: no deploy runner, no production project, no
+deploy target. An agent's test sessions (and its stage/live runs against the real sites) then never share a disk, a
+Docker daemon or a kernel with production. Until one exists, sessions run on the production host with
+`TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk`.
+
+**Requirements.**
+- Ubuntu 22.04+ with systemd; Docker Engine **28.2+** (an isolated network gateway; `bin/prepare-host` installs Docker's
+  current one); 8–16 GB RAM; **100 GB+ disk** (images, BuildKit's cache, a session's copies and database).
+- Outgoing access to Bitbucket (`ssh.bitbucket.org:22`, the project repositories and submodules), GitHub (the setup
+  repository), Docker Hub (base images, `prestashop/prestashop:<version>`), the npm registry (the specs' dependencies)
+  and every STAGE/LIVE URL the projects' stage/live runs open.
+- Reachable from the VPN on the port its reverse proxy serves (the UI and the API).
+
+**Install, in this order** (on the new host, as an administrator with sudo; `bin/install-runner` is **not** run):
+
+```bash
+git clone git@github.com:BigSant/DockerDevelopmentEnvironmentServer.git ~/setup-server && cd ~/setup-server
+sudo bin/prepare-host --setup-ref v5.11.0       # Docker, the setup account and its git key, the setup checkout
+sudo SETUP_SERVER_TESTS_MEMORY=12G bin/install-ui --allowed-hosts "tests.local"   # UI, API, sudo rule, timer, slice
+sudo bin/install-auto-update                     # optional: follow CI by itself (README: Automatic update)
+```
+
+`SETUP_SERVER_TESTS_MEMORY` is the `MemoryMax` of `setup_server_tests.slice`, which holds every session container (6G by
+default, sized for a production host): on a dedicated host give it most of the RAM (12G on 16 GB). The memory gate counts
+MemAvailable as everywhere. `bin/install-backups` and `bin/install-metrics` are not needed (no production data here).
+
+**Projects.** One read-only deploy key: the account's `$ROOT/.ssh/id_ed25519.pub` (`bin/prepare-host` prints it), added
+as an *Access key* (read) to the environment repository, the code repository and every submodule – for BETA
+`beta_docker`, `beta` and `framework_v3_tests`. Then each project without a deploy target:
+
+```bash
+sudo bin/add-project --tests-only beta_docker git@bitbucket.org:<workspace>/beta_docker.git git@bitbucket.org:<workspace>/beta.git
+```
+
+`--tests-only` writes no `target.env`; it refuses `--target` and a build root that already has one. Its `app/public`
+stays on the branch whose code a session takes when no `shop_ref` is given.
+
+**`/etc/setup-server/test-sessions.env`** (root, 0644):
+
+```bash
+TEST_HOST_ROLE=dedicated          # instead of TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk
+TEST_BUILD_CACHE_GB=20            # BuildKit's cache after each session (a dedicated disk can keep more)
+TEST_RUN_MEMORY_MB=2048           # Playwright container; raise it for several browser workers
+# TEST_URL_BETA_DOCKER_STAGE=https://stage.example   # only when env/stage.env.example has no DOMAIN
+```
+
+**Token.** In the UI (*Users* → *API tokens* → "+ New token"): a token whose group has **Test environments: manage**
+(and *view*). The agent sends it as `Authorization: Bearer …`.
+
+**Exposing the UI/API.** nginx on the host (TLS, or plain HTTP inside the VPN) in front of `127.0.0.1:9102`, passing the
+request unchanged:
+
+```nginx
+server {
+    listen 10.8.0.20:443 ssl;  server_name tests.local;
+    location / { proxy_pass http://127.0.0.1:9102; proxy_set_header Host $host; proxy_set_header X-Forwarded-Proto $scheme; }
+}
+```
+
+The name must be one of `UI_ALLOWED_HOSTS` (`sudo bin/install-ui --allowed-hosts "tests.local"`): no Host or Origin
+rewrite. Check: `curl -s -o /dev/null -w '%{http_code}\n' https://tests.local/api/v1` answers `401`, a request with another
+Host `400`.
+
+**Smoke check** (on the host, as root; the API answers the same):
+
+```bash
+sudo /usr/local/lib/setup-server/bin/test-session create --project=beta_docker --db=dataset:dev --by=smoke
+sudo /usr/local/lib/setup-server/bin/test-session show --id=ts-…            # creating → ready (a first build takes longer)
+echo '{"target": "test", "session": "ts-…"}' | sudo /usr/local/lib/setup-server/bin/test-session run --by=smoke --manage
+sudo /usr/local/lib/setup-server/bin/test-session run-show --id=run-…       # passed | failed, with a summary
+sudo /usr/local/lib/setup-server/bin/test-session destroy --id=ts-… --by=smoke
+```
+
+A `503 host_unconfigured` names what makes the host look like a production one (a runner, a deploy target).
+
+**Moving the llm-index runner to the dedicated host.**
+1. On the old host, let the runner's work end: no new runs; finish or cancel its runs that hold a session
+   (`POST /runs/{id}/cancel`, or `POST /runs/cancel` by `client_run_id`), then `DELETE /test-sessions/{id}` its sessions
+   (or let them expire). `GET /test-sessions` and `GET /runs` show nothing `creating`, `ready`, `queued` or `running`.
+2. Point the runner's `AUTOTEST_OPS_URL` at `https://tests.local` and its token at the new host's token; restart it.
+3. Run the smoke check through the API. Sessions, runs and their artifacts are not moved: the new host starts empty,
+   the old one keeps its history (24 h for ended sessions, `TEST_RUN_KEEP_DAYS` for runs).
+4. On the old host remove `TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk` from `test-sessions.env`: it refuses
+   sessions from then on (`503 host_unconfigured`).
+
+**What a dedicated host does not do (yet).** No deploys, backups or metrics of production projects. `storage_states`
+of stage/live runs come from Vault's handoff directory (`/run/vault-handoff`) on the same host: without Vault there, a
+run that asks for them gets `409 storage_state_missing`. Behind the proxy every client is `127.0.0.1` to the UI, so the
+rate limit of wrong logins counts all of them together.
+
 ## Project containers on the server
 
 - **Which Docker.** The projects are started by the `setup` account through `DEPLOY_CONTEXT=default`, i.e. the server's system
@@ -1816,7 +1916,8 @@ through reconcile.
 - The worker's `/metrics` token (if used) is only in `/etc/setup-server/metrics.env` (root, 0600); the service
   gets it through the environment. The endpoint listens only on the given address (VPN), answers only allowed addresses (and, when
   a token is set, only with it) and changes nothing.
-- The web UI listens only on `127.0.0.1` (from elsewhere – through an SSH tunnel), requires a password and, for every form, a
+- The web UI listens only on `127.0.0.1` (from elsewhere – through an SSH tunnel or a reverse proxy under a `UI_ALLOWED_HOSTS`
+  name), requires a password and, for every form, a
   CSRF token. It runs as a separate account `setup-ui` (not `setup`, not in the `docker` group) and with root permissions runs only
   the root-owned command copies in `/usr/local/lib/setup-server/bin/` according to its sudo rule. Through them it has
   administrator power, so protect its password like an administrator's. Bitbucket tokens – only in
