@@ -180,6 +180,137 @@ def config_text():
         return ''
 
 
+# What each setting of $CONFIG/test-sessions.env does (the web UI's Test settings page; README: Test environments).
+SETTING_TEXTS = {
+    'TEST_HOST_ROLE': 'dedicated: this host runs test sessions only (refused while it has a deploy runner or a deploy target).',
+    'TEST_SESSIONS_SHARE_PRODUCTION_HOST': 'accept-risk: sessions share this production host (its disk, daemon and kernel).',
+    'TEST_WORK_DIRECTORY': 'Where sessions, clones and runs live (an absolute path; default the server root). A filesystem '
+                           'of its own bounds their disk.',
+    'TEST_DOCKER_HOST': 'Another Docker daemon for every session (unix:///…, tcp://HOST:PORT or ssh://[USER@]HOST[:PORT]).',
+    'TEST_DOCKER_ID': 'That daemon\'s id (docker info --format {{.ID}} there), checked before use.',
+    'TEST_SESSION_RESERVE_MB': 'Memory (MB) the memory gate leaves free after every session and run.',
+    'TEST_SESSION_DISK_MB': 'Free disk (MB) a new session needs.',
+    'TEST_SESSION_TTL_MINUTES': 'A session\'s lifetime when its create gives none (minutes).',
+    'TEST_SESSION_MAX_MINUTES': 'The longest a session lives, extended or not (minutes from its creation).',
+    'TEST_RUN_TIMEOUT_MINUTES': 'A run is stopped after this many minutes.',
+    'TEST_RUN_MEMORY_MB': 'Memory (MB) of a run\'s Playwright container; a session takes the value at its create.',
+    'TEST_RUN_CPUS': 'CPUs of a run\'s Playwright container.',
+    'TEST_RUN_DISK_MB': 'Disk quota (MB) of one run\'s results; over it the run is stopped.',
+    'TEST_RUN_ARTIFACTS_MB': 'Artifacts (traces, screenshots; MB) a run keeps.',
+    'TEST_RUNS_TOTAL_MB': 'Disk (MB) every kept run together may take; the oldest go first.',
+    'TEST_RUN_KEEP_DAYS': 'Days a finished run is kept.',
+    'TEST_STORAGE_STATE_MAX_AGE': 'The oldest a Vault storage state may be (seconds).',
+    'TEST_SNAPSHOT_TIMEOUT': 'A snapshot\'s time limit (seconds).',
+    'TEST_SPECS_FILES': 'Files the specs of a session may have.',
+    'TEST_SPECS_MB': 'Size (MB) the specs of a session may have.',
+    'TEST_CONTENT_FILES': 'Files the shop code of a session may have.',
+    'TEST_CONTENT_MB': 'Size (MB) the shop code of a session may have.',
+    'TEST_DISK_FLOOR_MB': 'Below this much free disk (MB) the timer destroys sessions.',
+    'TEST_LOG_MB': 'Size (MB) of one log.',
+    'TEST_WORKER_MEMORY_MB': 'Memory (MB) of each background worker\'s scope (git, export, teardown).',
+    'TEST_TOMBSTONES': 'Cancelled client_run_ids kept per project (48 h each).',
+    'TEST_SESSION_TREE_MB': 'Over this size (MB) a session\'s tree is destroyed by the timer.',
+    'TEST_BUILD_CACHE_GB': 'BuildKit\'s cache is pruned to this (GB) once a session has ended; 0 leaves it alone.',
+}
+PROJECT_SETTINGS = {'TEST_URL': 'The address a project environment\'s stage/live runs open instead of https://<DOMAIN> '
+                                '(http(s)://HOST[:PORT][/PATH]).',
+                    'TEST_TRUSTED_REFS': 'Branches of the project, besides its deploy branch, whose commits are trusted '
+                                         'for the host side (space-separated).'}
+SETTING_KEY = re.compile(r'TEST_[A-Z0-9_]{1,80}')
+
+
+def setting_problem(key, text):
+    """None when text is a valid value of key, else what is wrong."""
+    if key in DEFAULTS:
+        return None if re.fullmatch(r'[0-9]{1,9}', text) else 'a whole number (0–999999999)'
+    if key == 'TEST_HOST_ROLE':
+        return None if text == 'dedicated' else 'dedicated (or empty)'
+    if key == 'TEST_SESSIONS_SHARE_PRODUCTION_HOST':
+        return None if text == 'accept-risk' else 'accept-risk (or empty)'
+    if key == 'TEST_WORK_DIRECTORY':
+        return None if re.fullmatch(r'/[A-Za-z0-9._/-]{1,250}', text) and '..' not in text.split('/') else 'an absolute path'
+    if key == 'TEST_DOCKER_HOST':
+        return None if re.fullmatch(r'(?:unix:///[A-Za-z0-9._/-]+|tcp://[A-Za-z0-9.-]+:[0-9]{1,5}|'
+                                    r'ssh://(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+(?::[0-9]{1,5})?)', text) else \
+            'unix:///PATH, tcp://HOST:PORT or ssh://[USER@]HOST[:PORT]'
+    if key == 'TEST_DOCKER_ID':
+        return None if re.fullmatch(r'[A-Za-z0-9:_-]{1,200}', text) else 'a daemon id (docker info --format {{.ID}})'
+    if key.startswith('TEST_URL_'):
+        return None if re.fullmatch(r'https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~%/-]*)?', text) else \
+            'http(s)://HOST[:PORT][/PATH]'
+    if key.startswith('TEST_TRUSTED_REFS_'):
+        return None if re.fullmatch(r'[A-Za-z0-9._/-]{1,100}(?: [A-Za-z0-9._/-]{1,100}){0,19}', text) and \
+            not any(part.startswith('-') or '..' in part for part in text.split()) else 'branch names separated by spaces'
+    return 'not a setting test-session reads'
+
+
+def project_setting_keys():
+    """The per-project keys this host can have: TEST_URL_<PROJECT>_<ENV> and TEST_TRUSTED_REFS_<PROJECT>."""
+    keys = {}
+    with contextlib.suppress(OSError):
+        for project in sorted(PROJECTS.iterdir()):
+            if not NAME.fullmatch(project.name):
+                continue
+            keys[project_key('TEST_TRUSTED_REFS', project.name)] = (project.name, None, 'TEST_TRUSTED_REFS')
+            for environment in ('stage', 'live'):
+                keys[project_key('TEST_URL', project.name, f'_{environment}')] = (project.name, environment, 'TEST_URL')
+    return keys
+
+
+def settings_view():
+    """Every setting: its value in the file (or None), the default and the effective value, what it does."""
+    text = config_text()
+    limits = settings()
+    rows = []
+    for key, description in SETTING_TEXTS.items():
+        given = env_value_of(text, key)
+        default = DEFAULTS.get(key)
+        rows.append({'key': key, 'value': given, 'default': default,
+                     'effective': limits[key] if key in DEFAULTS else (given or None), 'description': description,
+                     'problem': setting_problem(key, given) if given else None})
+    for key, (project, environment, kind) in project_setting_keys().items():
+        given = env_value_of(text, key)
+        rows.append({'key': key, 'value': given, 'default': None, 'effective': given or None, 'project': project,
+                     'environment': environment, 'description': PROJECT_SETTINGS[kind],
+                     'problem': setting_problem(key, given) if given else None})
+    known = {row['key'] for row in rows}
+    other = sorted({match[1] for match in re.finditer(r'(?m)^\s*(TEST_[A-Z0-9_]+)\s*=', text)} - known)
+    return {'file': str(CONFIG / 'test-sessions.env'), 'settings': rows, 'unknown': other}
+
+
+def settings_set(changes):
+    """Write $CONFIG/test-sessions.env as root: each of changes {KEY: value, or None/"" to remove} validated first, the
+    other lines (comments, other keys) kept; written to a new file and renamed, 0644."""
+    if os.geteuid() != 0:
+        raise Refusal(403, 'the settings are written by root only (through the sudo rule)')
+    if not isinstance(changes, dict) or not changes or len(changes) > 200:
+        raise Refusal(400, 'changes: {KEY: value or null}, at least one')
+    allowed = set(SETTING_TEXTS) | set(project_setting_keys())
+    for key, given in changes.items():
+        if not isinstance(key, str) or not SETTING_KEY.fullmatch(key) or key not in allowed:
+            raise Refusal(400, f'{str(key)[:80]}: not a setting of this host')
+        if given is None or given == '':
+            continue
+        if not isinstance(given, str) or len(given) > 500 or '\n' in given or '\0' in given:
+            raise Refusal(400, f'{key}: one line of text')
+        problem = setting_problem(key, given)
+        if problem:
+            raise Refusal(400, f'{key}: {problem}')
+    path = CONFIG / 'test-sessions.env'
+    lines = config_text().splitlines()
+    kept = [line for line in lines if not any(re.fullmatch(rf'\s*(?:export\s+)?{key}\s*=.*', line) for key in changes)]
+    added = [f'{key}={given}' for key, given in changes.items() if given not in (None, '')]
+    content = '\n'.join(kept + added).strip('\n') + '\n'
+    CONFIG.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    with os.fdopen(descriptor, 'w') as handle:
+        handle.write(content)
+    os.chmod(temporary, 0o644)
+    os.replace(temporary, path)
+    return settings_view()
+
+
 def session_memory_mb(limits):
     return sum(SESSION_MEMORY_MB.values()) + limits['TEST_RUN_MEMORY_MB']
 
@@ -1327,7 +1458,7 @@ def public_session(data):
                                             'tests_commit', 'tests_source', 'shop_ref', 'shop_ref_used', 'shop_commit',
                                             'shop_source',
                                             'shop_dropped', 'step', 'error', 'created_by', 'active_run', 'domain',
-                                            'client_run_id')}
+                                            'client_run_id', 'memory_mb', 'playwright_memory_mb')}
     shown.update(created_at=iso(data.get('created_at')), expires_at=iso(data.get('expires_at')),
                  ready_at=iso(data.get('ready_at')), ended_at=iso(data.get('ended_at')),
                  max_expires_at=iso(data.get('created_at', 0) + settings()['TEST_SESSION_MAX_MINUTES'] * 60),
@@ -1489,7 +1620,8 @@ def create(options):
                 # Known now when env_ref is trusted (the specs are that commit's); else once creating has fetched them.
                 'tests_commit': commit if (trusted_ref or not options.env_ref) else None,
                 'shop_ref': options.shop_ref, 'created_at': moment, 'expires_at': moment + ttl * 60,
-                'created_by': options.by, 'step': 'queued', 'client_run_id': client, 'format': SESSION_FORMAT}
+                'created_by': options.by, 'step': 'queued', 'client_run_id': client, 'format': SESSION_FORMAT,
+                'memory_mb': session_memory_mb(limits), 'playwright_memory_mb': limits['TEST_RUN_MEMORY_MB']}
         write_json(directory / 'session.json', data)
         data['worker'] = identity(detach('create-worker', f'--id={data["id"]}'))
         write_json(directory / 'session.json', data)
@@ -2118,19 +2250,49 @@ def summary_of(shown):
     return {key: value for key, value in shown.items() if key not in LIST_LEAVES_OUT}
 
 
-def runs(session=None, limit=200, full=True):
+def runs(session=None, limit=200, full=True, project=None, offset=0, more=None):
+    """The runs, newest first: of one session or one project when given, from offset, at most limit. more (a list):
+    gets True appended when there are further ones."""
     found = []
     entries = []
     for path in RUNS.glob('*/run.json') if RUNS.is_dir() else []:
         with contextlib.suppress(OSError):
             entries.append((path.stat().st_mtime, path))
+    skipped = 0
     for _, path in sorted(entries, reverse=True):
         data = read_json(path)
-        if data and (session is None or data.get('session') == session):
-            found.append(summary_of(public_run(data, full=full)))
+        if data and (session is None or data.get('session') == session) and (project is None or data.get('project') == project):
+            if skipped < offset:
+                skipped += 1
+                continue
             if len(found) >= limit:
+                if more is not None:
+                    more.append(True)
                 break
+            found.append(summary_of(public_run(data, full=full)))
     return found
+
+
+RUN_LOG_LIMIT = 64 * 1024  # the end of a run's log the UI shows
+
+
+def run_log(identifier):
+    """The end of a run's log (at most RUN_LOG_LIMIT bytes, credentials redacted): {log, size, truncated}."""
+    find_run(identifier)
+    try:
+        directory = open_directory(run_dir(identifier), ())
+        try:
+            descriptor, size = open_regular(directory, 'log')
+        finally:
+            os.close(directory)
+    except OSError:
+        return {'log': '', 'size': 0, 'truncated': False}
+    with os.fdopen(descriptor, 'rb') as handle:
+        handle.seek(max(0, size - RUN_LOG_LIMIT))
+        text = handle.read(RUN_LOG_LIMIT).decode('utf-8', 'replace')
+    if size > RUN_LOG_LIMIT:
+        text = text.split('\n', 1)[-1]
+    return {'log': redact(text), 'size': size, 'truncated': size > RUN_LOG_LIMIT}
 
 
 TOMBSTONE_SECONDS = 48 * 3600
@@ -3131,7 +3293,7 @@ def prune_runs(budget):
 
 # --- Entry -----------------------------------------------------------------------------------------
 PUBLIC = ('create', 'list', 'show', 'extend', 'destroy', 'run', 'run-show', 'runs', 'artifact', 'snapshot', 'cancel',
-          'cancel-key', 'reconcile')
+          'cancel-key', 'reconcile', 'run-log', 'settings', 'settings-set')
 INTERNAL = ('create-worker', 'destroy-worker', 'run-worker')
 
 
@@ -3148,6 +3310,8 @@ def parser(internal):
         found.add_argument(option)
     found.add_argument('--ttl', type=int)
     found.add_argument('--minutes', type=int)
+    found.add_argument('--offset', type=int)
+    found.add_argument('--limit', type=int)
     found.add_argument('--by', default='-')
     found.add_argument('--manage', action='store_true', help='the caller has "Test environments: manage"')
     if internal:
@@ -3200,7 +3364,8 @@ def read_request(stream, limit=REQUEST_LIMIT):
 def normalized(options):
     """The options as --OPTION=VALUE arguments (a value such as --help stays a value)."""
     given = [options.command]
-    for key in ('project', 'db', 'env_ref', 'shop_ref', 'id', 'session', 'name', 'client_run_id', 'ttl', 'minutes', 'by'):
+    for key in ('project', 'db', 'env_ref', 'shop_ref', 'id', 'session', 'name', 'client_run_id', 'ttl', 'minutes', 'by',
+                'offset', 'limit'):
         value = getattr(options, key)
         if value is not None:
             given.append(f'--{key.replace("_", "-")}={value}')
@@ -3215,6 +3380,9 @@ def main(arguments):
         options = parser(internal=not root).parse_args(arguments)
         if options.by != '-' and not CALLER.fullmatch(options.by):
             raise Refusal(400, 'by: a caller name')
+        if root and options.command == 'settings-set':
+            # The settings file is root's: written here, never by the account.
+            return answer(settings_set(read_request(sys.stdin.buffer).get('changes')))
         if root:
             # As root: only the public commands; a run's request (once, bounded) and the storage states only root may
             # read; then the account's part with what was checked, on stdin.
@@ -3282,7 +3450,22 @@ def dispatch(options):
     if command == 'run-show':
         return answer({'run': public_run(find_run(options.id), full=options.manage)})
     if command == 'runs':
-        return answer({'runs': runs(options.session, full=options.manage)})
+        if options.project is not None and not NAME.fullmatch(options.project):
+            raise Refusal(400, 'project: a project name')
+        offset, limit = options.offset or 0, options.limit or 200
+        if not 0 <= offset <= 100000 or not 1 <= limit <= 200:
+            raise Refusal(400, 'offset: 0–100000, limit: 1–200')
+        more = []
+        found = runs(options.session, limit, options.manage, options.project, offset, more)
+        return answer({'runs': found, 'more': bool(more)})
+    if command == 'run-log':
+        if not options.manage:
+            raise Refusal(403, 'a run\'s log needs the permission "manage" of Test environments')
+        return answer({'run': options.id, **run_log(options.id)})
+    if command == 'settings':
+        return answer(settings_view())
+    if command == 'settings-set':
+        raise Refusal(403, 'the settings are written by root only (through the sudo rule)')
     if command == 'artifact':
         find_run(options.id)
         if not ARTIFACT.fullmatch(options.name or ''):

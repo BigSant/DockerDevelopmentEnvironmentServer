@@ -856,6 +856,79 @@ class SessionImagesTest(Base):
         self.assertEqual(self.ts.default_shop_ref(self.project, {"env_branch": "master"}), "master", "one repository")
 
 
+
+class WebCommandsTest(Base):
+    """The commands the web UI's Test environments pages use: runs by project and page, a run's log, the settings."""
+
+    def write_run(self, identifier, project="alpha", moment=0, **fields):
+        directory = self.ts.run_dir(identifier)
+        self.ts.write_json(directory / "run.json", {"id": identifier, "kind": "run", "status": "passed", "target": "test",
+                                                    "project": project, "created_at": 1700000000, **fields})
+        os.utime(directory / "run.json", (1700000000 + moment, 1700000000 + moment))
+        return directory
+
+    def test_runs_of_a_project_page_by_page(self):
+        for number in range(5):
+            self.write_run(f"run-{number:012x}", moment=number)
+        self.write_run("run-0000000000ff", project="beta", moment=10)
+        more = []
+        found = self.ts.runs(project="alpha", limit=2, more=more)
+        self.assertEqual([item["id"] for item in found], ["run-000000000004", "run-000000000003"])
+        self.assertEqual(more, [True])
+        more = []
+        found = self.ts.runs(project="alpha", limit=2, offset=4, more=more)
+        self.assertEqual(([item["id"] for item in found], more), (["run-000000000000"], []))
+        self.assertEqual(len(self.ts.runs()), 6, "without a project: every run, as before")
+
+    def test_a_runs_log_needs_manage_is_redacted_and_bounded(self):
+        directory = self.write_run("run-0123456789ab")
+        (directory / "log").write_text("x" * (self.ts.RUN_LOG_LIMIT + 10) + "\nhttps://u:pw@host/?token=abc end\n")
+        shown = self.ts.run_log("run-0123456789ab")
+        self.assertTrue(shown["truncated"])
+        self.assertIn("https://***@host/?token=*** end", shown["log"])
+        self.assertLessEqual(len(shown["log"]), self.ts.RUN_LOG_LIMIT)
+        (directory / "log").unlink()
+        os.symlink("/etc/passwd", directory / "log")
+        self.assertEqual(self.ts.run_log("run-0123456789ab")["log"], "", "a symlink is never followed")
+        answer = self.answer_of("run-log", "--id=run-0123456789ab")
+        self.assertEqual(answer["status"], 403)
+
+    def answer_of(self, *arguments):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            try:
+                self.ts.dispatch(self.ts.parser(internal=True).parse_args(list(arguments)))
+            except self.ts.Refusal as refusal:
+                return refusal.answer
+        return json.loads(output.getvalue())
+
+    def test_the_settings_are_described_checked_and_written_by_root_only(self):
+        self.config("TEST_BUILD_CACHE_GB=abc\nTEST_OLD_THING=1\n# a comment\n")
+        view = self.ts.settings_view()
+        rows = {row["key"]: row for row in view["settings"]}
+        for key in (*self.ts.DEFAULTS, "TEST_HOST_ROLE", "TEST_DOCKER_HOST", "TEST_URL_ALPHA_STAGE", "TEST_TRUSTED_REFS_ALPHA"):
+            self.assertIn(key, rows)
+            self.assertTrue(rows[key]["description"])
+        self.assertEqual((rows["TEST_BUILD_CACHE_GB"]["value"], rows["TEST_BUILD_CACHE_GB"]["effective"]), ("abc", 10))
+        self.assertIn("whole number", rows["TEST_BUILD_CACHE_GB"]["problem"])
+        self.assertEqual(view["unknown"], ["TEST_OLD_THING"])
+        self.refused(403, self.ts.settings_set, {"TEST_BUILD_CACHE_GB": "20"})  # not root
+        with patch.object(self.ts.os, "geteuid", lambda: 0):
+            for changes, message in (({"TEST_BUILD_CACHE_GB": "-1"}, "whole number"), ({"TEST_HOST_ROLE": "maybe"}, "dedicated"),
+                                     ({"TEST_URL_ALPHA_STAGE": "javascript:alert(1)"}, "http"),
+                                     ({"TEST_TRUSTED_REFS_ALPHA": "--upload-pack=x"}, "branch"),
+                                     ({"TEST_NOPE": "1"}, "not a setting"), ({"PATH": "/x"}, "not a setting"),
+                                     ({"TEST_RUN_CPUS": "2\nTEST_HOST_ROLE=dedicated"}, "one line"), ({}, "at least one")):
+                with self.subTest(changes=changes):
+                    self.assertIn(message, self.refused(400, self.ts.settings_set, changes)["error"])
+            view = self.ts.settings_set({"TEST_BUILD_CACHE_GB": "20", "TEST_HOST_ROLE": "dedicated",
+                                         "TEST_SESSIONS_SHARE_PRODUCTION_HOST": None})
+        text = (self.root / "etc/test-sessions.env").read_text()
+        self.assertEqual(text, "TEST_OLD_THING=1\n# a comment\nTEST_BUILD_CACHE_GB=20\nTEST_HOST_ROLE=dedicated\n")
+        self.assertEqual(oct((self.root / "etc/test-sessions.env").stat().st_mode & 0o777), "0o644")
+        self.assertEqual(self.ts.settings()["TEST_BUILD_CACHE_GB"], 20)
+        self.assertEqual({row["key"]: row["value"] for row in view["settings"]}["TEST_HOST_ROLE"], "dedicated")
+
 class DigestTest(Base):
     """2, 14: the report and its attachments are the container's: read inside the results, bounded."""
 
