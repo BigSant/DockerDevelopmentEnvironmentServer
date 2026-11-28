@@ -589,6 +589,27 @@ class InstallGitHubRunnerRootTest(ScriptTest):
 
 
 class AddProjectTest(ScriptTest):
+    def test_a_dedicated_test_host_registers_a_project_without_a_deploy_target(self):
+        result = self.run_script("add-project", "--tests-only", "--check", "beta_docker",
+                                 "git@bitbucket.org:ws/beta_docker.git", "git@bitbucket.org:ws/beta.git")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"would clone git@ssh.bitbucket.org:ws/beta_docker.git into {self.root}/srv/projects/beta_docker/app",
+                      result.stdout)
+        self.assertIn("no deploy target (--tests-only)", result.stdout)
+        self.assertNotIn("Name the deploy target", result.stderr)
+        both = self.run_script("add-project", "--tests-only", "--target", "local", "--check", "beta_docker",
+                               "git@bitbucket.org:ws/beta_docker.git")
+        self.assertEqual(both.returncode, 64)
+        self.assertIn("not with --target", both.stderr)
+        (self.root / "srv/projects/beta_docker").mkdir(parents=True)
+        (self.root / "srv/projects/beta_docker/target.env").write_text("DEPLOY_CONTEXT=x\n")
+        deploying = self.run_script("add-project", "--tests-only", "--check", "beta_docker",
+                                    "git@bitbucket.org:ws/beta_docker.git")
+        self.assertEqual(deploying.returncode, 65)
+        self.assertIn("has a deploy target", deploying.stderr)
+        plain = self.run_script("add-project", "--check", "beta", "git@bitbucket.org:ws/beta.git")
+        self.assertEqual(plain.returncode, 64, "without --tests-only the target is still required")
+
     def test_check_plans_the_build_root(self):
         result = self.run_script("add-project", "--target", "local", "--check", "alpha", "git@bitbucket.org:ws/alpha_shop.git")
         self.assertEqual(result.returncode, 0, result.stderr)

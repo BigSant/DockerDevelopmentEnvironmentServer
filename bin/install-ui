@@ -34,11 +34,15 @@ refresh=0
 new_password=0
 port=
 user=
+allowed_hosts=
+allowed_given=0
 usage() {
     cat <<EOF
-Usage: sudo $0 [--check] [--port PORT] [--user NAME] [--new-password] | --refresh
+Usage: sudo $0 [--check] [--port PORT] [--user NAME] [--new-password] [--allowed-hosts "NAME …"] | --refresh
   --port          TCP port on $ADDRESS (default 9102); the UI listens on no other address
   --user          the login name (default admin)
+  --allowed-hosts the public names a reverse proxy serves the UI under (UI_ALLOWED_HOSTS: Host exactly one of them,
+                  Origin exactly http(s)://NAME; e.g. "tests.local"); "" removes them; kept when not given
   --new-password  make a new password (shown once); the old one stops working
   --check         show the account, unit, sudo rule and settings (secrets hidden) and what would change;
                   change nothing
@@ -54,6 +58,7 @@ while [ $# -gt 0 ]; do
         --new-password) new_password=1 ;;
         --port) port=${2:-}; shift ;;
         --user) user=${2:-}; shift ;;
+        --allowed-hosts) allowed_hosts=${2-}; allowed_given=1; shift ;;
         --address)
             [ "${2:-}" = "$ADDRESS" ] || { echo "The UI listens on $ADDRESS only; reach it through an SSH tunnel (README: Web UI)" >&2; exit 64; }
             shift ;;
@@ -319,9 +324,10 @@ fi
 tokens=$( { [ -r "$settings" ] && grep -E '^BITBUCKET_ACCESS_TOKEN(_[A-Z0-9_]+)?=' "$settings"; } || true)
 [ -n "$tokens" ] || tokens='BITBUCKET_ACCESS_TOKEN='
 api=$(current BITBUCKET_API)
+[ "$allowed_given" = 1 ] || allowed_hosts=$(current UI_ALLOWED_HOSTS)
 
 # One validation for both: the service itself refuses settings it would not start with (exit 78).
-UI_USER="$user" UI_PASSWORD_HASH="$hash" UI_PORT="$port" UI_ADDRESS="$ADDRESS" BITBUCKET_API="$api" \
+UI_USER="$user" UI_PASSWORD_HASH="$hash" UI_PORT="$port" UI_ADDRESS="$ADDRESS" BITBUCKET_API="$api" UI_ALLOWED_HOSTS="$allowed_hosts" \
     "$here/web-ui" --check >/dev/null || exit $?
 
 cat > "$staging/settings" <<EOF
@@ -336,6 +342,10 @@ UI_PORT=$port
 $tokens
 EOF
 [ -z "$api" ] || echo "BITBUCKET_API=$api" >> "$staging/settings"
+if [ -n "$allowed_hosts" ]; then
+    { echo "# The public names a reverse proxy serves the UI under (sudo bin/install-ui --allowed-hosts \"NAME …\")."
+      echo "UI_ALLOWED_HOSTS=\"$allowed_hosts\""; } >> "$staging/settings"
+fi
 sed -e "s/^UI_PASSWORD_HASH=.*/UI_PASSWORD_HASH=<$password_state, hidden>/" \
     -e 's/^\(BITBUCKET_ACCESS_TOKEN[A-Z0-9_]*=\).\{1,\}$/\1<hidden>/' "$staging/settings" > "$staging/settings.shown"
 

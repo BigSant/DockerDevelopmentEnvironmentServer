@@ -11,9 +11,10 @@ login (UI_USER, UI_PASSWORD_HASH) the first administrator; a new ui.env password
 --new-password) gives it back later. A browser logs in on /login and gets a session cookie (HttpOnly,
 SameSite=Lax; only its sha256 is stored, sessions.json); a script may send Basic auth of any enabled user.
 Passwords are PBKDF2, compared in constant time; wrong logins from one client are rate-limited. Every request
-needs a Host of 127.0.0.1/localhost (a DNS-rebound name is refused). Every POST also needs the CSRF token of its
-form: an HMAC of the user with a key made at start (a restart invalidates the open forms) and, when the browser
-sends one, an Origin of 127.0.0.1/localhost.
+needs a Host of 127.0.0.1/localhost or exactly a name of UI_ALLOWED_HOSTS (a reverse proxy's public name; a
+DNS-rebound name is refused). Every POST also needs the CSRF token of its form: an HMAC of the user with a key made at
+start (a restart invalidates the open forms) and, when the browser sends one, an Origin of 127.0.0.1/localhost or
+exactly http(s)://<a UI_ALLOWED_HOSTS name>.
 
 The API for agents. /api/v1 answers GETs with JSON (the index lists every endpoint; /api/v1/openapi.json): the
 deploys, backups, pipelines, pull requests and alarms of the same status the pages show, never a secret. A caller
@@ -78,6 +79,29 @@ ADDRESS = '127.0.0.1'
 DEFAULT_PORT = 9102
 CONFIGURATION_ERROR = 78  # EX_CONFIG: systemd does not restart the service for it
 LOOPBACK_HOSTS = ('127.0.0.1', 'localhost', '[::1]')
+# UI_ALLOWED_HOSTS (ui.env): the public names a reverse proxy serves the UI under, e.g. "example-ops.local" or
+# "tests.example.lt:8443"; each a lower-case DNS name or IPv4 address, with a port when the proxy uses one.
+ALLOWED_HOST = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::[0-9]{1,5})?')
+
+
+def allowed_hosts():
+    """The names of UI_ALLOWED_HOSTS (spaces or commas between them); bin/install-ui --allowed-hosts sets it."""
+    return [item for item in re.split(r'[\s,]+', os.environ.get('UI_ALLOWED_HOSTS', '').strip()) if item]
+
+
+def host_allowed(host):
+    """A Host header the UI answers: 127.0.0.1, localhost or [::1] (any port), or exactly a UI_ALLOWED_HOSTS name (a
+    DNS-rebound name is refused: the name is the operator's, never the request's)."""
+    return re.sub(r':[0-9]+$', '', host) in LOOPBACK_HOSTS or host.lower() in allowed_hosts()
+
+
+def origin_allowed(origin):
+    """A POST's Origin: none, a loopback one, or exactly http://<name> / https://<name> of UI_ALLOWED_HOSTS."""
+    if origin is None:
+        return True
+    if (urlsplit(origin).hostname or '') in ('127.0.0.1', 'localhost', '::1'):
+        return True
+    return origin.lower() in {f'{scheme}://{name}' for name in allowed_hosts() for scheme in ('http', 'https')}
 HASH_ITERATIONS = 600_000
 STATUS_TTL, PIPELINES_TTL, PENDING_TTL = 10, 60, 15 * 60
 CHECK_TIMEOUT = 180
@@ -221,6 +245,10 @@ def settings():
     port = os.environ.get('UI_PORT') or str(DEFAULT_PORT)
     if not port.isdigit() or not (int(port) == 0 or 1024 <= int(port) <= 65535):
         raise Refused(f'UI_PORT must be a TCP port number from 1024 to 65535; got {port!r}')
+    for name in allowed_hosts():
+        if not ALLOWED_HOST.fullmatch(name) or name in ('localhost',) or len(name) > 253:
+            raise Refused(f'UI_ALLOWED_HOSTS: {name!r} is not a lower-case host name or IPv4 address (with an optional '
+                          ':PORT); names are separated by spaces or commas')
     api = bitbucket_api()
     if not (api.startswith('https://') or re.match(r'http://127\.0\.0\.1:[0-9]+/', api + '/')):
         raise Refused('BITBUCKET_API must be an https:// address')
@@ -6081,7 +6109,7 @@ def handler(accounts):
 
         def host_ok(self, api=False):
             host = self.headers.get('Host', '')
-            if re.sub(r':[0-9]+$', '', host) not in LOOPBACK_HOSTS:
+            if not host_allowed(host):
                 log(f'refused {self.client()}: Host {host[:60]!r} (400)')
                 if api:
                     self.json_reply(400, {'error': 'unexpected Host', 'status': 400})
@@ -6614,7 +6642,7 @@ def handler(accounts):
             if not self.host_ok():
                 return
             origin = self.headers.get('Origin')
-            if origin is not None and (urlsplit(origin).hostname or '') not in ('127.0.0.1', 'localhost', '::1'):
+            if not origin_allowed(origin):
                 log(f'refused {self.client()}: POST from Origin {origin[:60]!r} (403)')
                 return self.reply(403, self.page_text('The request does not come from this UI.'))
             if path != '/login':
@@ -6911,7 +6939,8 @@ def main(arguments):
         return CONFIGURATION_ERROR
     tokens = sorted(key for key in os.environ if key.startswith(TOKEN_VARIABLE) and os.environ[key])
     if arguments == ['--check']:
-        print(f'would listen on http://{ADDRESS}:{port}/ for {user} (Bitbucket tokens: {", ".join(tokens) or "none"})')
+        names = f'; served also as: {", ".join(allowed_hosts())}' if allowed_hosts() else ''
+        print(f'would listen on http://{ADDRESS}:{port}/ for {user} (Bitbucket tokens: {", ".join(tokens) or "none"}{names})')
         return 0
     try:
         accounts = Accounts(STATE, user, stored)
