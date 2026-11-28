@@ -1953,6 +1953,193 @@ class WebUiTest(Worker):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("served also as: 10.8.0.20, tests.local", result.stdout)
 
+    # --- Test environments in the web UI ---
+    def testenv_fixture(self):
+        """A trusted build root (git, origin/HEAD) and test-session's /proc and git, as the API test has them."""
+        build = self.tree.projects / "alpha_shop"
+        (build / "app/env/stage.env.example").write_text("DOMAIN=stage.alpha.example\n")
+        for arguments in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "x"],
+                          ["update-ref", "refs/remotes/origin/master", "HEAD"],
+                          ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master"]):
+            subprocess.run(["git", "-C", str(build), *arguments], check=True, capture_output=True)
+        (self.root / "tsproc").mkdir(exist_ok=True)
+        (self.root / "tsproc/meminfo").write_text("MemAvailable: 9000000 kB\n")
+        (self.root / "tsbin").mkdir(exist_ok=True)
+        (self.root / "tsbin/git").write_text('#!/bin/sh\ncase " $* " in *" clone "*) sleep 60;; esac\nexec /usr/bin/git "$@"\n')
+        (self.root / "tsbin/git").chmod(0o755)
+        (self.root / "config").mkdir(exist_ok=True)
+        (self.root / "config/test-sessions.env").write_text("TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk\n")
+        # setup's capabilities, as bin/test-session asks them (make -f setup/docker/project.mk setup-capabilities).
+        (self.tree.root / "setup/docker").mkdir(parents=True, exist_ok=True)
+        (self.tree.root / "setup/docker/project.mk").write_text("setup-capabilities:\n\t@echo test-session-v5\n")
+
+    def user_with(self, name, **levels):
+        """A user in a group of its own with these section levels: (login, its CSRF token)."""
+        form = {"csrf": self.csrf(), "group": "", "title": f"Group {name}", **{f"level:{key}": level for key, level in levels.items()}}
+        self.assertEqual(self.request("POST", "/groups/save", form)[0], 303)
+        status, _, page = self.add_user(name, "a-long-enough-password", [f"group-{name}"])
+        self.assertIn(status, (200, 303), page)
+        login = (name, "a-long-enough-password")
+        token = re.search(r'name="csrf" value="([0-9a-f]+)"', self.request("GET", "/account", login=login)[2])[1]
+        return login, token
+
+    def write_run(self, identifier, **fields):
+        directory = self.tree.root / "test-runs" / identifier
+        directory.mkdir(parents=True)
+        data = {"id": identifier, "kind": "run", "status": "failed", "target": "test", "project": "alpha_shop",
+                "session": "ts-0123456789ab", "created_at": 1700000000, "finished_at": 1700000100, "created_by": "user:admin",
+                "summary": {"passed": 15, "failed": 1, "flaky": 0, "skipped": 1, "duration_s": 140}, **fields}
+        (directory / "run.json").write_text(json.dumps(data))
+        return directory
+
+    def test_the_test_environments_pages_follow_the_section_permission(self):
+        self.testenv_fixture()
+        nobody, _ = self.user_with("nobody", overview="view")
+        status, _, body = self.request("GET", "/testenv", login=nobody)
+        self.assertEqual(status, 403)
+        self.assertNotIn('href="/testenv"', self.request("GET", "/", login=nobody)[2], "no link without the section")
+        watcher, token = self.user_with("watcher", testenv="view")
+        status, _, body = self.request("GET", "/testenv", login=watcher)
+        self.assertEqual(status, 200, body)
+        self.assertIn("alpha_shop", body)
+        self.assertIn('href="/testenv"', body)
+        status, _, body = self.request("GET", "/testenv/project/alpha_shop", login=watcher)
+        self.assertEqual(status, 200, body)
+        self.assertNotIn('name="action" value="testenv-create"', body, "view: no action forms")
+        refused = self.request("POST", "/preview", {"csrf": token, "action": "testenv-create", "project": "alpha_shop"},
+                               login=watcher)
+        self.assertEqual(refused[0], 403)
+        self.assertEqual(self.request("GET", "/testenv/settings", login=watcher)[0], 403, "settings: administrators only")
+        maker, maker_token = self.user_with("maker", testenv="manage")
+        status, _, body = self.request("GET", "/testenv/project/alpha_shop", login=maker)
+        for action in ("testenv-create", "testenv-run"):
+            self.assertIn(f'name="action" value="{action}"', body)
+        self.assertEqual(self.request("GET", "/testenv/settings", login=maker)[0], 403, "manage is not administrator")
+        self.assertEqual(self.request("POST", "/preview", {"csrf": maker_token, "action": "testenv-settings",
+                                                           "setting:TEST_BUILD_CACHE_GB": "20",
+                                                           "original:TEST_BUILD_CACHE_GB": ""}, login=maker)[0], 403)
+
+    def test_a_session_is_created_from_the_page_through_the_apis_own_request(self):
+        self.testenv_fixture()
+        form = {"action": "testenv-create", "project": "alpha_shop", "dataset": "dev", "ttl": "30"}
+        self.assertEqual(self.request("POST", "/preview", form)[0], 403, "no CSRF token")
+        self.assertEqual(self.request("POST", "/preview", {**form, "csrf": self.csrf()},
+                                      headers={"Origin": "https://attacker.example"})[0], 403)
+        for bad, message in (({"project": "--help"}, "Project"), ({"dataset": "../x"}, "Data set"),
+                             ({"env_ref": "a..b"}, "Environment ref"), ({"ttl": "x"}, "TTL")):
+            with self.subTest(bad=bad):
+                status, _, body = self.request("POST", "/preview", {**form, **bad, "csrf": self.csrf()})
+                self.assertEqual(status, 400)
+                self.assertIn(message, body)
+        status, _, body = self.request("POST", "/preview", {**form, "csrf": self.csrf()})
+        self.assertEqual(status, 200, body)
+        self.assertIn("POST /api/v1/test-sessions", body)
+        self.assertIn("&quot;db&quot;: &quot;dataset:dev&quot;", body)
+        self.assertEqual(self.sudo_calls("test-session create"), [], "nothing is asked before Run")
+        pending = re.search(r'name="pending" value="([^"]+)"', body)[1]
+        status, headers, body = self.request("POST", "/run", {"csrf": self.csrf(), "pending": pending})
+        self.assertEqual(status, 303, body)
+        self.assertEqual(headers["Location"], "/testenv/project/alpha_shop")
+        self.assertTrue(self.sudo_calls("test-session create"))
+        audit = self.log.read_text()
+        self.assertIn("user=user:admin client=127.0.0.1 testenv POST /test-sessions project=alpha_shop db=dataset:dev (asked)", audit)
+        self.assertIn("create project=alpha_shop db=dataset:dev id=ts-", audit)
+        status, _, body = self.request("GET", "/testenv/project/alpha_shop")
+        self.assertIn("creating", body)
+        self.assertIn('name="action" value="testenv-destroy"', body, "a live session: destroy and extend")
+        self.assertEqual(self.request("POST", "/run", {"csrf": self.csrf(), "pending": pending})[0], 400, "single use")
+
+    def test_a_report_and_a_log_are_rendered_safely(self):
+        self.testenv_fixture()
+        hostile = '<script>alert(1)</script><img src=x onerror=alert(2)>'
+        directory = self.write_run("run-0123456789ab", error=hostile, grep=hostile, created_by=hostile,
+                                   errors=[hostile], artifacts=[{"name": "001-trace.zip", "size": 3, "content_type": "application/zip"}],
+                                   tests=[{"test_id": "t1", "file": hostile, "title": hostile, "status": "failed",
+                                           "attempts": 2, "error": hostile + "\nline 2", "artifacts": ["001-trace.zip", "../x"]}])
+        (directory / "log").write_text("start\n" + hostile + "\nhttps://u:secret@example.com/?token=abc\n")
+        (directory / "artifacts").mkdir()
+        (directory / "artifacts/001-trace.zip").write_bytes(b"zip")
+        status, _, body = self.request("GET", "/testenv/runs/run-0123456789ab")
+        self.assertEqual(status, 200, body)
+        self.assertNotIn("<script>alert", body)
+        self.assertNotIn("<img src=x", body)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", body)
+        self.assertIn("15 passed", body)
+        self.assertIn("1 failed", body)
+        self.assertIn('href="/testenv/runs/run-0123456789ab/artifacts/001-trace.zip"', body)
+        self.assertNotIn("artifacts/../x", body)
+        self.assertIn("***@example.com", body, "credentials in the log are redacted")
+        self.assertNotIn("secret@", body)
+        status, headers, data = self.request("GET", "/testenv/runs/run-0123456789ab/artifacts/001-trace.zip")
+        self.assertEqual((status, data), (200, "zip"))
+        self.assertEqual(headers["Content-Security-Policy"], "default-src 'none'; sandbox")
+        watcher, _ = self.user_with("watcher", testenv="view")
+        status, _, body = self.request("GET", "/testenv/runs/run-0123456789ab", login=watcher)
+        self.assertEqual(status, 200)
+        self.assertIn('The log needs the permission "manage"', body)
+        self.assertNotIn("start", body.split("Log")[-1] if "<h2>Log</h2>" in body else "", "view: no log")
+        status, _, body = self.request("GET", "/testenv")
+        self.assertNotIn("<script>alert", body)
+        for path in ("/testenv", "/testenv/project/alpha_shop", "/testenv/runs/run-0123456789ab", "/testenv/settings"):
+            self.assert_board_cells_labelled(self.request("GET", path)[2])
+
+    def test_runs_page_by_page_and_a_cancel_is_previewed(self):
+        self.testenv_fixture()
+        for number in range(25):
+            directory = self.write_run(f"run-{number:012x}", status="running" if number == 24 else "passed")
+            os.utime(directory / "run.json", (1700000000 + number, 1700000000 + number))
+        status, _, body = self.request("GET", "/testenv/project/alpha_shop")
+        self.assertEqual(status, 200, body)
+        self.assertIn("run-000000000018", body, "the newest first")
+        self.assertNotIn("run-000000000000", body)
+        self.assertIn('href="?page=1"', body)
+        status, _, body = self.request("GET", "/testenv/project/alpha_shop?page=1")
+        self.assertIn("run-000000000000", body)
+        self.assertNotIn("run-000000000018", body)
+        status, _, body = self.request("GET", "/testenv/runs/run-000000000018")
+        self.assertIn('name="action" value="testenv-cancel"', body)
+        status, _, body = self.preview("testenv-cancel", run="run-000000000018", project="alpha_shop")
+        self.assertEqual(status, 200, body)
+        self.assertIn("POST /api/v1/runs/run-000000000018/cancel", body)
+        self.assertEqual(self.preview("testenv-cancel", run="../x")[0], 400)
+        for fields in ({"target": "test", "project": "alpha_shop"}, {"target": "prod", "project": "alpha_shop"}):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.preview("testenv-run", **fields)[0], 400)
+        status, _, body = self.preview("testenv-run", target="live", project="alpha_shop", grep="@smoke", files="a.spec.ts\nb.spec.ts:3")
+        self.assertEqual(status, 200, body)
+        self.assertIn("LIVE", body)
+        self.assertIn("&quot;files&quot;: [", body)
+
+    def test_the_test_settings_are_an_administrators_and_checked_by_test_session(self):
+        self.testenv_fixture()
+        status, _, body = self.request("GET", "/testenv/settings")
+        self.assertEqual(status, 200, body)
+        for text in ("TEST_HOST_ROLE", "TEST_BUILD_CACHE_GB", "TEST_RUN_MEMORY_MB", "TEST_URL_ALPHA_SHOP_STAGE",
+                     "TEST_TRUSTED_REFS_ALPHA_SHOP", "UI_ALLOWED_HOSTS", "sudo SETUP_SERVER_TESTS_MEMORY=12G bin/install-ui"):
+            self.assertIn(text, body)
+        self.assertIn('name="original:TEST_SESSIONS_SHARE_PRODUCTION_HOST" value="accept-risk"', body)
+        self.assertEqual(self.preview("testenv-settings", **{"setting:TEST_BUILD_CACHE_GB": "", "original:TEST_BUILD_CACHE_GB": ""})[0],
+                         400, "nothing changed")
+        status, _, body = self.preview("testenv-settings", **{"setting:TEST_BUILD_CACHE_GB": "20", "original:TEST_BUILD_CACHE_GB": ""})
+        self.assertEqual(status, 200, body)
+        self.assertIn("TEST_BUILD_CACHE_GB=20", body)
+        pending = re.search(r'name="pending" value="([^"]+)"', body)[1]
+        status, _, body = self.request("POST", "/run", {"csrf": self.csrf(), "pending": pending})
+        # The tests run test-session as this account, not root: it refuses to write, and the page says so.
+        self.assertEqual(status, 403, body)
+        self.assertIn("written by root only", body)
+        self.assertIn("settings-set TEST_BUILD_CACHE_GB=20 (asked)", self.log.read_text())
+
+    def test_a_tests_only_project_is_added_without_a_target(self):
+        status, _, body = self.request("GET", "/projects/new")
+        self.assertIn('name="tests_only"', body)
+        status, _, body = self.preview("add-project", env_repo="git@bitbucket.org:ws/shop.git", tests_only="yes", target_all="local")
+        self.assertEqual(status, 400)
+        self.assertIn("Tests only", body)
+        status, _, body = self.preview("add-project", env_repo="git@bitbucket.org:ws/shop.git", tests_only="yes")
+        self.assertEqual(status, 200, body)
+        self.assertIn("--tests-only", body)
+
     def test_only_the_loopback_address_and_complete_settings_are_accepted(self):
         def run(*arguments, **settings):
             return subprocess.run([str(ROOT / "bin/web-ui"), *arguments], env=self.environment(**settings),

@@ -1337,6 +1337,26 @@ with an error, there is no "Run"). One action runs at a time; its page refreshes
 - **What the UI does not do:** `bin/install-ui` (port, name, password) and the manual recovery after a failed
   `bin/update` (see "Manual recovery") stay in the terminal: they change the UI itself or are needed when it is not working.
 
+**Test environments in the web UI** (`/testenv`, *Tests* in the navigation; the section *Test environments*: "view"
+reads, "manage" acts – the API's permission, the same groups). The pages run the API's own requests (`testenv_request`
+and `bin/test-session`, the same validation and audit lines), each action previewed first and run on "Run":
+- **`/testenv`** – every project: its session (state, commits, data set, expiry, URL, memory counted) and its newest runs.
+- **`/testenv/project/<name>`** – the session, the project's runs newest first (20 a page, *Older →*), and with "manage":
+  *Create a session* (data set, environment ref, shop ref, TTL), *Run the suite* (target test/stage/live, grep, grep_invert,
+  spec files, `deploy_check`, `stage_write_safe` – the API's fields; workers come from the project's Playwright config),
+  *Extend* and *Destroy*.
+- **`/testenv/runs/<id>`** – a run as a page: state, target, selection, counts, commits, times, Playwright's errors, each
+  test that did not pass with its error and artifacts (downloaded as files, `Content-Security-Policy: sandbox`), a
+  snapshot's page; with "manage" the end of its log (64 KB, credentials redacted) and *Cancel* while it runs. Playwright's
+  HTML report is not served: the page is built from its JSON.
+- **`/testenv/settings`** – the group *Administrators* only: every key of `/etc/setup-server/test-sessions.env` with what it
+  does, its value in the file, the default and the effective value; a change is previewed, then written by
+  `bin/test-session settings-set` as root (each value checked first; other lines kept). `UI_ALLOWED_HOSTS` and the tests
+  slice's `MemoryMax` are shown read-only with their command: `bin/install-ui` writes the UI's own sudo rule and unit, so
+  the UI never runs it.
+- **Projects:** *Add a project* has "Tests only (no deploy target)" (`bin/add-project --tests-only`); a tests-only project's
+  page adds a stage/prod target later (*Add an environment*).
+
 **Deploys through Bitbucket.** On the project page – "Deploy to stage", "Deploy to prod" and for every extra environment
 "Deploy to demo" (custom pipelines `deploy-stage`, `deploy-<env>`,
 `deploy-production` with the variables `REF`, `IMAGES`, `BACKUP`, `ROLLBACK`; with CACHE checked – also `CACHE=yes`, and
@@ -1606,6 +1626,12 @@ create is running too, so a destroy or the timer stops it.
   `destroying` (with `cleanup`, `error` keeps the reason) and is tried again
   every minute; it is never reported as done. One cleaner per session. A destroyed or expired session stays readable
   (`GET` answers it with its final status) for 24 h, then `404`.
+
+**The web UI's commands** (through the same sudo rule; README: Web UI, *Test environments in the web UI*): `runs
+--project=NAME --offset=N --limit=N` (newest first, `more` says whether older ones remain), `run-log --id=RUN --manage`
+(the end of a run's log, 64 KB, credentials redacted; without `--manage` `403`), `settings` (every key, its default and
+effective value, what it does) and `settings-set` (root only: `{"changes": {KEY: value or null}}` on stdin, each checked,
+the file rewritten 0644). A session records the memory the gate counted for it (`memory_mb`, `playwright_memory_mb`).
 
 **Gates** (before every create, run and snapshot; closed when they cannot be checked: `503 gate_unknown`): `memory` –
 MemAvailable minus the limits of each session still being created, minus what is asked (a session: 3232 MB; a run or
