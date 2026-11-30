@@ -120,7 +120,7 @@ class Base(unittest.TestCase):
         self.assertTrue(str(self.ts.ROOT).startswith(str(self.root)))
         self.detached = []
         for name, value in (("detach", lambda *arguments: self.detached.append(arguments) or 999999999),
-                            ("require_setup", lambda: None), ("STOP_GRACE", 1), ("RUN_STOP_GRACE", 1),
+                            ("require_setup", lambda *_: None), ("STOP_GRACE", 1), ("RUN_STOP_GRACE", 1),
                             ("worker_scope", lambda command: [])):
             patcher = patch.object(self.ts, name, value)
             patcher.start()
@@ -1655,6 +1655,80 @@ class StoppedRunTest(Base):
         with patch.object(self.ts, "make", lambda *a, **k: 0):
             longer, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
         self.assertIn("TEST_SESSION_MAX_MINUTES", self.ts.find_run(longer["id"])["note"], "said when even the maximum is short")
+
+class MediaSetTest(Base):
+    """Item 4: a data set's media set: refreshed in the background (setup's make media-set from ENV=prod), listed with
+    its age and size, copied into a session of that data set and passed to its make test-prepare."""
+
+    FAKE_MAKE = """#!/bin/sh
+for argument; do case "$argument" in file=*) file="${argument#file=}";; set=*) name="${argument#set=}";; esac; done
+echo "make $* in $PWD"
+[ -f "$(dirname "$0")/make.fail" ] && { echo "rsync: connection refused"; exit 2; }
+printf 'media' > "$file"
+printf '{"set": "%s", "from": "prod", "files": 3, "bytes": 1234, "images": 2, "languages": ["lt-LT"]}' "$name" > "$file.json"
+"""
+
+    def make_script(self):
+        make = self.root / "fakebin/make"
+        make.write_text(self.FAKE_MAKE)
+        make.chmod(0o755)
+        (self.project / "app/env/prod.env").write_text("DEPLOY_PATH=/srv/shop\n")
+
+    def test_a_refresh_runs_make_media_set_from_live_and_the_set_is_listed(self):
+        self.make_script()
+        self.refused(403, self.ts.media_refresh, "alpha", "dev", "user:ann", False)
+        self.refused(400, self.ts.media_refresh, "alpha", "../x", "user:ann", True)
+        self.refused(404, self.ts.media_refresh, "nobody", "dev", "user:ann", True)
+        self.assertEqual([(item["project"], item["set"], item["status"]) for item in self.ts.media_list()],
+                         [("alpha", "dev", "missing")], "each project's dev set, missing until made")
+        shown, started = self.ts.media_refresh("alpha", "dev", "user:ann", True)
+        self.assertTrue(started)
+        self.assertEqual(self.detached[-1], ("media-worker", "--project=alpha", "--name=dev", "--by=user:ann"))
+        self.ts.media_worker("alpha", "dev", "user:ann")
+        shown = self.ts.media_view("alpha", "dev")
+        self.assertEqual((shown["status"], shown["files"], shown["bytes"], shown["from"], shown["refresh"]["status"],
+                          shown["refresh"]["by"]), ("ready", 3, 1234, "prod", "ready", "user:ann"))
+        self.assertLess(shown["age_s"], 60)
+        log = (self.ts.MEDIA / "alpha/dev.log").read_text()
+        self.assertIn(f"media-set ENV=prod set=dev file={self.ts.MEDIA / 'alpha/.dev.new.tar.gz'}", log)
+        self.assertIn(f"in {self.project / 'app'}", log, "make runs in the build root's environment repository")
+
+    def test_a_failed_refresh_keeps_the_set_before_it(self):
+        self.make_script()
+        self.ts.media_refresh("alpha", "dev", "user:ann", True)
+        self.ts.media_worker("alpha", "dev", "user:ann")
+        (self.root / "fakebin/make.fail").write_text("")
+        self.ts.media_refresh("alpha", "dev", "user:bob", True)
+        self.ts.media_worker("alpha", "dev", "user:bob")
+        shown = self.ts.media_view("alpha", "dev")
+        self.assertEqual((shown["status"], shown["refresh"]["status"]), ("ready", "failed"))
+        self.assertIn("make media-set failed (exit 2); the media set before it is kept", shown["refresh"]["error"])
+        self.assertEqual((self.ts.MEDIA / "alpha/dev.tar.gz").read_text(), "media")
+
+    def test_a_refresh_that_died_says_so(self):
+        self.ts.media_refresh("alpha", "dev", "user:ann", True)  # the fake detach starts nothing
+        shown = self.ts.media_view("alpha", "dev")
+        self.assertEqual((shown["status"], shown["refresh"]["status"], shown["refresh"]["error"]),
+                         ("failed", "failed", "the refresh stopped without finishing"))
+
+    def test_a_session_gets_its_data_sets_media_set(self):
+        _, calls = self.ready_session()
+        prepare = next(arguments for target, arguments, _, _ in calls if target == "test-prepare")
+        self.assertEqual(prepare, ("set=dev",), "no media set: test-prepare as before")
+        self.assertIsNone(self.ts.find_session(self.ts.sessions()[0]["id"]).get("media"))
+        self.make_script()
+        self.ts.media_refresh("alpha", "dev", "user:ann", True)
+        self.ts.media_worker("alpha", "dev", "user:ann")
+        self.ts.destroy(self.ts.sessions()[0]["id"], "t")
+        self.ts.destroy_worker(self.ts.sessions()[0]["id"])
+        session, calls = self.ready_session()
+        target, prepare, _, files = next(call for call in calls if call[0] == "test-prepare")
+        content = self.ts.SESSIONS / "alpha/content"
+        self.assertEqual(prepare, ("set=dev", f"media={content / 'media/media.tar.gz'}"))
+        self.assertIn("media/media.tar.gz", files)
+        self.assertEqual((session["media"]["files"], session["media"]["bytes"], session["media"]["from"]), (3, 1234, "prod"))
+        self.assertEqual(self.ts.public_session(session)["media"]["files"], 3)
+
 
 class DigestTest(Base):
     """2, 14: the report and its attachments are the container's: read inside the results, bounded."""
