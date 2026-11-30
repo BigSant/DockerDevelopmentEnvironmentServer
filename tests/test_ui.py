@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1529,6 +1530,47 @@ class WebUiTest(Worker):
         text = response.read().decode()
         connection.close()
         return response.status, dict(response.getheaders()), json.loads(text)
+
+    def test_a_stop_answers_the_requests_already_accepted_and_503_says_when_to_retry(self):
+        """Item 6: bin/update restarts the UI while an agent's POST /runs may be in flight. SIGTERM closes the listening
+        socket at once and answers what was accepted before the process ends; a 503 carries Retry-After."""
+        token, _ = self.new_token("agent", [self.agents_group(testenv="manage")])  # read by a UI when it starts
+        stderr = self.root / "stopping.stderr"
+        output = open(stderr, "w")
+        self.addCleanup(output.close)
+        process = subprocess.Popen([str(ROOT / "bin/web-ui")], env=self.environment(TEST_SESSION="/nonexistent/test-session"),
+                                   stderr=output, text=True)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        for _ in range(100):
+            match = re.search(r"listening on 127\.0\.0\.1:(\d+)", stderr.read_text())
+            if match:
+                break
+            time.sleep(0.05)
+        port = int(match[1])
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        connection.request("GET", "/api/v1/test-sessions", headers={"Host": f"127.0.0.1:{port}",
+                                                                     "Authorization": f"Bearer {token}"})
+        response = connection.getresponse()
+        response.read()
+        self.assertEqual((response.status, response.getheader("Retry-After")), (503, "5"),
+                         "test-session did not answer: come back in a moment")
+        connection.close()
+        slow = socket.create_connection(("127.0.0.1", port), timeout=30)
+        slow.sendall(f"GET /api/v1/test-sessions HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n".encode())  # not finished yet
+        time.sleep(0.3)
+        process.terminate()
+        time.sleep(0.5)
+        self.assertIsNone(process.poll(), "a request being answered keeps the process until it is done")
+        with self.assertRaises(ConnectionRefusedError):
+            socket.create_connection(("127.0.0.1", port), timeout=5).close()
+        slow.sendall(f"Authorization: Bearer {token}\r\n\r\n".encode())
+        answer = b""
+        while chunk := slow.recv(65536):
+            answer += chunk
+        slow.close()
+        self.assertTrue(answer.startswith(b"HTTP/1.0 503"), answer[:200])
+        self.assertEqual(process.wait(10), 0)
+        self.assertIn("stopped; every request was answered", stderr.read_text())
 
     def test_a_user_changes_their_own_password(self):
         self.assertEqual(self.add_user("petras", "petro-slaptazodis-1", ["viewers"])[0], 303)

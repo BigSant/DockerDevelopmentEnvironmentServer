@@ -772,8 +772,10 @@ bin/update --server-ref v0.2.0 --setup-ref v2.0.0           # updates, checks, r
   `bin/install-metrics --refresh`, `bin/add-backup-key --refresh` and `bin/install-ui --refresh`.
   When the metrics or UI copy changes, the service `setup-server-metrics` or `setup-server-ui` is restarted (the runner's – not).
   On a failed health check the previous copies come back with `/usr/local/lib/setup-server/install.env` (the version the UI
-  and `server-status` report), and the UI is restarted again: while it restarts, a reverse proxy in front of it answers
-  `502` for a moment.
+  and `server-status` report), and the UI is restarted again. A restart is short: the UI stops accepting at once,
+  answers the requests it already accepted (up to 60 s, so a `POST /runs` in flight is not cut off) and listens again
+  about a quarter of a second after it starts; in that gap a reverse proxy in front of it answers `502` (nginx: it
+  cannot connect), which a client retries (see "What the API guarantees").
   If the clone is already on the given ref (e.g. after `git pull`), `bin/update` still compares the installed copies with the clone
   (`bin/… --refresh --check`) and overwrites outdated ones – otherwise the UI, the gates and the timers would stay on the old version.
   Other files (units, sudo rules, settings) are not changed; if they differ in the new version, a note
@@ -1854,6 +1856,11 @@ schemas):
   (`gate_unknown`, `cleanup_pending`); a retry of the same request is then safe. `429` (too many wrong logins) also
   creates nothing. A `503` **without** `reason` (the helper failed or timed out) or a lost connection leaves it open:
   repeat with the same `client_run_id`, which returns the run if it was created.
+- **Retry on `502`, `503`, `504` and a refused or reset connection**, with the same request (and the same
+  `client_run_id` for a create, run or snapshot): `502`/`504` come from a reverse proxy while the UI restarts (`bin/update`,
+  a second or less), `503` from the UI when a helper could not answer. A `503` carries `Retry-After: 5`, a `409` for
+  want of capacity (`"capacity": true`) `Retry-After: 60`; without the header wait 2 s, then double it, for about two
+  minutes in all.
 
 Session fields beyond those: `step`, `error` (credentials redacted), `env_branch`, `shop_commit`, `shop_dropped`,
 `client_run_id`, `ready_at`, `ended_at`, `created_by`, `active_run`, `domain` (from `make test-init` on, so a session
