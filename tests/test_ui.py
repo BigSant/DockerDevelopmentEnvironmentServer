@@ -2256,6 +2256,58 @@ class WebUiTest(Worker):
         self.assertIn("<b>2 / 3</b> tests finished", body, "kept beside the report once it ended")
         self.assertNotIn("data-refresh", body)
 
+    def test_a_runs_tests_artifacts_log_and_resources_read_through_the_api_and_the_page(self):
+        self.testenv_fixture()
+        tests = ([{"test_id": f"f.spec.ts › fail {number}", "title": f"<i>fail</i> {number}", "status": "failed",
+                   "artifacts": [f"{number:03d}-trace.zip"]} for number in range(85)] +
+                 [{"test_id": f"s.spec.ts › skip {number}", "title": f"skip {number}", "status": "skipped", "artifacts": []}
+                  for number in range(600)])
+        artifacts = [{"name": f"{number:03d}-trace.zip", "size": 3, "content_type": "application/zip",
+                      "test_id": f"f.spec.ts › fail {number}"} for number in range(85)]
+        directory = self.write_run("run-0123456789ab", tests=tests[:100], artifacts=artifacts[:10],
+                                   tests_counts={"failed": 85, "timedOut": 0, "interrupted": 0, "flaky": 0, "skipped": 600},
+                                   artifacts_total=85, resources={"samples": 12, "every_s": 10,
+                                   "run": {"memory_mb": None, "peak_memory_mb": 1843.5, "cpu_percent": None, "peak_cpu_percent": 210.0},
+                                   "session": {"alpha-x-test-php-fpm": {"memory_mb": None, "peak_memory_mb": 300.0,
+                                                                        "cpu_percent": None, "peak_cpu_percent": 40.0}}})
+        (directory / "tests.json").write_text(json.dumps(tests))
+        (directory / "artifacts.json").write_text(json.dumps(artifacts))
+        (directory / "log").write_text("start\nhttps://u:pw@x.example/?token=abc\nend\n")
+        form = {"csrf": self.csrf(), "group": "", "title": "Readers", "level:testenv": "view"}
+        self.assertEqual(self.request("POST", "/groups/save", form)[0], 303)
+        reader, _ = self.new_token("reader", ["readers"])
+        form = {"csrf": self.csrf(), "group": "", "title": "Runners", "level:testenv": "manage"}
+        self.assertEqual(self.request("POST", "/groups/save", form)[0], 303)
+        runner, _ = self.new_token("runner", ["runners"])
+        status, _, body = self.api_call("/api/v1/runs/run-0123456789ab", reader)
+        self.assertEqual((status, body["run"]["tests_total"], len(body["run"]["tests"])), (200, 85, 85), "every failure")
+        status, _, body = self.api_call("/api/v1/runs/run-0123456789ab?status=skipped&offset=590&limit=50", reader)
+        self.assertEqual((body["run"]["tests_total"], len(body["run"]["tests"])), (600, 10))
+        status, _, body = self.api_call("/api/v1/runs/run-0123456789ab?artifacts_offset=80", reader)
+        self.assertEqual((body["run"]["artifacts_total"], len(body["run"]["artifacts"])), (85, 5))
+        status, _, body = self.api_call("/api/v1/runs/run-0123456789ab?status=passed", reader)
+        self.assertEqual(status, 400)
+        self.assertEqual(self.api_call("/api/v1/runs/run-0123456789ab/log", reader)[0], 403, "the log needs manage")
+        status, _, body = self.api_call("/api/v1/runs/run-0123456789ab/log?offset=0&limit=8", runner)
+        self.assertEqual((status, body["log"], body["next_offset"], body["eof"]), (200, "start\n", 6, False))
+        status, _, body = self.api_call(f"/api/v1/runs/run-0123456789ab/log?offset={body['next_offset']}", runner)
+        self.assertIn("https://***@x.example/?token=***", body["log"])
+        self.assertTrue(body["eof"])
+        self.assertEqual(self.api_call("/api/v1/runs/run-0123456789ab/log?offset=x", runner)[0], 400)
+        spec = self.api_call("/api/v1/openapi.json", reader)[2]
+        self.assertIn("/api/v1/runs/{run}/log", spec["paths"])
+        self.assertIn("status", [item["name"] for item in spec["paths"]["/api/v1/runs/{run}"]["get"]["parameters"]])
+        status, _, page = self.request("GET", "/testenv/runs/run-0123456789ab")
+        self.assertIn("1–85 of 85", page)
+        self.assertIn('href="?status=skipped">skipped 600</a>', page)
+        self.assertNotIn("<i>fail</i>", page)
+        self.assertIn("peak 1843.5 MB · 210 % CPU", page)
+        self.assertIn("alpha-x-test-php-fpm", page)
+        status, _, page = self.request("GET", "/testenv/runs/run-0123456789ab?status=skipped&offset=100")
+        self.assertIn("101–200 of 600", page)
+        self.assertIn('href="?status=skipped&offset=200">Next →</a>', html.unescape(page))
+        self.assert_board_cells_labelled(page)
+
     def test_a_project_gets_a_test_target_from_the_forms(self):
         status, _, body = self.request("GET", "/projects/new")
         self.assertIn('name="target_test"', body)

@@ -5788,8 +5788,10 @@ class Page:
         if run.get('errors'):
             body += '<h2>Playwright errors</h2>' + term('\n\n'.join(str(item) for item in run['errors']))
         tests = [item for item in (run.get('tests') or []) if isinstance(item, dict)]
+        body += self.testenv_resources(run.get('resources'))
+        body += self.testenv_test_pager(identifier, run)
         if tests:
-            body += '<h2>Tests that did not pass</h2><div class="scroll"><table class="board"><thead><tr><th scope="col">Test</th>' \
+            body += '<div class="scroll"><table class="board"><thead><tr><th scope="col">Test</th>' \
                     '<th scope="col">State</th><th scope="col">Error</th><th scope="col">Artifacts</th></tr></thead><tbody>'
             for item in tests:
                 links = ' '.join(self.testenv_artifact_link(identifier, name) for name in (item.get('artifacts') or [])
@@ -5804,7 +5806,11 @@ class Page:
             body += '</tbody></table></div>'
         artifacts = [item for item in (run.get('artifacts') or []) if isinstance(item, dict) and item.get('name')]
         if artifacts:
-            body += '<h2>Artifacts</h2><ul>' + ''.join(
+            total = run.get('artifacts_total') if isinstance(run.get('artifacts_total'), int) else len(artifacts)
+            start = run.get('artifacts_offset') if isinstance(run.get('artifacts_offset'), int) else 0
+            more = (f' <a class="btn" href="?artifacts_offset={start + len(artifacts)}">Next {e(min(200, total - start - len(artifacts)))} →</a>'
+                    if start + len(artifacts) < total else '')
+            body += f'<h2>Artifacts <span class="muted">{start + 1}–{start + len(artifacts)} of {total}</span>{more}</h2><ul>' + ''.join(
                 f'<li>{self.testenv_artifact_link(identifier, item["name"])} <span class="muted">{e(size(int(item.get("size") or 0)))}'
                 f' · {e(item.get("content_type") or "")}</span></li>' for item in artifacts) + '</ul>'
         snapshot = run.get('snapshot')
@@ -5840,6 +5846,47 @@ class Page:
                  'authorized_keys (bin/add-project --target test=ssh://… checks and records it). Sessions are refused there '
                  'while it is also a deploy target, unless TEST_SHARED_HOSTS names it (Test settings).</p>')
         return self.layout(f'Test server of {name}', body, section='testenv')
+
+    def testenv_test_pager(self, identifier, run):
+        """The heading of a run's tests: counts per status (each a filter), which ones are shown, and paging."""
+        counts = run.get('tests_counts') if isinstance(run.get('tests_counts'), dict) else {}
+        total = run.get('tests_total') if isinstance(run.get('tests_total'), int) else len(run.get('tests') or [])
+        if not total and not any(isinstance(value, int) and value for value in counts.values()):
+            return ''
+        start = run.get('tests_offset') if isinstance(run.get('tests_offset'), int) else 0
+        chosen = [str(item) for item in (run.get('tests_status') or []) if isinstance(item, str)]
+        shown = len(run.get('tests') or [])
+        filters = ' '.join(f'<a class="btn{" on" if chosen == [status] else ""}" href="?status={status}">{e(status)} '
+                           f'{int(counts.get(status) or 0)}</a>' for status in ('failed', 'timedOut', 'interrupted', 'flaky', 'skipped')
+                           if isinstance(counts.get(status), int) and counts.get(status))
+        pages = []
+        query = f'status={",".join(chosen)}&' if chosen else ''
+        if start:
+            pages.append(f'<a class="btn" href="?{query}offset={max(0, start - 100)}">← Previous</a>')
+        if start + shown < total:
+            pages.append(f'<a class="btn" href="?{query}offset={start + shown}">Next →</a>')
+        return (f'<h2>Tests that did not pass <span class="muted">{start + 1 if shown else 0}–{start + shown} of {total} '
+                f'({e(", ".join(chosen) or "not passed")})</span></h2>'
+                + (f'<p>{filters} <a class="btn" href="?">failures and flaky</a></p>' if filters else '')
+                + (f'<p>{" ".join(pages)}</p>' if pages else ''))
+
+    def testenv_resources(self, resources):
+        """Memory and CPU of the run's container and its session's (sampled; the peaks stay on a finished run)."""
+        if not isinstance(resources, dict) or not resources.get('samples'):
+            return ''
+        def cell(entry):
+            if not isinstance(entry, dict):
+                return '—'
+            def value(key, unit):
+                item = entry.get(key)
+                return f'{item:g} {unit}' if isinstance(item, (int, float)) and not isinstance(item, bool) else '—'
+            now = f'{value("memory_mb", "MB")} · {value("cpu_percent", "% CPU")} now · ' if entry.get('memory_mb') is not None else ''
+            return f'{now}peak {value("peak_memory_mb", "MB")} · {value("peak_cpu_percent", "% CPU")}'
+        rows = [('Run container', cell(resources.get('run')))]
+        rows += [(str(name)[:120], cell(entry)) for name, entry in sorted((resources.get('session') or {}).items())[:20]]
+        every = resources.get('every_s') if isinstance(resources.get('every_s'), int) else 10
+        return (f'<h2>Resources <span class="muted">sampled every {every} s, {int(resources.get("samples") or 0)} samples</span></h2>'
+                + facts([(name, e(text)) for name, text in rows]))
 
     @staticmethod
     def testenv_duration(seconds):
@@ -6634,8 +6681,16 @@ TESTENV_ROUTES = (
                                        '(409, reason cancelled). → 200 {cancelled: true, run: {…}|null}; idempotent. 409 '
                                        'tombstones_full only for a key that names no work yet.',
      (200, 400, 404, 409, 413, 503)),
-    ('GET', '/runs/{run}', 'view', 'A run: status, summary {passed, failed, flaky, skipped, duration_s}, executed, errors and '
-                                   'each test that did not pass.', (200, 400, 404, 503)),
+    ('GET', '/runs/{run}', 'view', 'A run: status, summary {passed, failed, flaky, skipped, duration_s}, executed, errors, '
+                                   'progress, resources, and a page of the tests that did not pass – ?status= (failed, timedOut, '
+                                   'interrupted, flaky, skipped, comma-separated; default all but skipped), failures first, '
+                                   '?offset= &limit= (default 100, at most 1000): tests, tests_total, tests_counts – and of its '
+                                   'artifacts (?artifacts_offset= &artifacts_limit=, default 200; ?test_id= for one test\'s): '
+                                   'artifacts, artifacts_total.', (200, 400, 404, 503)),
+    ('GET', '/runs/{run}/log', 'manage', 'A run\'s log, a page of bytes: ?offset= (default 0) &limit= (default 65536, at most '
+                                          '1048576), cut to whole lines, terminal codes removed, credentials redacted → {log, '
+                                          'offset, next_offset, size, eof}. Follow a running run with offset=next_offset.',
+     (200, 400, 404, 503)),
     ('POST', '/runs/{run}/cancel', 'manage', 'Stop a run: 200 {run} with status cancelled, or cancelling while its '
                                              'processes and containers are not confirmed gone (the timer finishes it). '
                                              'Idempotent: a final or cancelling run is returned as it is, 200; never 409. '
@@ -6699,6 +6754,22 @@ def test_session_helper(arguments, payload=None, timeout=TESTENV_TIMEOUT):
     return 200, data
 
 
+RUN_PAGE_OPTIONS = {'status': re.compile(r'[A-Za-z,]{1,100}'), 'offset': re.compile(r'[0-9]{1,7}'),
+                    'limit': re.compile(r'[0-9]{1,4}'), 'artifacts_offset': re.compile(r'[0-9]{1,7}'),
+                    'artifacts_limit': re.compile(r'[0-9]{1,4}'), 'test_id': re.compile(r'[^\x00-\x1f]{1,800}')}
+
+
+def run_page_options(query):
+    """GET /runs/{id}'s paging of its tests and artifacts as test-session options (each checked again there); a value
+    not of its form is left out (test-session's defaults apply)."""
+    given = []
+    for key, pattern in RUN_PAGE_OPTIONS.items():
+        text = query.get(key, [''])[0]
+        if text and pattern.fullmatch(text):
+            given.append((f'--{key.replace("_", "-")}', text))
+    return given
+
+
 def testenv_intent(method, route, places, body):
     """The audit line of a change before it is made (what is asked; never a patch or a storage state)."""
     body = body if isinstance(body, dict) else {}
@@ -6726,7 +6797,16 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
             if wanted and not re.fullmatch(TESTENV_SESSION, wanted):
                 return 400, {'error': 'session: a session id (ts-…)', 'status': 400}, None
             return (*test_session_helper(['runs', *([('--session', wanted)] if wanted else []), *level]), None)
-        return (*test_session_helper(['run-show', ('--id', run), *level]), None)
+        if route == '/runs/{run}/log':
+            given = []
+            for key in ('offset', 'limit'):
+                text = query.get(key, [''])[0]
+                if text and (not text.isdigit() or len(text) > 13):
+                    return 400, {'error': f'{key}: a number of bytes', 'status': 400}, None
+                if text:
+                    given.append((f'--{key}', text))
+            return (*test_session_helper(['run-log', ('--id', run), *(given or [('--offset', '0')]), '--manage']), None)
+        return (*test_session_helper(['run-show', ('--id', run), *level, *run_page_options(query)]), None)
     if route == '/runs/{run}/cancel':
         status, data = test_session_helper(['cancel', ('--id', run), ('--by', caller)])
         return status, data, f'cancel id={run} result={(data.get("run") or {}).get("status", "-")} status={status}'
@@ -6864,8 +6944,19 @@ def testenv_openapi():
         if route == '/runs' and method == 'GET':
             parameters.append({'name': 'session', 'in': 'query', 'required': False,
                                'schema': {'type': 'string', 'pattern': f'^{TESTENV_SESSION}$'}})
+        if route == '/runs/{run}' and method == 'GET':
+            parameters += [{'name': name, 'in': 'query', 'required': False, 'schema': {'type': 'string', 'pattern': f'^{pattern.pattern}$'}}
+                           for name, pattern in RUN_PAGE_OPTIONS.items()]
+        if route == '/runs/{run}/log':
+            parameters += [{'name': name, 'in': 'query', 'required': False, 'schema': {'type': 'integer', 'minimum': 0}}
+                           for name in ('offset', 'limit')]
         if '{name}' in route:
             ok = {'application/octet-stream': {'schema': {'type': 'string', 'format': 'binary'}}}
+        elif route == '/runs/{run}/log':
+            ok = {'application/json': {'schema': {'type': 'object', 'required': ['log', 'offset', 'next_offset', 'size', 'eof'],
+                                                  'properties': {'log': {'type': 'string'}, 'offset': {'type': 'integer'},
+                                                                 'next_offset': {'type': 'integer'}, 'size': {'type': 'integer'},
+                                                                 'eof': {'type': 'boolean'}}}}}
         elif method == 'GET' and route in envelopes:
             ok = {'application/json': {'schema': {'type': 'object', 'required': list(envelopes[route]),
                                                   'properties': envelopes[route]}}}
@@ -7781,12 +7872,12 @@ def handler(accounts):
                 at = query.get('at', [''])[0]
                 if not at.isdigit() or len(at) > 13:
                     return self.reply(400, page.invalid('at: a byte offset in the log.'))
-                code, data = test_session_helper(['run-log', ('--id', match[1]), ('--offset', at), '--manage'])
+                code, data = test_session_helper(['run-log', ('--id', match[1]), ('--at', at), '--manage'])
                 return self.reply(200 if code == 200 else code, page.testenv_log_window(
                     match[1], data if code == 200 else None, data.get('error') if code != 200 else None))
             match = re.fullmatch(r'/testenv/runs/(' + TESTENV_RUN + ')', path)
             if match:
-                code, data = test_session_helper(['run-show', ('--id', match[1]), *manage])
+                code, data = test_session_helper(['run-show', ('--id', match[1]), *manage, *run_page_options(query)])
                 log = None
                 if code == 200 and manage:
                     found, log = test_session_helper(['run-log', ('--id', match[1]), '--manage'])
