@@ -2183,6 +2183,45 @@ class WebUiTest(Worker):
         self.assertEqual(status, 200, body)
         self.assertIn("--remove-target test --name alpha_shop", html.unescape(body))
 
+    def test_a_refreshing_page_keeps_the_readers_place_with_one_static_script(self):
+        self.testenv_fixture()
+        self.write_run("run-0123456789ab", status="running")
+        status, headers, body = self.request("GET", "/testenv/runs/run-0123456789ab")
+        self.assertEqual(status, 200, body)
+        policy = headers["Content-Security-Policy"]
+        for part in ("default-src 'none'", "script-src 'self'", "connect-src 'self'", "style-src 'self'"):
+            self.assertIn(part, policy)
+        self.assertNotIn("unsafe", policy)
+        self.assertIn('<main data-refresh="5">', body)
+        self.assertIn('<noscript><meta http-equiv="refresh" content="5"></noscript>', body, "the no-JS fallback")
+        self.assertEqual(len(re.findall(r'http-equiv="refresh"', body)), 1, "no meta refresh outside <noscript>")
+        self.assertIn('<script src="/ui.js" defer></script>', body)
+        status, headers, script = self.request("GET", "/ui.js", login=None)
+        self.assertEqual(status, 200, "served before the login, like /ui.css")
+        self.assertEqual(headers["Content-Type"], "text/javascript; charset=utf-8")
+        self.assertEqual((headers["Cache-Control"], headers["X-Content-Type-Options"]), ("no-store", "nosniff"))
+        for needle in ("main[data-refresh]", "busy()", "document.activeElement", ".term", "response.redirected",
+                       "response.ok", "removeAttribute('data-refresh')"):
+            self.assertIn(needle, script)
+        self.assertNotRegex(script, r"https?://", "nothing external")
+        if shutil.which("node"):
+            path = self.root / "ui.js"
+            path.write_text(script)
+            check = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
+            self.assertEqual(check.returncode, 0, check.stderr)
+        self.write_run("run-0123456789ac", status="passed")
+        status, _, body = self.request("GET", "/testenv/runs/run-0123456789ac")
+        self.assertNotIn("data-refresh", body, "an ended run is not refreshed: no endless loop")
+        self.assertNotIn('http-equiv="refresh"', body)
+        for path in ("/", "/projects", "/projects/new", "/testenv", "/testenv/project/alpha_shop", "/testenv/runs/run-0123456789ab",
+                     "/testenv/settings", "/logs", "/actions", "/users", "/access", "/runners", "/files", "/update", "/account"):
+            with self.subTest(path=path):
+                status, _, body = self.request("GET", path)
+                self.assertNotRegex(body, r"<script(?![^>]*\bsrc=\"/ui\.js\")", "no inline script")
+                self.assertNotRegex(body, r"\son[a-z]+\s*=", "no inline event handler")
+                self.assertEqual(body.count('<script src="/ui.js" defer></script>'), 1)
+        self.assertNotRegex(self.request("GET", "/login", login=None)[2], r"<script(?![^>]*\bsrc=\"/ui\.js\")")
+
     def test_only_the_loopback_address_and_complete_settings_are_accepted(self):
         def run(*arguments, **settings):
             return subprocess.run([str(ROOT / "bin/web-ui"), *arguments], env=self.environment(**settings),

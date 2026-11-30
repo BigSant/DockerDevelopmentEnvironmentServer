@@ -2834,7 +2834,124 @@ letter-spacing:.08em;text-transform:uppercase;color:var(--dim)}
 @media (max-width:600px){.ramp,.ramp.backups,.keyhead{grid-template-columns:1fr}.ramp li+li{border-left:none}
 .plate-version{font-size:28px}.keytitle{font-size:22px}h1{font-size:20px}
 input[type=text],input[type=password],textarea,select{font-size:16px}}
+.refresh-note{position:fixed;right:16px;bottom:16px;z-index:5;display:flex;align-items:center;gap:10px;max-width:calc(100vw - 32px);
+padding:10px 12px;background:var(--panel);color:var(--ink);border:1px solid var(--amber-edge);border-radius:4px;font-size:13px}
+.refresh-note[hidden]{display:none}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+"""
+# Served as /ui.js, the UI's only script (the Content-Security-Policy allows script-src 'self', nothing inline). A page
+# that asks for it (<main data-refresh="N">) is fetched again every N seconds and its <main> swapped in, keeping the
+# reader's place: the page's and each log's (.term) scroll position, a log or the page followed when it was at its end.
+# It never refreshes over a form being filled, a focused field or a selection: it pauses and says so, with a button.
+# It stops, and says so, on an error, a login page, or once the page no longer asks to be refreshed (a run that ended).
+SCRIPT = r"""'use strict';
+(function () {
+  var main = document.querySelector('main[data-refresh]');
+  if (!main || !window.fetch || !window.DOMParser) return;
+  var seconds = Math.max(2, parseInt(main.getAttribute('data-refresh'), 10) || 5);
+  var note = document.createElement('div');
+  var text = document.createElement('span');
+  var button = document.createElement('button');
+  note.className = 'refresh-note';
+  note.setAttribute('role', 'status');
+  note.hidden = true;
+  button.type = 'button';
+  button.textContent = 'Refresh';
+  note.appendChild(text);
+  note.appendChild(button);
+  document.body.appendChild(note);
+  var timer = null;
+  var stopped = false;
+
+  function say(message) {
+    text.textContent = message ? message + ' ' : '';
+    note.hidden = !message;
+  }
+
+  function changed(field) {
+    if (field.type === 'hidden' || field.type === 'submit' || field.type === 'button') return false;
+    if (field.type === 'checkbox' || field.type === 'radio') return field.checked !== field.defaultChecked;
+    if (field.tagName === 'SELECT') {
+      for (var i = 0; i < field.options.length; i += 1) {
+        if (field.options[i].selected !== field.options[i].defaultSelected) return true;
+      }
+      return false;
+    }
+    return field.value !== field.defaultValue;
+  }
+
+  function busy() {
+    var active = document.activeElement;
+    if (active && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName) && active.type !== 'hidden') return true;
+    var selection = window.getSelection ? window.getSelection() : null;
+    if (selection && !selection.isCollapsed && String(selection).trim()) return true;
+    var fields = main.querySelectorAll('input, textarea, select');
+    for (var i = 0; i < fields.length; i += 1) {
+      if (changed(fields[i])) return true;
+    }
+    return false;
+  }
+
+  function place() {
+    var page = document.documentElement;
+    return {
+      y: window.scrollY,
+      end: window.scrollY > 0 && window.innerHeight + window.scrollY >= page.scrollHeight - 4,
+      logs: Array.prototype.map.call(main.querySelectorAll('.term'), function (log) {
+        return { top: log.scrollTop, end: log.scrollTop > 0 && log.scrollTop + log.clientHeight >= log.scrollHeight - 4 };
+      })
+    };
+  }
+
+  function restore(saved) {
+    var logs = main.querySelectorAll('.term');
+    for (var i = 0; i < logs.length && i < saved.logs.length; i += 1) {
+      logs[i].scrollTop = saved.logs[i].end ? logs[i].scrollHeight : saved.logs[i].top;
+    }
+    window.scrollTo(0, saved.end ? document.documentElement.scrollHeight : saved.y);
+  }
+
+  function stop(why) {
+    stopped = true;
+    say('Auto refresh stopped: ' + why + '.');
+  }
+
+  function schedule() {
+    if (!stopped && timer === null) timer = window.setTimeout(refresh, seconds * 1000);
+  }
+
+  function refresh(asked) {
+    timer = null;
+    if (stopped) return;
+    if (!asked && document.hidden) { schedule(); return; }
+    if (!asked && busy()) { say('Auto refresh paused while you type or select.'); schedule(); return; }
+    window.fetch(window.location.href, { credentials: 'same-origin', cache: 'no-store' }).then(function (response) {
+      if (response.redirected && /\/login(\?|$)/.test(new URL(response.url).pathname + new URL(response.url).search)) {
+        throw new Error('signed out, reload to sign in');
+      }
+      if (!response.ok) throw new Error('the server answered ' + response.status);
+      return response.text();
+    }).then(function (html) {
+      var page = new DOMParser().parseFromString(html, 'text/html');
+      var fresh = page.querySelector('main');
+      if (!fresh) throw new Error('the page changed');
+      var saved = place();
+      main.innerHTML = fresh.innerHTML;
+      if (page.title) document.title = page.title;
+      restore(saved);
+      say('');
+      if (fresh.hasAttribute('data-refresh')) schedule();
+      else { main.removeAttribute('data-refresh'); stopped = true; }
+    }).catch(function (error) { stop(error.message); });
+  }
+
+  button.addEventListener('click', function () {
+    if (stopped) { window.location.reload(); return; }
+    if (timer !== null) { window.clearTimeout(timer); timer = null; }
+    refresh(true);
+  });
+  schedule();
+}());
 """
 NAVIGATION = (('overview', '/', 'Overview'), ('projects', '/projects', 'Projects'), ('runners', '/runners', 'Runners'), ('access', '/access', 'Access'),
               ('files', '/files', 'Files'),
@@ -3179,7 +3296,10 @@ class Page:
         return f'<input type="hidden" name="csrf" value="{e(self.token)}">'
 
     def layout(self, title, body, refresh=None, section=None):
-        head = f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh else ''
+        # A page that refreshes: /ui.js fetches it again and swaps <main> in (the reader keeps their place); without
+        # JavaScript the <noscript> meta refresh reloads it.
+        head = f'<noscript><meta http-equiv="refresh" content="{int(refresh)}"></noscript>' if refresh else ''
+        marker = f' data-refresh="{int(refresh)}"' if refresh else ''
         marks = self.marks()
         navigation = ''.join(f'<a class="btn{" on" if key == section else ""}" href="{href}">{e(label)}{marks.get(key, "")}</a>'
                              for key, href, label in NAVIGATION if self.can(key))
@@ -3189,12 +3309,14 @@ class Page:
             body = ('<div class="callout"><p>View only: in this section your groups let you see but not change, '
                     'so there are no action buttons.</p></div>' + body)
         return (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-                f'{head}<title>{e(title)} · Server OPS</title><link rel="stylesheet" href="/ui.css"></head><body>'
+                f'{head}<title>{e(title)} · Server OPS</title><link rel="stylesheet" href="/ui.css">'
+                f'<script src="/ui.js" defer></script></head><body>'
                 f'<header class="top"><a class="mark" href="/">OPS<small>{e(socket.gethostname())}</small></a>'
                 f'<nav class="nav">{navigation}</nav><span class="spacer"></span>{busy}'
                 f'<div class="who"><b>{e(time.strftime("%H:%M"))}</b><a href="/account">{e(self.user)}</a>'
                 f'<form class="logout" method="post" action="/logout">{self.csrf_field()}<button>Sign out</button></form>'
-                f'</div></header><main><h1>{e(title)}</h1>{body}</main></body></html>')
+                f'</div></header><main{marker}><h1>{e(title)}</h1>{body}</main>'
+                '</body></html>')
 
     @staticmethod
     def marks():
@@ -6634,8 +6756,10 @@ def handler(accounts):
             self.send_header('X-Content-Type-Options', 'nosniff')
             # same-origin: with no-referrer a browser posts the forms with Origin: null, which the POST check refuses.
             self.send_header('Referrer-Policy', 'same-origin')
-            self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'self'; form-action 'self'; "
-                                                        "frame-ancestors 'none'; base-uri 'none'")
+            # One static script (/ui.js: the refresh that keeps the reader's place) and its fetch of this UI's own pages.
+            self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'self'; script-src 'self'; "
+                                                        "connect-src 'self'; form-action 'self'; frame-ancestors 'none'; "
+                                                        "base-uri 'none'")
             for header in headers:
                 self.send_header(*header)
             self.end_headers()
@@ -6974,6 +7098,8 @@ def handler(accounts):
                 return self.api_get(path, query)
             if path == '/ui.css':  # the login page needs it too; nothing in it is secret
                 return self.reply(200, STYLE, 'text/css; charset=utf-8')
+            if path == '/ui.js':  # static, the same for everyone; nothing in it is secret
+                return self.reply(200, SCRIPT, 'text/javascript; charset=utf-8')
             if path == '/login':
                 if not self.host_ok():
                     return
