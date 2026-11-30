@@ -959,6 +959,7 @@ PASSING = json.dumps({"stats": {"expected": 1, "unexpected": 0, "duration": 1000
         {"status": "expected", "results": [{"status": "passed"}]}]}]}]})
 
 
+@unittest.skipUnless(shutil.which("rsync"), "a remote test target copies with rsync (bin/prepare-host installs it)")
 class RemoteTargetTest(Base):
     """A project whose test target is another Docker host (target.test.env, ssh://): its sessions run there."""
 
