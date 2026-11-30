@@ -1196,11 +1196,11 @@ def make(log, directory, target, *arguments, timeout=3600, run=None, quota=None,
     return code if code or fetched else 1
 
 
-def require_setup():
+def require_setup(capability='test-session-v7', version='5.13.0', what='test sessions'):
     result = subprocess.run(['make', '-s', '-f', str(ROOT / 'setup/docker/project.mk'), 'setup-capabilities'],
                             capture_output=True, text=True, env=child_environment())
-    if 'test-session-v7' not in result.stdout.split():
-        raise Refusal(503, f'setup in {ROOT / "setup"} is too old for test sessions (no test-session-v7, 5.13.0+): '
+    if capability not in result.stdout.split():
+        raise Refusal(503, f'setup in {ROOT / "setup"} is too old for {what} (no {capability}, {version}+): '
                            'bin/update-setup', 'gate_unknown')
 
 
@@ -1907,7 +1907,7 @@ def public_session(data):
                                             'shop_source',
                                             'shop_dropped', 'step', 'error', 'created_by', 'active_run', 'domain',
                                             'client_run_id', 'memory_mb', 'playwright_memory_mb', 'host_problem',
-                                            'egress', 'egress_source', 'fetch_note')}
+                                            'egress', 'egress_source', 'fetch_note', 'media')}
     shown['host'] = data.get('host') or 'local'
     shown.update(created_at=iso(data.get('created_at')), expires_at=iso(data.get('expires_at')),
                  ready_at=iso(data.get('ready_at')), ended_at=iso(data.get('ended_at')),
@@ -2045,6 +2045,7 @@ def create(options):
     else:
         host_separation()
     require_setup()
+    require_setup(MEDIA_CAPABILITY, '5.14.0')
     with on_host(remote):
         require_engine()
     # The newest of origin first (a tests-only project is fetched by nothing else), then the trusted commit of it.
@@ -2325,7 +2326,9 @@ def create_worker(identifier):
         # The session's domain as soon as test-init wrote it into env/test.env (a failure after it still says it).
         advance('test-init', domain=env_value(app / 'env/test.env', 'DOMAIN'))
         check_budget(app, limits)
-        for step, target, arguments in (('test-prepare', 'test-prepare', (f'set={dataset}',)),
+        media, media_shown = session_media(project, dataset, content, place, log)
+        advance('test-prepare', media=media_shown)
+        for step, target, arguments in (('test-prepare', 'test-prepare', (f'set={dataset}', *media)),
                                         ('e2e-install', 'e2e-install', (f'container={identifier}',))):
             advance(step)
             if make(log, app, target, *arguments):
@@ -4473,11 +4476,158 @@ def prune_runs(budget):
     return removed
 
 
+# --- Media sets ----------------------------------------------------------------------------------
+# A data set's media (setup's make media-set, media-set-v1): the images of its sample products, its categories' and
+# manufacturers' images, its language packs and the module uploads (DEPLOY_PROTECTED_PATHS, MEDIA_SET_PATHS), copied
+# read-only from the project's LIVE (ENV=prod) through the build root's Deploy settings, as the nightly files backups
+# are. One per project and data set: MEDIA/<project>/<set>.tar.gz with setup's <set>.tar.gz.json beside it, the
+# refresh's state (<set>.state.json) and log (<set>.log). A session of that data set gets it in its shop copy.
+MEDIA = WORK / 'media-sets'
+MEDIA_FROM = 'prod'
+MEDIA_TIMEOUT = 3600
+MEDIA_CAPABILITY = 'media-set-v1'
+
+
+def media_files(project, name):
+    if not NAME.fullmatch(project or ''):
+        raise Refusal(400, 'project: a project name')
+    if not NAME.fullmatch(name or ''):
+        raise Refusal(400, 'name: a data set name (letters, digits, _ and -)')
+    base = MEDIA / project
+    return {'archive': base / f'{name}.tar.gz', 'meta': base / f'{name}.tar.gz.json', 'state': base / f'{name}.state.json',
+            'log': base / f'{name}.log'}
+
+
+def media_view(project, name):
+    """What a media set holds and how its last refresh went (status: missing, ready, refreshing, failed)."""
+    files = media_files(project, name)
+    archive, meta, state = files['archive'], read_json(files['meta']) or {}, read_json(files['state']) or {}
+    present = archive.is_file() and not archive.is_symlink()
+    shown = {'project': project, 'set': name, 'present': present, 'status': 'ready' if present else 'missing'}
+    if present:
+        made = archive.stat().st_mtime
+        shown.update(created_at=meta.get('created_at') or iso(made), age_s=max(0, int(now() - made)),
+                     archive_bytes=archive.stat().st_size,
+                     **{key: meta.get(key) for key in ('from', 'files', 'bytes', 'images', 'categories', 'manufacturers',
+                                                       'languages', 'paths')})
+    refreshing = state.get('status') == 'refreshing' and alive(state.get('worker'))
+    if state:
+        shown['refresh'] = {'status': 'refreshing' if refreshing else
+                            ('failed' if state.get('status') in ('refreshing', 'failed') else state.get('status')),
+                            'started_at': iso(state.get('started_at')), 'finished_at': iso(state.get('finished_at')),
+                            'by': state.get('by'),
+                            'error': redact(state['error']) if isinstance(state.get('error'), str) else
+                            ('the refresh stopped without finishing' if state.get('status') == 'refreshing' and not refreshing
+                             else None)}
+        if refreshing:
+            shown['status'] = 'refreshing'
+        elif shown['refresh']['status'] == 'failed' and not present:
+            shown['status'] = 'failed'
+    return shown
+
+
+def media_list(project=None):
+    """Every media set there is, and each project's dev one (missing until made)."""
+    names = [project] if project else sorted(
+        path.name for path in PROJECTS.iterdir() if NAME.fullmatch(path.name) and not path.is_symlink()
+        and ((path / '.git').exists() or (path / 'app/.git').exists())) if PROJECTS.is_dir() else []
+    found = []
+    for name in names:
+        sets = {'dev'}
+        directory = MEDIA / name
+        if directory.is_dir() and not directory.is_symlink():
+            sets |= {path.name[:-len('.state.json')] for path in directory.glob('*.state.json')}
+            sets |= {path.name[:-len('.tar.gz')] for path in directory.glob('*.tar.gz')}
+        found += [media_view(name, item) for item in sorted(sets) if NAME.fullmatch(item)]
+    return found
+
+
+def media_refresh(project, name, by, manage):
+    if not manage:
+        raise Refusal(403, 'refreshing a media set needs the permission "manage" of Test environments')
+    files = media_files(project, name)
+    build_root(project)
+    require_setup(MEDIA_CAPABILITY, '5.14.0', 'media sets')
+    real_directory_below(WORK, f'media-sets/{project}')
+    with locked(MEDIA / '.lock'):
+        state = read_json(files['state']) or {}
+        if state.get('status') == 'refreshing' and alive(state.get('worker')):
+            return media_view(project, name), False
+        write_json(files['state'], {'status': 'refreshing', 'started_at': now(), 'by': by})
+        with contextlib.suppress(FileNotFoundError):
+            files['log'].unlink()
+        worker = identity(detach('media-worker', f'--project={project}', f'--name={name}', f'--by={by}'))
+        state = read_json(files['state']) or {}
+        if state.get('status') == 'refreshing' and not state.get('worker'):
+            write_json(files['state'], {**state, 'worker': worker})
+    return media_view(project, name), True
+
+
+def media_worker(project, name, by):
+    """make media-set in the build root's environment repository (as the files backups run make files-backup)."""
+    files = media_files(project, name)
+    with locked(MEDIA / '.lock'):
+        state = read_json(files['state']) or {}
+        write_json(files['state'], {**state, 'worker': identity(os.getpid())})
+    log, error = files['log'], None
+    try:
+        root = build_root(project)
+        directory = next((item for item in (root / 'app', root / 'app/docker')
+                          if (item / 'Makefile').is_file() and (item / 'env').is_dir()), None)
+        if directory is None:
+            raise RuntimeError(f'{root} has no environment repository with env/ (app/)')
+        if not (directory / f'env/{MEDIA_FROM}.env').is_file():
+            raise RuntimeError(f'the project has no env/{MEDIA_FROM}.env here: no LIVE to copy the media set from')
+        say(log, f'media set {name} of {project} from ENV={MEDIA_FROM}, asked by {by}')
+        temporary = files['archive'].with_name(f'.{name}.new.tar.gz')
+        for leftover in (temporary, temporary.with_name(temporary.name + '.json')):
+            with contextlib.suppress(FileNotFoundError):
+                leftover.unlink()
+        code = run_logged(log, ['make', '--no-print-directory', 'media-set', f'ENV={MEDIA_FROM}', f'set={name}',
+                                f'file={temporary}'], cwd=directory, env=child_environment(), timeout=MEDIA_TIMEOUT)
+        if code or not temporary.is_file() or temporary.is_symlink():
+            raise RuntimeError('make media-set timed out' if code == 124 else f'make media-set failed (exit {code}); '
+                               'the media set before it is kept (see its log)')
+        with contextlib.suppress(FileNotFoundError):
+            os.replace(temporary.with_name(temporary.name + '.json'), files['meta'])
+        os.replace(temporary, files['archive'])
+        say(log, f'media set {name}: {files["archive"].stat().st_size} bytes')
+    except Exception as failure:  # noqa: BLE001 - the state must never stay "refreshing"
+        error = str(failure)
+        say(log, f'failed: {error}')
+    with locked(MEDIA / '.lock'):
+        write_json(files['state'], {**(read_json(files['state']) or {}), 'status': 'failed' if error else 'ready',
+                                    'finished_at': now(), 'error': error, 'worker': None})
+
+
+def session_media(project, dataset, content, place, log):
+    """The project's media set of this data set copied into the session's content (it reaches a remote test target with
+    the rest): the make argument and what the session records; nothing when there is none."""
+    files = media_files(project, dataset)
+    archive = files['archive']
+    if not archive.is_file() or archive.is_symlink():
+        say(log, f'no media set {dataset} for {project}: the shop copy has no images or uploads of its own '
+                 '(refresh it on the project\'s Tests page)')
+        return (), None
+    target = real_directory_below(content, 'media') / 'media.tar.gz'
+    with contextlib.suppress(FileNotFoundError):
+        target.unlink()
+    try:
+        os.link(archive, target)
+    except OSError:
+        shutil.copyfile(archive, target)
+    meta = read_json(files['meta']) or {}
+    made = archive.stat().st_mtime
+    say(log, f'media set {dataset}: {meta.get("files", "?")} files, {archive.stat().st_size} bytes, made {iso(made)}')
+    return (f'media={place / "media/media.tar.gz"}',), {'created_at': iso(made), 'files': meta.get('files'),
+                                                        'bytes': meta.get('bytes'), 'from': meta.get('from')}
+
+
 # --- Entry -----------------------------------------------------------------------------------------
 PUBLIC = ('create', 'list', 'show', 'extend', 'destroy', 'run', 'run-show', 'runs', 'artifact', 'snapshot', 'cancel',
           'cancel-key', 'reconcile', 'run-log', 'settings', 'settings-set', 'check-host', 'egress', 'origin',
-          'fetch')
-INTERNAL = ('create-worker', 'destroy-worker', 'run-worker')
+          'fetch', 'media', 'media-refresh')
+INTERNAL = ('create-worker', 'destroy-worker', 'run-worker', 'media-worker')
 
 
 class Parser(argparse.ArgumentParser):
@@ -4685,6 +4835,11 @@ def dispatch(options):
         except Refusal as refusal:
             return answer({**refusal.answer, 'project': options.project, 'commit': commit, 'branch': branch})
         return answer({'project': options.project, 'branch': branch, **found})
+    if command == 'media':
+        return answer({'media_sets': media_list(options.project)})
+    if command == 'media-refresh':
+        shown, started = media_refresh(options.project, options.name or 'dev', options.by, options.manage)
+        return answer({'media_set': shown, 'started': started})
     if command == 'check-host':
         if not NAME.fullmatch(options.project or ''):
             raise Refusal(400, 'project: a project name')
@@ -4722,6 +4877,8 @@ def dispatch(options):
         destroy_worker(options.id)
     elif command == 'run-worker':
         run_worker(options.id)
+    elif command == 'media-worker':
+        media_worker(options.project, options.name, options.by)
     return 0
 
 

@@ -823,9 +823,9 @@ the commands for manual recovery are printed.
 A server installed before the API (e.g. 2026-11-06) is updated by hand, in this order:
 
 1. **Look first** (as the clone's owner, no sudo): `cd ~/setup-server && bin/update --check --server-ref origin/master
-   --setup-ref v5.13.0` – setup must be 5.13.0 or newer for test sessions (`test-session-v7`).
+   --setup-ref v5.14.0` – setup must be 5.14.0 or newer for test sessions (`test-session-v7`, `media-set-v1`).
 2. **Update** (no sudo; it asks for the password of its own `sudo` calls): `bin/update --server-ref origin/master
-   --setup-ref v5.13.0`. It fetches and switches both checkouts, rewrites the installed copies
+   --setup-ref v5.14.0`. It fetches and switches both checkouts, rewrites the installed copies
    (`install-backups`, `install-metrics`, `add-backup-key` and `install-ui --refresh`: `/usr/local/sbin/setup-server-*` and
    every command in `/usr/local/lib/setup-server/bin/`, `bin/test-session` too), restarts the UI, runs the health check
    (these tests, the setup checkout, the runners' PIDs) and returns everything on a failure. It never changes units,
@@ -843,9 +843,9 @@ sudo bin/install-ui --check | grep -E 'would|differs' || echo "install-ui: nothi
 systemctl list-timers setup-server-test-sessions.timer --no-pager      # next run within a minute
 sudo journalctl -u setup-server-test-sessions --since -5min --no-pager  # {"reconciled": []}
 sudo -u setup-ui sudo -n /usr/local/lib/setup-server/bin/test-session list   # {"sessions": []}
-sudo -u setup make -s -f /srv/setup-server/setup/docker/project.mk setup-capabilities  # … test-session-v7
+sudo -u setup make -s -f /srv/setup-server/setup/docker/project.mk setup-capabilities  # … test-session-v7 media-set-v1
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9102/api/v1          # 401 without a token
-curl -s -H "Authorization: Bearer $OPS_TOKEN" http://127.0.0.1:9102/api/v1 | jq '[.endpoints[] | select(.needs == "testenv: manage")] | length'  # 8
+curl -s -H "Authorization: Bearer $OPS_TOKEN" http://127.0.0.1:9102/api/v1 | jq '[.endpoints[] | select(.needs == "testenv: manage")] | length'  # 9
 ```
 
 ### Automatic update of local clones
@@ -1526,8 +1526,25 @@ and runs itself again as the `setup` account; on a systemd host every command ru
 `setup_server_tests.slice` with `MemoryMax=TEST_WORKER_MEMORY_MB` (1536), no swap and at most 1024 tasks, which its
 background workers stay in; root makes the scope and `setpriv --init-groups` drops to `setup` inside it (its own groups,
 the docker group among them, none of root's). The slice (bin/install-ui: `MemoryMax` 6G, `CPUWeight` and `IOWeight`
-20) also holds every session container (`cgroup_parent`) and the timer's unit. Needs setup 5.13.0+ (`test-session-v7`)
+20) also holds every session container (`cgroup_parent`) and the timer's unit. Needs setup 5.14.0+ (`test-session-v7`, `media-set-v1`)
 and Docker Engine 28.2+ (an isolated network gateway; else `503 gate_unknown`).
+
+**Media sets: a data set's images and uploads.** A data set (`database/data/<set>` in the environment repository,
+made by setup's `make db-dataset` from a LIVE copy and committed) holds rows, not files: its products, categories and
+manufacturers would show without images, its languages without their packs, modules without what they upload. A
+**media set** is those files of one data set, made on this server from the project's LIVE (ENV=prod of the build root,
+the same Deploy settings and read-only rsync as the nightly files backups): setup's `make media-set ENV=prod set=<set>`
+reads the set's own files for the image ids (`img/p/1/2/3/123*`), categories (`img/c/<id>*`), manufacturers
+(`img/m/<id>*`), language flags and locales (`translations/<locale>/`, e.g. `lt-LT`), and adds `DEPLOY_PROTECTED_PATHS`
+and `MEDIA_SET_PATHS` (the module uploads). Never in it: PHP and other code or configuration (`*.php`, `.htaccess`,
+`.env*`, keys, `config/`, `app/config/`, `var/`), links, anything else of the tree; a file LIVE lacks is missing, no
+placeholder. At most `MEDIA_SET_MB` (1024) MB, else nothing is written and the previous set stays. It is kept in
+`$WORK/media-sets/<project>/<set>.tar.gz` (account `setup`, 0600) with `<set>.tar.gz.json` (what it holds), the last
+refresh's state and log beside it; a mirror there makes the next refresh copy only what changed. Nothing makes it on a
+timer: **refresh it** from the project's Tests page (*Media set dev* – its age, size, files and counts, *Refresh from
+LIVE*; testenv: manage) or `POST /api/v1/media-sets/refresh`, after the data set changes or when it is old (over 30 days
+is shown red). A refresh runs in the background (at most an hour; one at a time per set); a failure keeps the set before
+it and says why. Every session of that data set made afterwards gets it in its shop copy.
 
 **Test targets: where a project's sessions run.** Server OPS decides, not the caller: each project's test target
 (`bin/add-project --target test=…`, the project page in the UI) – `local` (this host, as before) or
@@ -1658,7 +1675,10 @@ Playwright `TEST_RUN_CPUS` (2): at most 7 CPUs together. Then `make build`, the 
 runs the project's after-load scripts in ENV=test's php-fpm (setup 5.13.0+: the trusted commit's
 `config/after-load/common/*.php`, then `config/after-load/test/*.php`, in name order, cwd the shop – search index,
 sitemap and the like); their output is in the session's log, and a failing one fails the create with its name and exit
-code. The shop code of a branch is counted from
+code. Before `make test-prepare` the project's media set of the session's data set, when there is one, is copied
+into the session (`content/media/`, so it reaches a remote test target too) and passed as `media=`: setup extracts
+it into ENV=test's shop copy (the session's `media` says when it was made, its files and size; without one the log
+says so and the shop has no images of its own). The shop code of a branch is counted from
 the Git listing before anything is read (at most `TEST_CONTENT_FILES` 400 000 files, `TEST_CONTENT_MB` 4096; twice that
 free on the disk), the specs likewise (`TEST_SPECS_FILES` 5000, `TEST_SPECS_MB` 50); what was left out (symlinks,
 special files) is the session's `shop_dropped`. Only `db: "dataset:<name>"`; `backup:prod` is refused (`400`). One live
@@ -1834,6 +1854,8 @@ schemas):
 | `DELETE /test-sessions/{id}` | testenv: manage | `202 {"session": Session}` (status `destroying`; later `destroyed`) |
 | `POST /test-sessions/{id}/snapshot` | testenv: manage | `200 {"run": Run}` with `snapshot`; body `{"path": "/", "role": "guest"}` |
 | `POST /snapshots` | testenv: manage | the same of a real site; body `{"project", "environment": "stage"\|"live", "path"}` |
+| `GET /media-sets[?project=NAME]` | testenv: view | `{"media_sets": [MediaSet…]}`: `set`, `status` (`missing`, `ready`, `refreshing`, `failed`), `created_at`, `age_s`, `bytes`, `files`, `from`, `images`, `categories`, `manufacturers`, `languages`, `refresh {status, started_at, finished_at, by, error}` |
+| `POST /media-sets/refresh` | testenv: manage | `202 {"media_set": MediaSet, "started": true}` (`false`: one is running); body `{"project", "set": "dev"}` |
 | `GET /runs[?session=ID]` | testenv: view | `{"runs": [Run…]}` (newest 200; summaries: no `tests`, `artifacts`, `snapshot`, `errors`) |
 | `POST /runs` | testenv: manage | `202 {"run": Run, "created": true}`; `200 … "created": false` for a known `client_run_id` |
 | `POST /runs/cancel` | testenv: manage | `200 {"cancelled": true, "run": Run\|null}`; body `{"project", "client_run_id"}`; idempotent |

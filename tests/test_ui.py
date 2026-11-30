@@ -2016,7 +2016,7 @@ class WebUiTest(Worker):
         (self.root / "config/test-sessions.env").write_text("TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk\n")
         # setup's capabilities, as bin/test-session asks them (make -f setup/docker/project.mk setup-capabilities).
         (self.tree.root / "setup/docker").mkdir(parents=True, exist_ok=True)
-        (self.tree.root / "setup/docker/project.mk").write_text("setup-capabilities:\n\t@echo test-session-v7\n")
+        (self.tree.root / "setup/docker/project.mk").write_text("setup-capabilities:\n\t@echo test-session-v7 media-set-v1\n")
 
     def user_with(self, name, **levels):
         """A user in a group of its own with these section levels: (login, its CSRF token)."""
@@ -2235,6 +2235,37 @@ class WebUiTest(Worker):
         status, _, body = self.request("GET", "/testenv/settings")
         for key in ("TEST_RUN_WORKER_MEMORY_MB", "TEST_EGRESS", "TEST_EGRESS_DENY"):
             self.assertIn(key, body)
+
+    def test_a_projects_media_set_is_shown_and_refreshed_from_the_page(self):
+        self.testenv_fixture()
+        body = self.request("GET", "/testenv/project/alpha_shop")[2]
+        self.assertIn("Media set dev", body)
+        self.assertIn("none yet", body)
+        media = self.tree.root / "media-sets/alpha_shop"
+        media.mkdir(parents=True)
+        (media / "dev.tar.gz").write_bytes(b"x" * 2048)
+        (media / "dev.tar.gz.json").write_text(json.dumps({"from": "prod", "files": 42, "bytes": 3 * 1048576, "images": 30,
+                                                           "categories": 5, "manufacturers": 2, "languages": ["lt-LT"]}))
+        body = self.request("GET", "/testenv/project/alpha_shop")[2]
+        self.assertIn("3.0 MB in 42 files", body)
+        self.assertIn("30 product images, 5 categories, 2 manufacturers, lt-LT", body)
+        self.assertIn("made 0 min ago", body)
+        self.assertIn('value="testenv-media"', body)
+        token, _ = self.new_token("viewer", [self.agents_group(testenv="view")])
+        status, _, listed = self.api_call("/api/v1/media-sets?project=alpha_shop", token)
+        self.assertEqual(status, 200, listed)
+        found = listed["media_sets"]
+        self.assertEqual([(item["set"], item["status"], item["files"]) for item in found], [("dev", "ready", 42)])
+        status, _, body = self.preview("testenv-media", project="alpha_shop", set="dev")
+        self.assertEqual(status, 200, body)
+        self.assertIn("/api/v1/media-sets/refresh", body)
+        pending = re.search(r'name="pending" value="([^"]+)"', body)[1]
+        status, headers, body = self.request("POST", "/run", {"csrf": self.csrf(), "pending": pending})
+        self.assertEqual((status, headers.get("Location")), (303, "/testenv/project/alpha_shop"), body)
+        self.assertTrue(self.sudo_calls("test-session media-refresh --project=alpha_shop --name=dev --by=user:admin --manage"))
+        self.assertIn("media-refresh project=alpha_shop set=dev started=True status=200", self.log.read_text())
+        watcher, token = self.user_with("watcher", testenv="view")
+        self.assertNotIn('value="testenv-media"', self.request("GET", "/testenv/project/alpha_shop", login=watcher)[2])
 
     def test_the_build_roots_origin_tip_is_shown_fetched_and_a_newer_one_said(self):
         self.testenv_fixture()
