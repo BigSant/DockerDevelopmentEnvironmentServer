@@ -2780,12 +2780,13 @@ RETRY = re.compile(r'\s*\(retry #\d+\)\s*$')
 PROGRESS_READ = 2 * 1024 * 1024  # at most this much new log is read per look
 PROGRESS_KEEP = 20  # the last finished tests kept
 PROGRESS_FAILURES = 200
-PROGRESS_FORMAT = 2  # progress.json of another layout is read again from the log's start
+PROGRESS_FORMAT = 3  # progress.json of another layout is read again from the log's start
 
 
 def progress_phase(total, workers):
     return {'total': total, 'workers': workers, 'done': 0, 'passed': 0, 'failed': 0, 'skipped': 0, 'flaky': 0,
-            'seconds': 0.0, 'timed': 0, 'finished': False, 'tests': {}, 'titles': {}, 'running': {}, 'summary': {}}
+            'seconds': 0.0, 'timed': 0, 'finished': False, 'tests': {}, 'titles': {}, 'running': {}, 'summary': {},
+            'places': {}}
 
 
 SUMMARY_KEYS = {'passed': 'passed', 'failed': 'failed', 'flaky': 'flaky', 'skipped': 'skipped', 'did not run': 'skipped',
@@ -2842,12 +2843,9 @@ def progress_line(state, text, at):
             phase['seconds'] += seconds
             phase['timed'] += 1
         progress_count(phase)
+        phase['places'][index] = [key, at]  # its latest line: the failures are one per test, with its final status
         entry = {'status': status, 'title': key, 'at': at, 'phase': len(phases)}
         state['last'] = (state['last'] + [entry])[-PROGRESS_KEEP:]
-        failures = [item for item in state['failures'] if not (item['title'] == key and item['phase'] == len(phases))]
-        if status == 'failed':
-            failures.append(entry)
-        state['failures'] = failures[-PROGRESS_FAILURES:]
         return
     match = RUNNING_LINE.fullmatch(text)
     if match and len(phase['running']) < 64:
@@ -2892,10 +2890,40 @@ def run_progress(identifier, final=False):
             state['offset'] += end
         state['final'] = bool(final)
         write_json(directory / 'progress.json', state)
-    return progress_view(state, final)
+    return progress_view(state, final, identifier)
 
 
-def progress_view(state, final):
+def progress_failures(state):
+    """One entry per test whose latest status is failed (a test that passed on its retry is flaky, not here)."""
+    found = []
+    for number, phase in enumerate(state['phases'], 1):
+        for index, status in phase['tests'].items():
+            if status == 'failed' and index in phase['places']:
+                title, at = phase['places'][index]
+                found.append({'status': 'failed', 'title': title, 'at': at, 'phase': number})
+    found.sort(key=lambda item: item['at'])
+    return found[-PROGRESS_FAILURES:]
+
+
+def report_failures(identifier, state):
+    """A finished run's failures as Playwright's JSON report has them (tests.json: failed, timed out, interrupted), each
+    with its place in the log when a line of its file and title is found there; None without a report."""
+    tests = read_json(run_dir(identifier) / 'tests.json')
+    if not isinstance(tests, list):
+        return None
+    places = [(title, at, number) for number, phase in enumerate(state['phases'], 1) for title, at in phase['places'].values()]
+    found = []
+    for item in tests:
+        if not isinstance(item, dict) or item.get('status') not in ('failed', 'timedOut', 'interrupted'):
+            continue
+        file, title = str(item.get('file') or ''), str(item.get('title') or '')
+        place = next(((at, number) for line, at, number in reversed(places)
+                      if line.endswith(' › ' + title.split(' › ')[-1]) and (not file or file in line)), (None, None))
+        found.append({'status': 'failed', 'title': f'{file} › {title}' if file else title, 'at': place[0], 'phase': place[1]})
+    return found[:PROGRESS_FAILURES]
+
+
+def progress_view(state, final, identifier=None):
     """What the API and the page show of a progress state (no per-test map)."""
     phases = []
     for phase in state['phases']:
@@ -2916,7 +2944,10 @@ def progress_view(state, final):
             'skipped': sum(item['skipped'] for item in phases), 'flaky': sum(item['flaky'] for item in phases),
             'eta_s': None if final else
             (sum(item['eta_s'] for item in phases[-1:] if item['eta_s'] is not None) or None),
-            'last': list(reversed(state['last'])), 'failures': state['failures'], 'final': bool(final)}
+            'last': list(reversed(state['last'])),
+            # Once the run has ended its report is the truth (the log's lines may not tell a retried test apart).
+            'failures': (report_failures(identifier, state) if final and identifier else None) or progress_failures(state),
+            'final': bool(final)}
 
 
 RUN_LOG_LIMIT = 64 * 1024  # the end of a run's log the UI shows

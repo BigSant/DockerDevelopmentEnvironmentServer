@@ -1395,6 +1395,29 @@ class ProgressTest(Base):
         self.assertEqual((third["passed"], third["failed"], third["skipped"], third["done"], third["state"]),
                          (228, 85, 657, 970, "finished"), "Playwright's own summary is authoritative")
 
+    def test_the_failures_are_one_per_test_and_the_report_decides_once_it_has_ended(self):
+        lines = ["Running 4 tests using 2 workers",
+                 "  ✘  1 [c] › a.spec.ts:1:1 › A (1s)", "  ✘  2 [c] › c.spec.ts:1:1 › C (1s)",
+                 "  ✓  5 [c] › a.spec.ts:1:1 › A (retry #1) (1s)", "  ✘  6 [c] › c.spec.ts:1:1 › C (retry #1) (1s)",
+                 "  ✘  3 [c] › e.spec.ts:2:1 › E (1s)", "  ✘  4 [c] › f.spec.ts:2:1 › F (1s)"]
+        directory = self.log_run("\n".join(lines) + "\n")
+        live = self.ts.run_progress("run-0123456789ab")
+        self.assertEqual([item["title"] for item in live["failures"]],
+                         ["[c] › c.spec.ts:1:1 › C", "[c] › e.spec.ts:2:1 › E", "[c] › f.spec.ts:2:1 › F"],
+                         "C once (failed twice), A not at all (it passed on its retry: flaky)")
+        self.assertEqual(live["phases"][0]["flaky"], 1)
+        # Playwright's report of the finished run: C and E failed, F timed out (and the log cannot tell more).
+        (directory / "tests.json").write_text(json.dumps([
+            {"file": "c.spec.ts", "title": "C", "status": "failed"}, {"file": "e.spec.ts", "title": "E", "status": "failed"},
+            {"file": "f.spec.ts", "title": "F", "status": "timedOut"}, {"file": "a.spec.ts", "title": "A", "status": "flaky"},
+            {"file": "z.spec.ts", "title": "Z", "status": "skipped"}]))
+        final = self.ts.run_progress("run-0123456789ab", final=True)
+        self.assertEqual([(item["title"], item["at"] is not None) for item in final["failures"]],
+                         [("c.spec.ts › C", True), ("e.spec.ts › E", True), ("f.spec.ts › F", True)],
+                         "the report's failures, each still at its place in the log")
+        at = final["failures"][0]["at"]
+        self.assertTrue(("\n".join(lines) + "\n").encode()[at:].lstrip().startswith("✘  6".encode()), "C's last attempt")
+
     def test_no_reporter_lines_garbage_and_a_shrunken_log(self):
         self.log_run(b"$ make e2e-install\nnpm warn something\n\xff\xfe\x00 binary \x1b]0;title\x07\n" +
                      "  ✓  1 not a test line\n".encode())
