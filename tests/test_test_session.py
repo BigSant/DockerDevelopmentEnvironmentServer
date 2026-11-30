@@ -37,6 +37,7 @@ FAKE_DOCKER = r'''#!/bin/sh
 # The tests' docker: every call logged; answers from files next to the log.
 here=$(dirname "$0")
 printf '%s\n' "$*" >> "$here/docker.log"
+[ -z "$DOCKER_HOST" ] || printf '%s %s\n' "$DOCKER_HOST" "$*" >> "$here/docker.hosts"
 case "$1 $2" in
   "info --format") case "$*" in *"{{.ID}}"*) echo "FAKE:DAEMON:ID";; *) cat "$here/root.txt";; esac;;
   "version --format") cat "$here/version.txt" 2>/dev/null || echo 29.0.0;;
@@ -71,7 +72,8 @@ def load(root):
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader("test_session", loader))
     with patch.dict(os.environ, {"SETUP_SERVER_ROOT": str(root / "srv"), "SETUP_SERVER_CONFIG": str(root / "etc"),
                                  "SETUP_SERVER_PROC": str(root / "proc"), "SETUP_SERVER_HANDOFF": str(root / "handoff"),
-                                 "SETUP_SERVER_PATH": f"{root / 'fakebin'}:{os.environ['PATH']}"}):
+                                 "SETUP_SERVER_PATH": f"{root / 'fakebin'}:{os.environ['PATH']}",
+                                 "SETUP_SERVER_REMOTE_PATH": f"{root / 'remotebin'}:{os.environ['PATH']}"}):
         loader.exec_module(module)
     return module
 
@@ -928,6 +930,134 @@ class WebCommandsTest(Base):
         self.assertEqual(oct((self.root / "etc/test-sessions.env").stat().st_mode & 0o777), "0o644")
         self.assertEqual(self.ts.settings()["TEST_BUILD_CACHE_GB"], 20)
         self.assertEqual({row["key"]: row["value"] for row in view["settings"]}["TEST_HOST_ROLE"], "dedicated")
+
+
+# The remote test host: ssh runs the command here (so rsync's own protocol works through it, into a directory that
+# stands for the remote), unless ssh.down says the host cannot be reached.
+FAKE_SSH = r"""#!/bin/sh
+here=$(dirname "$0")
+printf '%s\n' "$*" >> "$here/ssh.log"
+while [ $# -gt 0 ]; do case "$1" in -o|-l|-p) shift 2;; -*) shift;; *) break;; esac; done
+host=$1; shift
+[ ! -f "$here/ssh.down" ] || { echo "ssh: connect to host $host port 22: Connection refused" >&2; exit 255; }
+exec sh -c "$*"
+"""
+# setup's make on the remote: what each target leaves that this host reads back.
+REMOTE_MAKE = r"""#!/bin/sh
+printf '%s %s\n' "$PWD" "$*" >> "LOG"
+case "$2" in
+  test-init) mkdir -p .generated/test
+             echo '{"memory_mb": 3000, "cpus": 6, "services": ["php-fpm"]}' > .generated/test/session-budget.json
+             echo DOMAIN=alpha.test.local >> env/test.env;;
+  e2e) mkdir -p .generated/test/data/playwright
+       printf '%s' 'REPORT' > .generated/test/data/playwright/report.json;;
+esac
+exit 0
+"""
+PASSING = json.dumps({"stats": {"expected": 1, "unexpected": 0, "duration": 1000}, "suites": [
+    {"title": "home.spec.ts", "file": "home.spec.ts", "specs": [{"title": "home", "file": "home.spec.ts", "tests": [
+        {"status": "expected", "results": [{"status": "passed"}]}]}]}]})
+
+
+@unittest.skipUnless(shutil.which("rsync"), "a remote test target copies with rsync (bin/prepare-host installs it)")
+class RemoteTargetTest(Base):
+    """A project whose test target is another Docker host (target.test.env, ssh://): its sessions run there."""
+
+    def setUp(self):
+        super().setUp()
+        self.remote = self.root / "remote"
+        self.remote.mkdir()
+        (self.root / "fakebin/ssh").write_text(FAKE_SSH)
+        (self.root / "fakebin/ssh").chmod(0o755)
+        (self.root / "remotebin").mkdir()
+        self.make_log = self.root / "remote-make.log"
+        (self.root / "remotebin/make").write_text(REMOTE_MAKE.replace("LOG", str(self.make_log)).replace("REPORT", PASSING))
+        (self.root / "remotebin/make").chmod(0o755)
+        (self.ts.ROOT / "setup/docker").mkdir(parents=True)
+        (self.ts.ROOT / "setup/docker/project.mk").write_text("# setup\n")
+        (self.project / "target.test.env").write_text(f"DEPLOY_CONTEXT=setup-alpha-test\nDEPLOY_SSH=tests@vm.example\n"
+                                                      f"DEPLOY_PATH={self.remote}\n")
+
+    def hosts(self):
+        path = self.root / "fakebin/docker.hosts"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def ready(self):
+        made = self.ts.create(self.options())[0]
+        self.assertEqual(made["host"], "vm.example")
+        self.ts.create_worker(made["id"])
+        session = self.ts.find_session(made["id"])
+        self.assertEqual(session["status"], "ready", (self.ts.SESSIONS / "alpha/log").read_text()[-3000:])
+        return session
+
+    def test_a_session_runs_on_its_remote_test_target_and_reads_like_a_local_one(self):
+        session = self.ready()
+        there = self.remote / "test-sessions/alpha"
+        self.assertTrue((there / "repo/Makefile").is_file() or (there / "repo/app/Makefile").is_file(), "the trusted tree is there")
+        self.assertTrue((self.remote / "setup/docker/project.mk").is_file(), "setup goes with it")
+        steps = [line.split()[2] for line in self.make_log.read_text().splitlines()]
+        self.assertEqual(steps, ["build", "test-init", "test-prepare", "e2e-install"])
+        self.assertTrue(all(line.startswith(str(there)) for line in self.make_log.read_text().splitlines()), "make runs there")
+        app = self.ts.session_app(session)
+        self.assertIn("DOMAIN=alpha.test.local", (app / "env/test.env").read_text(), "what test-init wrote came back")
+        self.assertIn(f"E2E_TESTS_DIRECTORY={there}/content/tests", (app / "env/test.env").read_text(), "the remote's own paths")
+        self.assertEqual((session["domain"], session["host"]), ("alpha.test.local", "vm.example"))
+        self.assertTrue(any(line.startswith("ssh://tests@vm.example network") for line in self.hosts()), "its Docker is there")
+        run, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
+        self.ts.run_worker(run["id"])
+        ended = self.ts.public_run(self.ts.find_run(run["id"]))
+        self.assertEqual((ended["status"], ended["summary"]["passed"], ended["host"]), ("passed", 1, "vm.example"),
+                         (self.ts.run_dir(run["id"]) / "log").read_text()[-3000:])
+        self.assertTrue(any("events --filter event=oom" in line and line.startswith("ssh://tests@vm.example") for line in self.hosts()))
+        self.refused(400, self.ts.start_run, {"target": "test", "session": session["id"], "storage_states": {"admin": "x"}},
+                     "t", True, {"admin": "{}"}, reason="storage_state_unsupported")
+        # The host goes away: the teardown says so and stays to be tried again; nothing is reported as gone.
+        (self.root / "fakebin/ssh.down").write_text("")
+        self.ts.destroy(session["id"], "t", wait=True)
+        stuck = self.ts.find_session(session["id"])
+        self.assertEqual(stuck["status"], "destroying")
+        self.assertIn("vm.example cannot be reached", stuck["cleanup"])
+        self.assertTrue(there.exists())
+        (self.root / "fakebin/ssh.down").unlink()
+        self.ts.destroy_worker(session["id"])
+        self.assertEqual(self.ts.find_session(session["id"])["status"], "destroyed")
+        self.assertFalse(there.exists(), "its copy on the remote is removed")
+        self.assertTrue(any(line.startswith("ssh://tests@vm.example compose -p alpha-") and " down " in line for line in self.hosts()))
+
+    def test_an_unreachable_host_is_said_and_never_destroys_by_a_floor_it_cannot_read(self):
+        session = self.ready()
+        (self.root / "fakebin/ssh.down").write_text("")
+        self.ts.reconcile()
+        seen = self.ts.find_session(session["id"])
+        self.assertEqual(seen["status"], "ready")
+        self.assertIn("vm.example cannot be reached", self.ts.public_session(seen)["host_problem"])
+        (self.root / "fakebin/ssh.down").unlink()
+        self.ts.reconcile()
+        self.assertIsNone(self.ts.public_session(self.ts.find_session(session["id"]))["host_problem"])
+
+    def test_a_remote_host_that_also_deploys_needs_the_operators_acceptance(self):
+        other = self.ts.PROJECTS / "beta"
+        other.mkdir()
+        (other / "target.prod.env").write_text("DEPLOY_CONTEXT=setup-beta-prod\nDEPLOY_SSH=deploy@VM.example\nDEPLOY_PATH=/home/deploy/beta\n")
+        answer = self.refused(503, self.ts.create, self.options(), reason="host_unconfigured")
+        self.assertIn("vm.example is also a deploy target (beta prod)", answer["error"])
+        self.assertFalse(self.ts.check_host("alpha")["ok"])
+        self.config("TEST_SHARED_HOSTS=vm.example\n")
+        self.assertEqual(self.ts.create(self.options())[0]["host"], "vm.example")
+        checks = {item["name"]: item for item in self.ts.check_host("alpha")["checks"]}
+        self.assertTrue(checks["ssh"]["ok"] and checks["separation"]["ok"] and checks["docker"]["ok"], checks)
+        self.assertEqual(self.ts.deploy_signals(), ["beta has a deploy target (target.prod.env)"],
+                         "alpha's test target is never a deploy signal")
+
+    def test_without_a_test_target_the_default_decides(self):
+        (self.project / "target.test.env").unlink()
+        self.assertEqual(self.ts.test_target(self.project), {}, "unset: this host (TEST_TARGET_DEFAULT=local)")
+        self.config("TEST_TARGET_DEFAULT=none\n")
+        self.refused(409, self.ts.create, self.options(), reason="no_test_target")
+        (self.project / "target.test.env").write_text("DEPLOY_CONTEXT=default\nDEPLOY_SSH=\nDEPLOY_PATH=/x\n")
+        self.assertEqual(self.ts.test_target(self.project), {}, "test=local")
+        (self.project / "target.test.env").write_text("DEPLOY_SSH=tests@vm.example\nDEPLOY_PATH=relative\n")
+        self.refused(503, self.ts.test_target, self.project, reason="project_unconfigured")
 
 class DigestTest(Base):
     """2, 14: the report and its attachments are the container's: read inside the results, bounded."""

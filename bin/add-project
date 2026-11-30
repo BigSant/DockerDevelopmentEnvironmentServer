@@ -27,7 +27,6 @@ ACCOUNT=${SETUP_SERVER_USER:-setup}
 check=0
 shared_key=0
 monorepo=0
-tests_only=0
 given_name=
 targets=()
 usage() {
@@ -44,8 +43,7 @@ Usage: sudo $0 [--check] [--shared-key] [--monorepo] [--target [ENV=][files:]loc
   --monorepo     ENV_REPO_URL holds the environment in app/ and the code in app/public/: it is cloned as the
                  build root itself (no CODE_REPO_URL; app/Makefile required). Each environment needs a target
                  of its own outside the checkout (stage=local:/PATH, prod=local:/PATH or ssh://), not local
-  --tests-only   a host for test sessions only (TEST_HOST_ROLE=dedicated): the build root without a deploy target;
-                 nothing of the project deploys from this host. Not with --target
+  --tests-only   the old name of --target test=local
   --shared-key   GitHub: clone with the account's own key (a machine user that reads every repository)
                  instead of a deploy key per repository
   --target       where stage/prod deploy (target.env), required for a new project: local = this host, the build root, the
@@ -57,6 +55,9 @@ Usage: sudo $0 [--check] [--shared-key] [--monorepo] [--target [ENV=][files:]loc
                  ENV=... registers one environment (target.<env>.env): stage, prod or one
                  of the project's STAGE_ENVIRONMENTS (e.g. demo=...; without its own target an environment
                  deploys to target.env).
+                 test=local or test=ssh://USER@HOST/PATH: where the project's test sessions run (target.test.env;
+                 never a deploy): this host, or a Docker host (28.2+, with rsync, make, python3 and git) reached
+                 with the account's key. A project may have only a test target.
                  Repeatable. Without it a rerun keeps the registered target.
   --remove-target ENV
                  delete the environment's own target (target.<env>.env, and its Docker context setup-NAME-ENV) of
@@ -72,7 +73,7 @@ while [ $# -gt 0 ]; do
         --remove-target) remove_target=${2:?--remove-target needs ENV}; shift ;;
         --shared-key) shared_key=1 ;;
         --monorepo) monorepo=1 ;;
-        --tests-only) tests_only=1 ;;
+        --tests-only) targets+=(test=local) ;;  # the old name of --target test=local
         --name) given_name=${2:?--name needs NAME}; shift ;;
         --target) targets+=("${2:?--target needs local, ssh://USER@HOST/PATH or files:…}"); shift ;;
         -h|--help) usage; exit 0 ;;
@@ -105,7 +106,7 @@ if [ -n "$remove_target" ]; then
     # The names --target ENV= accepts (split_target): stage, prod or one of the project's STAGE_ENVIRONMENTS.
     [[ "$remove_target" =~ ^[a-z][a-z0-9]{1,15}$ ]] \
         || { echo "--remove-target $remove_target: ENV is stage, prod or an extra environment (lowercase letters and digits, 2-16)" >&2; exit 64; }
-    case "$remove_target" in local|test) echo "--remove-target $remove_target: $remove_target is not a deploy environment" >&2; exit 64 ;; esac
+    case "$remove_target" in local) echo "--remove-target local: local is not a deploy environment" >&2; exit 64 ;; esac
     if [ "$check" = 0 ] && [ "$(id -u)" != 0 ]; then
         echo "Run with sudo (or use --check)" >&2
         exit 77
@@ -125,7 +126,7 @@ if [ -n "$remove_target" ]; then
         fi
         exit 65
     fi
-    if [ -L "$shared" ] || [ ! -f "$shared" ]; then
+    if [ "$remove_target" != test ] && { [ -L "$shared" ] || [ ! -f "$shared" ]; }; then
         echo "$remove_target would have no target (there is no shared $shared); register another with --target $remove_target=… first" >&2
         exit 65
     fi
@@ -433,7 +434,7 @@ target_lines() {  # target_lines ENV SPEC — the target.env lines of one target
     fi
     # The account's own key; a new host key is recorded on first contact and shown below.
     if ! ids=$(as_account ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new "$ssh" \
-               "id -u; id -g; docker version --format '{{.Server.Version}}' 2>/dev/null || echo no-docker; test -d '$path' && test -w '$path' && echo writable || echo not-writable" 2>&1); then
+               "id -u; id -g; docker version --format '{{.Server.Version}}' 2>/dev/null || echo no-docker; test -d '$path' && test -w '$path' && echo writable || echo not-writable; for tool in rsync make python3 git; do command -v \$tool >/dev/null || printf '%s ' \$tool; done; echo" 2>&1); then
         echo "==> Needs attention: $ACCOUNT cannot log in to $ssh without a password." >&2
         echo "    Add this key to ~${user:-<user>}/.ssh/authorized_keys on $host, then run this again:" >&2
         sed 's/^/    /' "$ROOT/.ssh/id_ed25519.pub" >&2 2>/dev/null || echo "    (no $ROOT/.ssh/id_ed25519.pub: run bin/prepare-host)" >&2
@@ -444,6 +445,12 @@ target_lines() {  # target_lines ENV SPEC — the target.env lines of one target
     [[ "${ids[0]:-}" =~ ^[0-9]+$ && "${ids[1]:-}" =~ ^[0-9]+$ ]] || { echo "Unexpected answer from $ssh: ${ids[*]}" >&2; exit 1; }
     [ "${ids[2]:-}" != no-docker ] || { echo "$ssh: docker does not answer for ${user:-the login} (install Docker, add the user to the docker group)" >&2; exit 1; }
     [ "${ids[3]:-}" = writable ] || { echo "$ssh: $path is missing or not writable for ${user:-the login}; create it" >&2; exit 1; }
+    if [ "$environment" = test ]; then
+        # A test host runs setup's make for the sessions (rsync'd there) and needs Docker 28.2+ (an isolated gateway).
+        [ -z "${ids[4]:-}" ] || { echo "$ssh: a test host needs ${ids[4]}(apt install rsync make python3 git)" >&2; exit 1; }
+        [ "$(printf '%s\n%s\n' 28.2 "${ids[2]}" | sort -V | head -n1)" = 28.2 ] \
+            || { echo "$ssh: Docker ${ids[2]}: a test host needs Docker Engine 28.2 or newer" >&2; exit 1; }
+    fi
     if as_account docker context inspect "$context" >/dev/null 2>&1; then
         as_account docker context update "$context" --docker "host=ssh://$ssh" >/dev/null
     else
@@ -457,7 +464,12 @@ split_target() {  # split_target [ENV=]SPEC — sets environment (empty: every e
     # ENV= in front: stage, prod or a stage-class environment the project lists (setup's STAGE_ENVIRONMENTS, e.g. demo).
     if [[ "$spec" =~ ^([a-z][a-z0-9]{1,15})=(.*)$ ]]; then
         environment=${BASH_REMATCH[1]} spec=${BASH_REMATCH[2]}
-        case "$environment" in local|test) echo "--target $1: $environment is not a deploy environment" >&2; exit 64 ;; esac
+        case "$environment" in local) echo "--target $1: local is not a deploy environment" >&2; exit 64 ;; esac
+        # test: where the project's test sessions run (never a deploy): this host, or a Docker host over SSH.
+        if [ "$environment" = test ] && ! { [ "$spec" = local ] || [[ "$spec" == ssh://* ]]; }; then
+            echo "--target $1: a test target is local (this host) or ssh://USER@HOST/PATH (a Docker host); not files: or local:/PATH" >&2
+            exit 64
+        fi
     fi
 }
 place_of() {  # place_of ENV SPEC — where a target deploys, comparable between environments: this host's directories resolved
@@ -475,6 +487,7 @@ check_monorepo_targets() {  # with --monorepo: each environment its own place, t
     local target environment spec file place envs=() places=() i j a b
     for target in "${targets[@]}"; do
         split_target "$target"
+        [ "$environment" != test ] || continue  # where test sessions run: no deploy place
         [ -n "$environment" ] || monorepo_refusal "$target" "no environment in front (stage=, prod=): one place for every environment"
         place=$(place_of "$environment" "$spec") || exit
         envs+=("$environment") places+=("$place")
@@ -483,6 +496,7 @@ check_monorepo_targets() {  # with --monorepo: each environment its own place, t
     for file in "$build_root"/target.*.env; do
         [ -f "$file" ] || continue
         environment=${file##*/target.} environment=${environment%.env}
+        [ "$environment" != test ] || continue
         [[ " ${envs[*]} " != *" $environment "* ]] || continue  # given again: replaced
         spec=$(sed -n 's/^DEPLOY_PATH=//p' "$file" 2>/dev/null | tail -n 1)
         [ -n "$spec" ] || continue
@@ -542,10 +556,7 @@ registered=
 for file in "$build_root/target.env" "$build_root"/target.*.env; do
     if [ -f "$file" ]; then registered+="$file "; fi
 done
-if [ "$tests_only" = 1 ]; then
-    [ ${#targets[@]} -eq 0 ] || { echo "--tests-only registers no deploy target: not with --target" >&2; exit 64; }
-    [ -z "$registered" ] || { echo "--tests-only: $build_root has a deploy target ($registered): this host deploys it" >&2; exit 65; }
-elif [ ${#targets[@]} -eq 0 ] && [ -z "$registered" ]; then
+if [ ${#targets[@]} -eq 0 ] && [ -z "$registered" ]; then
     echo "Name the deploy target: --target local (this host, the build root $build_root) or" >&2
     echo "--target ssh://USER@HOST/PATH (another server), files:ssh://USER@HOST/PATH for a server without Docker (only the" >&2
     echo "code is copied); stage=/prod=/demo= in front for one environment." >&2
@@ -556,7 +567,7 @@ if [ "$monorepo" = 0 ] && [ -d "$build_root/.git" ]; then
     exit 65
 fi
 # Every target is checked (and a remote one reached) before anything of the project is created.
-[ "$monorepo" = 0 ] || [ "$tests_only" = 1 ] || check_monorepo_targets
+[ "$monorepo" = 0 ] || check_monorepo_targets
 for target in "${targets[@]}"; do prepare_target "$target"; done
 if [ "$monorepo" = 1 ]; then
     clone_monorepo "$env_repo"
@@ -567,9 +578,6 @@ else
 fi
 if [ ${#targets[@]} -gt 0 ]; then
     for index in "${!planned_files[@]}"; do write_target "$index"; done
-elif [ "$tests_only" = 1 ]; then
-    echo "==> no deploy target (--tests-only): test sessions only (test-session create --project=$name)"
-    exit 0
 else
     echo "==> deploy target kept: $registered(change it with --target)"
 fi

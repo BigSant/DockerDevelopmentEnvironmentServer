@@ -6,7 +6,7 @@ RUN printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d \
     && chmod +x /usr/sbin/policy-rc.d \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        ca-certificates docker.io git make openssh-client php-cli python3 systemd \
+        ca-certificates docker.io git make openssh-client php-cli python3 rsync systemd \
     && rm -rf /var/lib/apt/lists/*
 
 ARG CI_UID=1000
