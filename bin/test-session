@@ -2775,12 +2775,13 @@ PHASE_LINE = re.compile(r'\bRunning (\d{1,7}) tests? using (\d{1,3}) workers?\b'
 # "  ✓  239 [chromium] › tests/a.spec.ts:3:5 › title (6.6s)"; a retry ends its title with "(retry #N)".
 RESULT_LINE = re.compile(r'\s*(✓|✘|°|ok|x|-)\s+(\d{1,7})\s+(.*?(?:›|>).*?)(?:\s+\((\d+(?:\.\d+)?)(ms|s|m)\))?\s*$')
 RUNNING_LINE = re.compile(r'\s+(\d{1,7})\s+(\[[^\]]{1,80}\]\s+›.*?)\s*$')
+EXPECTED_FAILURE = re.compile(r'^\s*\x1b\[32m\s*(?:✘|x)\s')  # green ✘: a failure that was expected
 SUMMARY_LINE = re.compile(r'\s*(\d{1,7}) (passed|failed|flaky|skipped|did not run|interrupted)\b')
 RETRY = re.compile(r'\s*\(retry #\d+\)\s*$')
 PROGRESS_READ = 2 * 1024 * 1024  # at most this much new log is read per look
 PROGRESS_KEEP = 20  # the last finished tests kept
 PROGRESS_FAILURES = 200
-PROGRESS_FORMAT = 3  # progress.json of another layout is read again from the log's start
+PROGRESS_FORMAT = 4  # progress.json of another layout is read again from the log's start
 
 
 def progress_phase(total, workers):
@@ -2884,7 +2885,12 @@ def run_progress(identifier, final=False):
                 position += len(raw) + 1
                 text = raw.decode('utf-8', 'replace')
                 for part in text.split('\r'):
+                    # The list reporter marks a failed attempt ✘ whatever was expected and colours it: green when the
+                    # test was expected to fail (test.fail()), which Playwright counts as passed.
+                    expected = EXPECTED_FAILURE.search(part) is not None
                     part = TERMINAL_CODES.sub('', part)
+                    if expected:
+                        part = re.sub(r'^(\s*)(✘|x)(\s)', r'\1✓\3', part, count=1)
                     if part.strip():
                         progress_line(state, part, line_at)
             state['offset'] += end
@@ -2910,6 +2916,8 @@ def report_failures(identifier, state):
     with its place in the log when a line of its file and title is found there; None without a report."""
     tests = read_json(run_dir(identifier) / 'tests.json')
     if not isinstance(tests, list):
+        tests = report_tests(identifier)  # a run from before tests.json: its kept report.json
+    if not isinstance(tests, list):
         return None
     places = [(title, at, number) for number, phase in enumerate(state['phases'], 1) for title, at in phase['places'].values()]
     found = []
@@ -2921,6 +2929,32 @@ def report_failures(identifier, state):
                       if line.endswith(' › ' + title.split(' › ')[-1]) and (not file or file in line)), (None, None))
         found.append({'status': 'failed', 'title': f'{file} › {title}' if file else title, 'at': place[0], 'phase': place[1]})
     return found[:PROGRESS_FAILURES]
+
+
+def report_tests(identifier):
+    """The tests that did not pass of a run's kept report.json (file, title, status as digest names them), for a run
+    recorded before tests.json; None without a readable report."""
+    data = read_inside(run_dir(identifier), 'report.json', REPORT_LIMIT)
+    try:
+        report = json.loads(data) if data is not None else None
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(report, dict):
+        return None
+    found = []
+    for suite in report.get('suites') or []:
+        for spec, titles, file in walk_specs(suite, [], suite.get('file') or suite.get('title') if isinstance(suite, dict) else None):
+            for test in spec.get('tests') or []:
+                if not isinstance(test, dict):
+                    continue
+                status = {'unexpected': 'failed', 'flaky': 'flaky', 'skipped': 'skipped'}.get(test.get('status'))
+                results = [item for item in (test.get('results') or []) if isinstance(item, dict)]
+                if status == 'failed' and results and results[-1].get('status') in ('timedOut', 'interrupted'):
+                    status = results[-1]['status']
+                if status:
+                    found.append({'file': str(file)[:300], 'title': ' › '.join(str(part)[:200] for part in titles if part)[:500],
+                                  'status': status})
+    return found
 
 
 def progress_view(state, final, identifier=None):

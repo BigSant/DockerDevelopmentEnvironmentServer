@@ -1418,6 +1418,36 @@ class ProgressTest(Base):
         at = final["failures"][0]["at"]
         self.assertTrue(("\n".join(lines) + "\n").encode()[at:].lstrip().startswith("✘  6".encode()), "C's last attempt")
 
+    def test_an_older_run_takes_its_failures_from_its_kept_report_and_expected_failures_pass(self):
+        """run-02b0534ad186's case: no tests.json (recorded before it), 89 ✘ in the log, 85 failures in the report – the 4
+        others expected to fail (test.fail()), which the list reporter marks ✘ (green) and Playwright counts as passed."""
+        lines = ["Running 6 tests using 1 worker"]
+        lines += [f"  ✘  {number} [c] › f.spec.ts:{number}:1 › fails {number} (1s)" for number in (1, 2)]
+        lines += [f"  ✘  {number} [c] › x.spec.ts:{number}:1 › expected to fail {number} (1s)" for number in (3, 4)]
+        lines += ["  ✓  5 [c] › p.spec.ts:1:1 › passes (1s)", "  ✘  6 [c] › t.spec.ts:1:1 › slow (1s)",
+                  "", "  3 failed", "  3 passed (6s)"]
+        directory = self.log_run("\n".join(lines) + "\n", status="failed")
+        self.assertEqual(len(self.ts.run_progress("run-0123456789ab")["failures"]), 5, "the log alone: every ✘")
+        report = {"stats": {"expected": 3, "unexpected": 3}, "suites": [{"title": "f.spec.ts", "file": "f.spec.ts", "specs": [
+            {"title": f"fails {number}", "tests": [{"status": "unexpected", "results": [{"status": "failed"}]}]} for number in (1, 2)]},
+            {"title": "x.spec.ts", "file": "x.spec.ts", "specs": [
+                {"title": f"expected to fail {number}", "tests": [{"status": "expected", "expectedStatus": "failed",
+                                                                    "results": [{"status": "failed"}]}]} for number in (3, 4)]},
+            {"title": "t.spec.ts", "file": "t.spec.ts", "specs": [
+                {"title": "slow", "tests": [{"status": "unexpected", "results": [{"status": "timedOut"}]}]}]}]}
+        (directory / "report.json").write_text(json.dumps(report))
+        final = self.ts.run_progress("run-0123456789ab", final=True)
+        self.assertEqual([item["title"] for item in final["failures"]], ["f.spec.ts › fails 1", "f.spec.ts › fails 2", "t.spec.ts › slow"],
+                         "the report's failures: the list and Playwright's count agree")
+        self.assertEqual(final["failed"], len(final["failures"]))
+        self.assertTrue(all(item["at"] is not None for item in final["failures"]), "each still at its line in the log")
+        green = "\n".join(["Running 2 tests using 1 worker", "\x1b[32m  ✘ \x1b[39m 1 [c] › x.spec.ts:1:1 › expected to fail (1s)",
+                           "\x1b[31m  ✘ \x1b[39m 2 [c] › f.spec.ts:1:1 › fails (1s)"]) + "\n"
+        self.log_run(green)
+        live = self.ts.run_progress("run-0123456789ab")
+        self.assertEqual((live["phases"][0]["passed"], live["phases"][0]["failed"]), (1, 1),
+                         "a green ✘ (an expected failure) counts as passed, as Playwright counts it")
+
     def test_no_reporter_lines_garbage_and_a_shrunken_log(self):
         self.log_run(b"$ make e2e-install\nnpm warn something\n\xff\xfe\x00 binary \x1b]0;title\x07\n" +
                      "  ✓  1 not a test line\n".encode())

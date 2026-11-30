@@ -1722,7 +1722,10 @@ project for stage/live (`409 run_active`).
   A test counts once, by its index (a retry, `(retry #N)`, replaces the status of the attempt before: ✘ then ✓ is
   flaky); a phase's summary lines (`N passed`, `N failed`, `N flaky`, `N skipped`, `N did not run`, `N interrupted`)
   are authoritative and finish it (a phase that prints only its summary, as a framework's unit phase, too); once the
-  run has ended a phase without its summary is `incomplete`, never `running`. The page's bars are segmented: passed
+  run has ended a phase without its summary is `incomplete`, never `running`. A finished run's `failures` are its
+  report's (`tests.json`, or its kept `report.json` for a run recorded before it), so they agree with Playwright's count:
+  the list reporter marks every failed attempt ✘, also of a test expected to fail (`test.fail()`, green), which
+  Playwright counts as passed – while a run goes on, a green ✘ counts as passed when the log has colours. The page's bars are segmented: passed
   green, flaky amber, failed red, skipped grey, what has not run dark. The
   log is read incrementally: `progress.json` beside it keeps the offset, so each look reads only what is new; partial,
   garbled and coloured lines are handled, and the final progress stays beside the report. Like the run's other text,
