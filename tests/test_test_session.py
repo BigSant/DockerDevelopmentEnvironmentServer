@@ -120,7 +120,8 @@ class Base(unittest.TestCase):
         self.assertTrue(str(self.ts.ROOT).startswith(str(self.root)))
         self.detached = []
         for name, value in (("detach", lambda *arguments: self.detached.append(arguments) or 999999999),
-                            ("require_setup", lambda: None), ("STOP_GRACE", 1), ("worker_scope", lambda command: [])):
+                            ("require_setup", lambda: None), ("STOP_GRACE", 1), ("RUN_STOP_GRACE", 1),
+                            ("worker_scope", lambda command: [])):
             patcher = patch.object(self.ts, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -632,11 +633,15 @@ class CancelTest(Base):
         (self.root / "fakebin/containers.txt").write_text(identifier + "\n")
         self.ts.PROC = Path("/proc")  # this process's children, as they are (in CI it may be PID 1: no reaper)
         command = ["sh", "-c", f"trap '' TERM; sleep 60 & echo $! > {pid_file}; wait"]
-        self.assertEqual(self.ts.run_logged(log, command, timeout=2, run=identifier), 124)
+        self.assertEqual(self.ts.run_logged(log, command, timeout=2, run=identifier, interrupt=True), 124)
         child = int(pid_file.read_text())
         time.sleep(0.2)
         self.assertFalse(self.ts.alive(child), "SIGKILL after the grace reaches what ignores SIGTERM")
         self.assertIn(f"rm --force --volumes {identifier}", self.docker_calls())
+        calls = self.docker_calls()
+        interrupt = next(call for call in calls if call.startswith(f"exec {identifier} sh -c for p in $(pgrep -f playwright)"))
+        self.assertLess(calls.index(interrupt), calls.index(f"rm --force --volumes {identifier}"),
+                        "Playwright is interrupted first (it writes its report), then its container is removed")
         threading.Timer(1, lambda: self.ts.update_run(identifier, status="cancelled")).start()
         self.assertEqual(self.ts.run_logged(log, ["sleep", "60"], timeout=120, run=identifier), 130)
 
@@ -1608,6 +1613,49 @@ class RunApiTest(Base):
         self.assertEqual(self.ts.sample_resources("run-0123456789ab", "alpha-x-test-"), {"run-0123456789ab": (1228.8, 150.5)},
                          "only the run's and its session's containers")
 
+
+class StoppedRunTest(Base):
+    """A run stopped by a cancel keeps what Playwright reported; a session outlives its run's timeout."""
+
+    def test_a_cancelled_run_keeps_its_partial_results(self):
+        session, _ = self.ready_session()
+        holder = {}
+
+        def fake_make(log, directory, target, *arguments, **keywords):
+            if target == "e2e":
+                results = directory / ".generated/test/data/playwright"
+                results.mkdir(parents=True, exist_ok=True)
+                (results / "report.json").write_text(json.dumps({"stats": {"expected": 40, "unexpected": 2, "duration": 9000},
+                                                                 "suites": []}))
+                self.ts.update_run(holder["id"], status="cancelling")  # a cancel came; the interrupted Playwright wrote this
+                return 130
+            return 0
+        with patch.object(self.ts, "make", fake_make):
+            run, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
+            holder["id"] = run["id"]
+            self.ts.run_worker(run["id"])
+        kept = self.ts.find_run(run["id"])
+        self.assertEqual((kept["status"], kept["summary"]["passed"], kept["summary"]["failed"]), ("cancelling", 40, 2))
+        self.ts.update_run(run["id"], worker=None, command=None)  # its worker (this test, here) has ended
+        ended = self.ts.cancel_run(run["id"], "cancelled by t", "t")
+        self.assertEqual((ended["status"], ended["summary"]["passed"], ended["executed"]), ("cancelled", 40, True),
+                         "cancelled, with the results of the tests that had run")
+
+    def test_a_session_is_extended_to_outlive_its_runs_timeout(self):
+        session, _ = self.ready_session()
+        self.ts.update_session("alpha", session["id"], expires_at=int(time.time()) + 600)
+        with patch.object(self.ts, "make", lambda *a, **k: 0):
+            run, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
+        extended = self.ts.find_session(session["id"])["expires_at"]
+        self.assertGreaterEqual(extended, int(time.time()) + 60 * 60, "a 60-minute run fits in it")
+        self.assertIsNone(self.ts.find_run(run["id"]).get("note"))
+        self.ts.update_run(run["id"], status="cancelled", finished_at=int(time.time()))
+        self.ts.finish_run(run["id"])
+        self.config("TEST_RUN_TIMEOUT_MINUTES=600\n")
+        with patch.object(self.ts, "make", lambda *a, **k: 0):
+            longer, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
+        self.assertIn("TEST_SESSION_MAX_MINUTES", self.ts.find_run(longer["id"])["note"], "said when even the maximum is short")
+
 class DigestTest(Base):
     """2, 14: the report and its attachments are the container's: read inside the results, bounded."""
 
@@ -1668,7 +1716,12 @@ class DigestTest(Base):
         self.assertIn("no test ran", outcome["error"])
         (results / "report.json").write_text(json.dumps({"suites": [], "stats": {"expected": 3}}))
         outcome = self.ts.outcome_of(124, results, directory, limits)
-        self.assertEqual((outcome["status"], outcome["executed"], outcome["error"]), ("error", True, "the run timed out"))
+        self.assertEqual((outcome["status"], outcome["executed"], outcome["summary"]["passed"]), ("timed_out", True, 3),
+                         "a run stopped by its timeout keeps what had run")
+        self.assertIn("TEST_RUN_TIMEOUT_MINUTES (60)", outcome["error"])
+        os.unlink(results / "report.json")
+        self.assertEqual(self.ts.outcome_of(124, results, directory, limits)["status"], "timed_out")
+        (results / "report.json").write_text(json.dumps({"suites": [], "stats": {"expected": 3}}))
         (results / "report.json").write_text(json.dumps({"suites": [], "stats": {"expected": 3},
                                                          "errors": [{"message": "TypeScript: x.ts(3,1): error TS1005"}]}))
         self.assertEqual(self.ts.outcome_of(1, results, directory, limits)["status"], "error")
