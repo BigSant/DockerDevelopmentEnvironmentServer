@@ -7078,6 +7078,12 @@ def handler(accounts):
             return True
 
         def json_reply(self, status, data, headers=()):
+            # A client may come back: after a moment when the service was unavailable, later when capacity was short.
+            if not any(name == 'Retry-After' for name, _ in headers):
+                if status == 503:
+                    headers = [*headers, ('Retry-After', str(RETRY_AFTER_UNAVAILABLE))]
+                elif status == 409 and isinstance(data, dict) and data.get('capacity'):
+                    headers = [*headers, ('Retry-After', str(RETRY_AFTER_CAPACITY))]
             self.reply(status, json.dumps(data, indent=1, sort_keys=True, ensure_ascii=False) + '\n',
                        'application/json; charset=utf-8', headers)
 
@@ -8006,8 +8012,52 @@ def handler(accounts):
     return Handler
 
 
+# A stop (SIGTERM: bin/update's restart, systemctl stop) lets the requests being answered finish, for at most this
+# long, before the process ends (systemd's TimeoutStopSec, 90 s, is longer): a POST /runs is not cut off halfway.
+STOP_DRAIN = 60
+# Retry-After of a 503 (test-session did not answer, a gate could not be checked) and of a 409 for want of capacity.
+RETRY_AFTER_UNAVAILABLE, RETRY_AFTER_CAPACITY = 5, 60
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
+
+    def __init__(self, *arguments, **keywords):
+        self.active, self.idle = 0, threading.Condition()
+        super().__init__(*arguments, **keywords)
+
+    def process_request_thread(self, request, client_address):
+        with self.idle:
+            self.active += 1
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self.idle:
+                self.active -= 1
+                self.idle.notify_all()
+
+    def drain(self, timeout):
+        """Wait until no request is being answered, at most timeout seconds; how many still are."""
+        deadline = time.monotonic() + timeout
+        with self.idle:
+            while self.active and deadline > time.monotonic():
+                self.idle.wait(deadline - time.monotonic())
+            return self.active
+
+
+def serve(server):
+    """serve_forever until SIGTERM (or Ctrl-C); then the listening socket closes (a reverse proxy gets a refusal at
+    once, a 502, which a client retries) and the requests already accepted are answered before the process ends."""
+    def stop(*_):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    server.server_close()
+    left = server.drain(STOP_DRAIN)
+    log(f'stopped; {left} request(s) cut off after {STOP_DRAIN} s' if left else 'stopped; every request was answered')
 
 
 def main(arguments):
@@ -8049,10 +8099,7 @@ def main(arguments):
         log(f'Cannot listen on {ADDRESS}:{port}: {error}')
         return 1
     log(f'listening on {ADDRESS}:{server.server_address[1]} (Bitbucket tokens: {", ".join(tokens) or "none"})')
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
+    serve(server)
     return 0
 
 
