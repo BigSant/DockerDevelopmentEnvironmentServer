@@ -53,7 +53,9 @@ def clean_master(path):
 
 
 def pipeline_busy():
-    for process in Path('/proc').iterdir():
+    """A make of this account outside a container (a pipeline step or a hand-run make) is running. SETUP_SERVER_PROC: the
+    tests' /proc (sudo and the units never pass it), so the health check does not depend on what the host runs."""
+    for process in Path(os.environ.get('SETUP_SERVER_PROC') or '/proc').iterdir():
         if not process.name.isdigit():
             continue
         try:
