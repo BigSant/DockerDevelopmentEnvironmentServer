@@ -1637,10 +1637,13 @@ def patch_paths(text, directory):
         raise Refusal(400, 'patch: copies are not allowed (only changes, new files, deletions and renames)')
     # git apply --numstat -z names only the destination of a rename: its source is checked from the header as well.
     header_paths = {match[1] for match in re.finditer(r'^rename (?:from|to) (.+)$', text, re.M)}
-    for match in re.finditer(r'^(?:new file mode|deleted file mode|old mode|new mode|index [0-9a-f]+\.\.[0-9a-f]+)\s*(\S*)',
-                             text, re.M):
-        if match[1] and match[1] not in ('100644', '100755'):
-            raise Refusal(400, f'patch: mode {match[1]} is not allowed (symlinks, submodules and other special files)')
+    # The mode on its own line only (a new file's "index 0000000..abc1234" has none: the next line is not its mode).
+    for match in re.finditer(r'^(?:(?:new file mode|deleted file mode|old mode|new mode)[ \t]+(\S+)|'
+                             r'index [0-9a-f]+\.\.[0-9a-f]+(?:[ \t]+(\S+))?)[ \t]*$', text, re.M):
+        mode = match[1] or match[2]
+        if mode and mode not in ('100644', '100755'):
+            kind = {'120000': 'a symlink', '160000': 'a submodule', '040000': 'a directory'}.get(mode, 'a special file')
+            raise Refusal(400, f'patch: mode {mode} ({kind}) is not allowed: only regular files (100644, 100755) are written')
     path = Path(directory) / 'check.diff'
     path.write_text(text)
     result = subprocess.run(['git', *GIT_HARDENING, 'apply', '-p1', '--numstat', '--summary', '-z', str(path)], cwd=directory,

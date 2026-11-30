@@ -411,6 +411,31 @@ class PatchTest(Base):
         self.assertIn("does not apply", self.refused(400, self.ts.apply_patch, patched, fixture.FIX_PATCH, self.directory)["error"])
 
 
+    def test_git_diffs_that_add_and_delete_files_apply_and_special_files_name_their_kind(self):
+        """As git diff writes them: a new file's header has "index 0000000..abc1234" with no mode (the next line was once
+        taken for one: "mode --- is not allowed")."""
+        new = ("diff --git a/tests/playwright/new.spec.ts b/tests/playwright/new.spec.ts\nnew file mode 100644\n"
+               "index 0000000..e69de29\n--- /dev/null\n+++ b/tests/playwright/new.spec.ts\n@@ -0,0 +1 @@\n+// new\n")
+        script = ("diff --git a/tests/playwright/run.sh b/tests/playwright/run.sh\nnew file mode 100755\n"
+                  "index 0000000..1111111\n--- /dev/null\n+++ b/tests/playwright/run.sh\n@@ -0,0 +1 @@\n+echo\n")
+        lines = fixture.SPECS["fixme.spec.ts"].splitlines()
+        gone = ("diff --git a/tests/playwright/fixme.spec.ts b/tests/playwright/fixme.spec.ts\ndeleted file mode 100644\n"
+                f"index 1234567..0000000\n--- a/tests/playwright/fixme.spec.ts\n+++ /dev/null\n@@ -1,{len(lines)} +0,0 @@\n"
+                + "".join(f"-{line}\n" for line in lines))
+        specs = self.specs()
+        patched = self.ts.apply_patch(specs, new + script, self.directory)
+        self.assertEqual(patched["tests/playwright"]["new.spec.ts"][0], b"// new\n")
+        self.assertTrue(patched["tests/playwright"]["run.sh"][1], "an executable file may be added (100755)")
+        patched = self.ts.apply_patch(specs, gone, self.directory)
+        self.assertNotIn("fixme.spec.ts", patched["tests/playwright"], "a file may be deleted")
+        for mode, kind in (("120000", "a symlink"), ("160000", "a submodule")):
+            with self.subTest(mode=mode):
+                special = new.replace("new file mode 100644", f"new file mode {mode}")
+                self.assertIn(f"mode {mode} ({kind}) is not allowed", self.refused(400, self.ts.patch_paths, special, self.directory)["error"])
+        binary = new.replace("@@ -0,0 +1 @@\n+// new\n", "GIT binary patch\nliteral 3\nKcmZ?\n\n")
+        self.assertIn("binary changes are not allowed", self.refused(400, self.ts.patch_paths, binary, self.directory)["error"])
+
+
 class CleanupTest(Base):
     """4: a cleanup unlinks a symlink and never leaves the session tree."""
 
