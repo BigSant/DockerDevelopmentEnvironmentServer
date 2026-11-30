@@ -127,6 +127,16 @@ restore_copies() {  # put the saved copies back where they changed; the failed o
             restored=0
         fi
     fi
+    if [ -f "$saved/install.env" ] && ! cmp -s "$saved/install.env" "$LIBRARY/install.env"; then
+        if as_root install -o root -g root -m 0644 "$saved/install.env" "$LIBRARY/install.env"; then
+            echo "    restored $LIBRARY/install.env"
+        else
+            manual+=("sudo install -o root -g root -m 0644 $saved/install.env $LIBRARY/install.env")
+            restored=0
+        fi
+    elif [ -f "$saved/no-install.env" ] && [ -e "$LIBRARY/install.env" ]; then
+        as_root rm -f "$LIBRARY/install.env" && echo "    removed $LIBRARY/install.env (there was none)" || restored=0
+    fi
     for copy in "${copies[@]}"; do
         name=${copy%%:*}
         cmp -s "$saved/$name" "$SBIN/$name" && continue
@@ -365,6 +375,12 @@ $changes"
         cp -p "$SBIN/${copy%%:*}" "$saved/" || fail "Cannot read $SBIN/${copy%%:*}"
         if [ "${copy%%:*}" = setup-server-ui ] && [ -d "$LIBRARY/bin" ]; then
             cp -pR "$LIBRARY/bin" "$saved/library-bin" || fail "Cannot read $LIBRARY/bin"
+            # The version the UI and server-status report (install-ui --refresh rewrites it): back with the copies.
+            if [ -f "$LIBRARY/install.env" ]; then
+                cp -p "$LIBRARY/install.env" "$saved/install.env" || fail "Cannot read $LIBRARY/install.env"
+            else
+                touch "$saved/no-install.env"
+            fi
         fi
     done
     trap 'echo "Interrupted" >&2; give_back' INT TERM

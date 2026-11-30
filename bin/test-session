@@ -1594,6 +1594,9 @@ def free_disk_mb():
             why = 'cannot be reached' if code == 255 else 'gave no free space'
             raise Refusal(503, f'the remote test host {HOST["host"]} {why}: the disk gate cannot be checked', 'gate_unknown')
         return min(values)
+    fixed = os.environ.get('SETUP_SERVER_DISK_FREE_MB')  # the tests' free disk (sudo and the units never pass it)
+    if fixed and fixed.isdigit():
+        return int(fixed)
     free = []
     targets = [WORK if WORK.exists() else WORK.parent]
     if not docker_host():
