@@ -225,8 +225,10 @@ class InstallRunnerTest(ScriptTest):
             if not chunk:
                 break
             output += chunk
-            if pending and output.rstrip().endswith(b":"):
-                if b"not shown" in output.rstrip().rsplit(b"\n", 1)[-1]:
+            # A prompt ends with ": " (read -p "$1: "); an answer's echo arrives in pieces, and a piece may end with a
+            # colon of its own ("https:"), which is no prompt: answering it would shift every answer by one.
+            if pending and output.endswith(b": "):
+                if b"not shown" in output.rsplit(b"\n", 1)[-1]:
                     # As a person types after the prompt: a secret only once read -s has turned the echo off (the
                     # prompt may come first; typed in between, the terminal would echo it, on a loaded host).
                     import termios
