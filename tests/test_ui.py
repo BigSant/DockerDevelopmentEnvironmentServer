@@ -80,7 +80,7 @@ echo "$*" >> "$STUB_DIR/sudo.calls"
 while [ $# -gt 0 ]; do case "$1" in -u) shift 2;; -*) shift;; *) break;; esac; done
 case "$1" in
   */server-status) shift; exec "$SERVER_STATUS" "$@";;
-  */test-session) shift; SETUP_SERVER_PROC="$TS_PROC" SETUP_SERVER_PATH="$TS_PATH" exec "$TEST_SESSION" "$@";;
+  */test-session) shift; SETUP_SERVER_PROC="$TS_PROC" SETUP_SERVER_PATH="$TS_PATH" SETUP_SERVER_DISK_FREE_MB=100000 exec "$TEST_SESSION" "$@";;
 esac
 input=$(cat)
 printf '%s\n----\n' "$input" >> "$STUB_DIR/sudo.stdin"

@@ -771,6 +771,9 @@ bin/update --server-ref v0.2.0 --setup-ref v2.0.0           # updates, checks, r
   `/usr/local/lib/setup-server/bin/` (only those installed) are overwritten through `sudo` from the new version: `bin/install-backups --refresh`,
   `bin/install-metrics --refresh`, `bin/add-backup-key --refresh` and `bin/install-ui --refresh`.
   When the metrics or UI copy changes, the service `setup-server-metrics` or `setup-server-ui` is restarted (the runner's – not).
+  On a failed health check the previous copies come back with `/usr/local/lib/setup-server/install.env` (the version the UI
+  and `server-status` report), and the UI is restarted again: while it restarts, a reverse proxy in front of it answers
+  `502` for a moment.
   If the clone is already on the given ref (e.g. after `git pull`), `bin/update` still compares the installed copies with the clone
   (`bin/… --refresh --check`) and overwrites outdated ones – otherwise the UI, the gates and the timers would stay on the old version.
   Other files (units, sudo rules, settings) are not changed; if they differ in the new version, a note

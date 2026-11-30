@@ -109,7 +109,10 @@ class Base(unittest.TestCase):
         docker.write_text(FAKE_DOCKER)
         docker.chmod(0o755)
         (self.root / "fakebin/root.txt").write_text(f"{self.root / 'dockerroot'}\n")
-        environment = patch.dict(os.environ, {"PATH": f"{self.root / 'fakebin'}:{os.environ['PATH']}"})
+        # Every gate reads injected values, never this machine's: MemAvailable from proc/meminfo above (also what the fake
+        # ssh answers for a remote host), the free disk from SETUP_SERVER_DISK_FREE_MB (fakebin/disk_free_mb remotely).
+        environment = patch.dict(os.environ, {"PATH": f"{self.root / 'fakebin'}:{os.environ['PATH']}",
+                                              "SETUP_SERVER_DISK_FREE_MB": "100000"})
         environment.start()
         self.addCleanup(environment.stop)
         self.ts = load(self.root)
@@ -537,6 +540,7 @@ class GateTest(Base):
         self.refused(409, self.ts.create, self.options(), reason="memory")
         self.assertFalse(list(self.ts.RUNS.glob("run-*")), "nothing recorded for a refused run")
         (self.root / "proc/meminfo").write_text("MemAvailable: 9000000 kB\n")
+        os.environ.pop("SETUP_SERVER_DISK_FREE_MB")  # this test is about the measuring itself
         real = os.statvfs
         small = os.statvfs_result((4096, 4096, 1000, 10, 10, 1000, 10, 10, 0, 255))
         with patch.object(self.ts.os, "statvfs", lambda path: small if str(path) == str(self.root / "dockerroot") else real(path)):
@@ -940,6 +944,12 @@ printf '%s\n' "$*" >> "$here/ssh.log"
 while [ $# -gt 0 ]; do case "$1" in -o|-l|-p) shift 2;; -*) shift;; *) break;; esac; done
 host=$1; shift
 [ ! -f "$here/ssh.down" ] || { echo "ssh: connect to host $host port 22: Connection refused" >&2; exit 255; }
+# The remote host's memory and disk are the test's, never this machine's.
+case "$*" in
+  "cat /proc/meminfo") exec cat "$here/../proc/meminfo";;
+  "df -Pm "*) printf 'Filesystem 1048576-blocks Used Available Capacity Mounted on\n/dev/fake 1000000 1000 %s 1%% /\n' \
+                "$(cat "$here/disk_free_mb" 2>/dev/null || echo 100000)"; exit 0;;
+esac
 exec sh -c "$*"
 """
 # setup's make on the remote: what each target leaves that this host reads back.
@@ -1048,6 +1058,25 @@ class RemoteTargetTest(Base):
         self.assertTrue(checks["ssh"]["ok"] and checks["separation"]["ok"] and checks["docker"]["ok"], checks)
         self.assertEqual(self.ts.deploy_signals(), ["beta has a deploy target (target.prod.env)"],
                          "alpha's test target is never a deploy signal")
+
+    def test_every_gate_reads_the_injected_memory_and_disk_never_this_machines(self):
+        """A host with 512 MB available (or 10 MB of disk) is refused by its numbers, here and on a remote target; with
+        plenty it passes, whatever the machine running the tests has (a production host's health check included)."""
+        (self.root / "proc/meminfo").write_text("MemTotal: 1048576 kB\nMemAvailable: 524288 kB\n")
+        answer = self.refused(409, self.ts.create, self.options(), reason="memory")
+        self.assertIn("512 MB available", answer["error"], "the remote's MemAvailable is the injected one")
+        local = self.project / "target.test.env"
+        text = local.read_text()
+        local.unlink()
+        self.assertIn("512 MB available", self.refused(409, self.ts.create, self.options(), reason="memory")["error"])
+        (self.root / "proc/meminfo").write_text("MemTotal: 268435456 kB\nMemAvailable: 268435456 kB\n")
+        with patch.dict(os.environ, {"SETUP_SERVER_DISK_FREE_MB": "10"}):
+            self.assertIn("10 MB", self.refused(409, self.ts.create, self.options(), reason="disk")["error"])
+        local.write_text(text)
+        (self.root / "fakebin/disk_free_mb").write_text("10")
+        self.assertIn("10 MB", self.refused(409, self.ts.create, self.options(), reason="disk")["error"])
+        (self.root / "fakebin/disk_free_mb").unlink()
+        self.assertEqual(self.ts.create(self.options())[0]["status"], "creating", "plenty injected: it passes anywhere")
 
     def test_without_a_test_target_the_default_decides(self):
         (self.project / "target.test.env").unlink()

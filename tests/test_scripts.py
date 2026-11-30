@@ -1573,6 +1573,8 @@ class UpdateTest(ScriptTest):
         (sbin / "setup-server-ui").write_text("previous ui copy\n")
         (library / "add-project").write_text("previous add-project\n")
         (library / "server-status").write_text("previous server-status\n")
+        marker = self.root / "lib/install.env"
+        marker.write_text("VERSION=previous\nCHECKOUT=/elsewhere\nADMIN=someone\n")
         self.release_with_ui("v0.5.0", PASSING_TESTS, "release 0.5.0")
         self.release_with_ui("v0.6.0", FAILING_TESTS, "release 0.6.0")
 
@@ -1587,6 +1589,9 @@ class UpdateTest(ScriptTest):
         self.assertEqual((sbin / "setup-server-ui").read_text(), "previous ui copy\n")
         self.assertEqual(sorted(path.name for path in library.iterdir()), ["add-project", "server-status"])
         self.assertEqual((library / "add-project").read_text(), "previous add-project\n")
+        self.assertEqual(marker.read_text(), "VERSION=previous\nCHECKOUT=/elsewhere\nADMIN=someone\n",
+                         "the version marker goes back with the copies: the UI reports what is installed")
+        self.assertIn(f"restored {marker}", broken.stdout)
         self.assertEqual(self.head(self.server), "v0.1.0")
 
         result = self.update("--server-ref", "v0.5.0")
