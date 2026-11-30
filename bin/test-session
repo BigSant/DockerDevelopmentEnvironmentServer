@@ -2046,6 +2046,8 @@ def create(options):
         host_separation()
     require_setup()
     require_setup(MEDIA_CAPABILITY, '5.14.0')
+    # A run's specs may read the shop's code (/e2e/shop, AUTOTEST_SHOP_SOURCE): setup mounts it.
+    require_setup('e2e-shop-source-v1', '5.15.0')
     with on_host(remote):
         require_engine()
     # The newest of origin first (a tests-only project is fetched by nothing else), then the trusted commit of it.

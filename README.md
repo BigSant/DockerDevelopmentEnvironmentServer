@@ -823,9 +823,10 @@ the commands for manual recovery are printed.
 A server installed before the API (e.g. 2026-11-06) is updated by hand, in this order:
 
 1. **Look first** (as the clone's owner, no sudo): `cd ~/setup-server && bin/update --check --server-ref origin/master
-   --setup-ref v5.14.0` – setup must be 5.14.0 or newer for test sessions (`test-session-v7`, `media-set-v1`).
+   --setup-ref v5.15.0` – setup must be 5.15.0 or newer for test sessions (`test-session-v7`, `media-set-v1`,
+   `e2e-shop-source-v1`).
 2. **Update** (no sudo; it asks for the password of its own `sudo` calls): `bin/update --server-ref origin/master
-   --setup-ref v5.14.0`. It fetches and switches both checkouts, rewrites the installed copies
+   --setup-ref v5.15.0`. It fetches and switches both checkouts, rewrites the installed copies
    (`install-backups`, `install-metrics`, `add-backup-key` and `install-ui --refresh`: `/usr/local/sbin/setup-server-*` and
    every command in `/usr/local/lib/setup-server/bin/`, `bin/test-session` too), restarts the UI, runs the health check
    (these tests, the setup checkout, the runners' PIDs) and returns everything on a failure. It never changes units,
@@ -843,7 +844,7 @@ sudo bin/install-ui --check | grep -E 'would|differs' || echo "install-ui: nothi
 systemctl list-timers setup-server-test-sessions.timer --no-pager      # next run within a minute
 sudo journalctl -u setup-server-test-sessions --since -5min --no-pager  # {"reconciled": []}
 sudo -u setup-ui sudo -n /usr/local/lib/setup-server/bin/test-session list   # {"sessions": []}
-sudo -u setup make -s -f /srv/setup-server/setup/docker/project.mk setup-capabilities  # … test-session-v7 media-set-v1
+sudo -u setup make -s -f /srv/setup-server/setup/docker/project.mk setup-capabilities  # … test-session-v7 media-set-v1 e2e-shop-source-v1
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9102/api/v1          # 401 without a token
 curl -s -H "Authorization: Bearer $OPS_TOKEN" http://127.0.0.1:9102/api/v1 | jq '[.endpoints[] | select(.needs == "testenv: manage")] | length'  # 9
 ```
@@ -1526,7 +1527,8 @@ and runs itself again as the `setup` account; on a systemd host every command ru
 `setup_server_tests.slice` with `MemoryMax=TEST_WORKER_MEMORY_MB` (1536), no swap and at most 1024 tasks, which its
 background workers stay in; root makes the scope and `setpriv --init-groups` drops to `setup` inside it (its own groups,
 the docker group among them, none of root's). The slice (bin/install-ui: `MemoryMax` 6G, `CPUWeight` and `IOWeight`
-20) also holds every session container (`cgroup_parent`) and the timer's unit. Needs setup 5.14.0+ (`test-session-v7`, `media-set-v1`)
+20) also holds every session container (`cgroup_parent`) and the timer's unit. Needs setup 5.15.0+ (`test-session-v7`, `media-set-v1`,
+`e2e-shop-source-v1`)
 and Docker Engine 28.2+ (an isolated network gateway; else `503 gate_unknown`).
 
 **Media sets: a data set's images and uploads.** A data set (`database/data/<set>` in the environment repository,
@@ -1758,10 +1760,14 @@ project for stage/live (`409 run_active`).
   "view" does not see it for a run that used storage states.
 - **Workers.** A run says how many Playwright workers it wants: `workers` (1–8) in `POST /runs` and the *Run the suite*
   form; without it the project's `AUTOTEST_WORKERS_DEFAULT` in `env/common.env` at the trusted commit, else 1 (it lives
-  in git, like the specs). The run's container gets `AUTOTEST_WORKERS=<n>` as its own environment (setup 5.13.0+, `make
+  in git, like the specs). The run's container gets `AUTOTEST_WORKERS=<n>` as its own environment (setup 5.12.0+, `make
   e2e run_env=`; never in an env file) and a memory limit of `TEST_RUN_MEMORY_MB` + (n−1) × `TEST_RUN_WORKER_MEMORY_MB`
   (512), checked on the session's host when the run starts: `409 memory` ("a run of 8 workers (4608 MB)") instead of an
   OOM later. A session's own gate counts one worker. `workers` and `memory_mb` are in the run (API, list, page).
+- **The shop's code.** A run's Playwright container has the session's shop code read-only at `/e2e/shop` and
+  `AUTOTEST_SHOP_SOURCE=/e2e/shop` (setup 5.15.0+, `e2e-shop-source-v1`), for specs that read the shop's files (a
+  module's version, a template's text): the code the session was given – its Git files, before the release layer,
+  the media set and ENV=test's generated configuration are added – never writable. Runs against stage or live have none.
 - **Outbound hosts (egress).** A session's browser reaches nothing outside its network – unless the project lists hosts
   in `config/autotest/egress-allow.txt` of its environment repository, read at the session's trusted commit (the UI
   shows it read-only, with that commit). One `host:port` a line (`fonts.googleapis.com:443`, `*.gstatic.com:443` for
