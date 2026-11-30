@@ -823,9 +823,9 @@ the commands for manual recovery are printed.
 A server installed before the API (e.g. 2026-11-06) is updated by hand, in this order:
 
 1. **Look first** (as the clone's owner, no sudo): `cd ~/setup-server && bin/update --check --server-ref origin/master
-   --setup-ref v5.12.0` – setup must be 5.12.0 or newer for test sessions (`test-session-v6`).
+   --setup-ref v5.13.0` – setup must be 5.13.0 or newer for test sessions (`test-session-v7`).
 2. **Update** (no sudo; it asks for the password of its own `sudo` calls): `bin/update --server-ref origin/master
-   --setup-ref v5.12.0`. It fetches and switches both checkouts, rewrites the installed copies
+   --setup-ref v5.13.0`. It fetches and switches both checkouts, rewrites the installed copies
    (`install-backups`, `install-metrics`, `add-backup-key` and `install-ui --refresh`: `/usr/local/sbin/setup-server-*` and
    every command in `/usr/local/lib/setup-server/bin/`, `bin/test-session` too), restarts the UI, runs the health check
    (these tests, the setup checkout, the runners' PIDs) and returns everything on a failure. It never changes units,
@@ -843,7 +843,7 @@ sudo bin/install-ui --check | grep -E 'would|differs' || echo "install-ui: nothi
 systemctl list-timers setup-server-test-sessions.timer --no-pager      # next run within a minute
 sudo journalctl -u setup-server-test-sessions --since -5min --no-pager  # {"reconciled": []}
 sudo -u setup-ui sudo -n /usr/local/lib/setup-server/bin/test-session list   # {"sessions": []}
-sudo -u setup make -s -f /srv/setup-server/setup/docker/project.mk setup-capabilities  # … test-session-v6
+sudo -u setup make -s -f /srv/setup-server/setup/docker/project.mk setup-capabilities  # … test-session-v7
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9102/api/v1          # 401 without a token
 curl -s -H "Authorization: Bearer $OPS_TOKEN" http://127.0.0.1:9102/api/v1 | jq '[.endpoints[] | select(.needs == "testenv: manage")] | length'  # 8
 ```
@@ -1526,7 +1526,7 @@ and runs itself again as the `setup` account; on a systemd host every command ru
 `setup_server_tests.slice` with `MemoryMax=TEST_WORKER_MEMORY_MB` (1536), no swap and at most 1024 tasks, which its
 background workers stay in; root makes the scope and `setpriv --init-groups` drops to `setup` inside it (its own groups,
 the docker group among them, none of root's). The slice (bin/install-ui: `MemoryMax` 6G, `CPUWeight` and `IOWeight`
-20) also holds every session container (`cgroup_parent`) and the timer's unit. Needs setup 5.12.0+ (`test-session-v6`)
+20) also holds every session container (`cgroup_parent`) and the timer's unit. Needs setup 5.13.0+ (`test-session-v7`)
 and Docker Engine 28.2+ (an isolated network gateway; else `503 gate_unknown`).
 
 **Test targets: where a project's sessions run.** Server OPS decides, not the caller: each project's test target
@@ -1654,7 +1654,11 @@ from the build root's own copies (else their remotes), and `content/`. Its `env/
 768 MB, web server 192 MB, proxy 96 MB, cron 128 MB, the optional services 64–128 MB, Playwright `TEST_RUN_MEMORY_MB`
 (1024): 3232 MB in all, what the memory gate counts; CPUs: PHP 1, database 1, web server 0.5, the rest 0.25 each,
 Playwright `TEST_RUN_CPUS` (2): at most 7 CPUs together. Then `make build`, the specs and the shop code are written,
-`make test-init`, `make test-prepare set=<data set>` and `make e2e-install`. The shop code of a branch is counted from
+`make test-init`, `make test-prepare set=<data set>` and `make e2e-install`. At the end of `make test-prepare` setup
+runs the project's after-load scripts in ENV=test's php-fpm (setup 5.13.0+: the trusted commit's
+`config/after-load/common/*.php`, then `config/after-load/test/*.php`, in name order, cwd the shop – search index,
+sitemap and the like); their output is in the session's log, and a failing one fails the create with its name and exit
+code. The shop code of a branch is counted from
 the Git listing before anything is read (at most `TEST_CONTENT_FILES` 400 000 files, `TEST_CONTENT_MB` 4096; twice that
 free on the disk), the specs likewise (`TEST_SPECS_FILES` 5000, `TEST_SPECS_MB` 50); what was left out (symlinks,
 special files) is the session's `shop_dropped`. Only `db: "dataset:<name>"`; `backup:prod` is refused (`400`). One live
@@ -1734,7 +1738,7 @@ project for stage/live (`409 run_active`).
   "view" does not see it for a run that used storage states.
 - **Workers.** A run says how many Playwright workers it wants: `workers` (1–8) in `POST /runs` and the *Run the suite*
   form; without it the project's `AUTOTEST_WORKERS_DEFAULT` in `env/common.env` at the trusted commit, else 1 (it lives
-  in git, like the specs). The run's container gets `AUTOTEST_WORKERS=<n>` as its own environment (setup 5.12.0+, `make
+  in git, like the specs). The run's container gets `AUTOTEST_WORKERS=<n>` as its own environment (setup 5.13.0+, `make
   e2e run_env=`; never in an env file) and a memory limit of `TEST_RUN_MEMORY_MB` + (n−1) × `TEST_RUN_WORKER_MEMORY_MB`
   (512), checked on the session's host when the run starts: `409 memory` ("a run of 8 workers (4608 MB)") instead of an
   OOM later. A session's own gate counts one worker. `workers` and `memory_mb` are in the run (API, list, page).

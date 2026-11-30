@@ -1199,8 +1199,8 @@ def make(log, directory, target, *arguments, timeout=3600, run=None, quota=None,
 def require_setup():
     result = subprocess.run(['make', '-s', '-f', str(ROOT / 'setup/docker/project.mk'), 'setup-capabilities'],
                             capture_output=True, text=True, env=child_environment())
-    if 'test-session-v6' not in result.stdout.split():
-        raise Refusal(503, f'setup in {ROOT / "setup"} is too old for test sessions (no test-session-v6, 5.12.0+): '
+    if 'test-session-v7' not in result.stdout.split():
+        raise Refusal(503, f'setup in {ROOT / "setup"} is too old for test sessions (no test-session-v7, 5.13.0+): '
                            'bin/update-setup', 'gate_unknown')
 
 
@@ -2123,7 +2123,7 @@ def session_name(data):
 
 
 def content_settings(content, data=None):
-    """setup's test-session mode (5.12.0+, test-session-v6): the specs, their configuration and the shop code come from
+    """setup's test-session mode (5.13.0+, test-session-v7): the specs, their configuration and the shop code come from
     these data directories outside the tree, ENV=test is confined from its rendered model, labelled with the session's
     id and under the tests' slice; the stacks are named after the session."""
     text = (f'TEST_SESSION=on\nE2E_TESTS_DIRECTORY={content / "tests"}\nE2E_CONFIG_DIRECTORY={content / "config"}\n'

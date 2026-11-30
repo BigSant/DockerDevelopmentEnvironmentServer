@@ -2016,7 +2016,7 @@ class WebUiTest(Worker):
         (self.root / "config/test-sessions.env").write_text("TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk\n")
         # setup's capabilities, as bin/test-session asks them (make -f setup/docker/project.mk setup-capabilities).
         (self.tree.root / "setup/docker").mkdir(parents=True, exist_ok=True)
-        (self.tree.root / "setup/docker/project.mk").write_text("setup-capabilities:\n\t@echo test-session-v6\n")
+        (self.tree.root / "setup/docker/project.mk").write_text("setup-capabilities:\n\t@echo test-session-v7\n")
 
     def user_with(self, name, **levels):
         """A user in a group of its own with these section levels: (login, its CSRF token)."""
