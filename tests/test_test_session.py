@@ -59,6 +59,7 @@ case "$1 $2" in
     grep -vxF -- "$3" "$here/images.txt" > "$here/images.new" 2>/dev/null; mv "$here/images.new" "$here/images.txt" 2>/dev/null
     exit 0;;
   "builder prune") echo "Total:	1.2GB";;
+  "stats --no-stream") cat "$here/stats.txt" 2>/dev/null; exit 0;;
   "events --filter") cat "$here/events.oom" 2>/dev/null; exit 0;;
   "compose -p")
     case "$*" in *" down "*) exit "$(cat "$here/down.exit" 2>/dev/null || echo 0)";; esac;;
@@ -1391,6 +1392,118 @@ class ProgressTest(Base):
         window = self.ts.run_log("run-0123456789ab", progress["failures"][0]["at"])
         self.assertIn("<script>alert(1)</script>", window["log"].splitlines()[window["line"]])
 
+
+def big_report(results):
+    """A Playwright report as BETA's: 600 skipped first, then 85 failed (each with a trace), 2 timed out, 1 flaky."""
+    (results / "test-results").mkdir(parents=True, exist_ok=True)
+    specs = []
+    for number in range(600):
+        specs.append({"title": f"skipped {number}", "file": "s.spec.ts", "tests": [{"status": "skipped", "results": [{"status": "skipped"}]}]})
+    for number in range(85):
+        (results / f"test-results/t{number}.zip").write_bytes(b"zip")
+        specs.append({"title": f"<b>failed</b> {number}", "file": "f.spec.ts", "tests": [{"status": "unexpected", "results": [
+            {"status": "failed", "error": {"message": f"boom {number}"},
+             "attachments": [{"name": "trace", "path": f"/e2e/data/test-results/t{number}.zip", "contentType": "application/zip"}]}]}]})
+    for number in range(2):
+        specs.append({"title": f"slow {number}", "file": "t.spec.ts", "tests": [{"status": "unexpected", "results": [{"status": "timedOut"}]}]})
+    specs.append({"title": "flaky one", "file": "k.spec.ts", "tests": [{"status": "flaky", "results": [{"status": "failed"}, {"status": "passed"}]}]})
+    report = {"stats": {"expected": 228, "unexpected": 87, "flaky": 1, "skipped": 600, "duration": 3400000},
+              "suites": [{"title": "all", "file": "all", "specs": specs}]}
+    (results / "report.json").write_text(json.dumps(report))
+
+
+class RunApiTest(Base):
+    """Everything about a run through the API: every test that did not pass (paged, filtered, failures first), every
+    artifact (paged, by test), its log (paged bytes), its containers' resources."""
+
+    def finished_run(self):
+        identifier = "run-0123456789ab"
+        directory = self.ts.run_dir(identifier)
+        directory.mkdir(parents=True)
+        results = self.root / "results"
+        big_report(results)
+        limits = self.ts.settings()
+        outcome = self.ts.outcome_of(1, results, directory, limits, launched=True)
+        self.ts.write_json(directory / "run.json", {"id": identifier, "kind": "run", "status": "running", "target": "test",
+                                                    "project": "alpha", "created_at": 1700000000})
+        self.ts.update_run(identifier, **outcome)
+        return identifier, outcome
+
+    def show(self, *arguments):
+        output = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(output):
+                self.ts.dispatch(self.ts.parser(internal=True).parse_args(list(arguments)))
+        except self.ts.Refusal as refusal:
+            return refusal.answer
+        return json.loads(output.getvalue())
+
+    def test_failures_are_never_crowded_out_and_everything_pages(self):
+        identifier, outcome = self.finished_run()
+        self.assertEqual(outcome["tests_counts"], {"failed": 85, "timedOut": 2, "interrupted": 0, "flaky": 1, "skipped": 600})
+        self.assertEqual([item["status"] for item in outcome["tests"][:3]], ["failed"] * 3, "failures first")
+        self.assertEqual(len(outcome["tests"]), 100, "the record keeps a head; tests.json every one")
+        run = self.show("run-show", f"--id={identifier}", "--manage")["run"]
+        self.assertEqual((run["tests_total"], len(run["tests"]), run["tests_status"]),
+                         (88, 88, ["failed", "timedOut", "interrupted", "flaky"]), "default: not passed, not skipped")
+        self.assertEqual(sum(1 for item in run["tests"] if item["status"] == "failed"), 85, "all 85 failures")
+        page = self.show("run-show", f"--id={identifier}", "--manage", "--status=skipped", "--offset=550", "--limit=100")["run"]
+        self.assertEqual((page["tests_total"], len(page["tests"]), page["tests"][0]["title"]), (600, 50, "skipped 550"))
+        self.assertEqual(self.show("run-show", f"--id={identifier}", "--manage", "--status=timedOut")["run"]["tests_total"], 2)
+        for bad in ("--status=passed", "--status=failed;x", "--limit=0", "--limit=5000", "--offset=-1"):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.show("run-show", f"--id={identifier}", "--manage", bad)["status"], 400)
+        run = self.show("run-show", f"--id={identifier}", "--manage", "--artifacts-offset=80", "--artifacts-limit=10")["run"]
+        self.assertEqual((run["artifacts_total"], len(run["artifacts"])), (85, 5))
+        one = run["artifacts"][0]
+        by_test = self.show("run-show", f"--id={identifier}", "--manage", f"--test-id={one['test_id']}")["run"]
+        self.assertEqual([item["name"] for item in by_test["artifacts"]], [one["name"]], "an artifact names its test")
+        self.assertIn(one["name"], next(item for item in self.ts.read_json(self.ts.run_dir(identifier) / "tests.json")
+                                        if item["test_id"] == one["test_id"])["artifacts"])
+
+    def test_the_log_pages_by_bytes_in_whole_lines_redacted(self):
+        identifier, _ = self.finished_run()
+        log = self.ts.run_dir(identifier) / "log"
+        log.write_text("line one\nhttps://user:secret@x.example/?token=abc\n\x1b[31mred\x1b[0m line\n" + "x" * 100 + "\npartial")
+        first = self.show("run-log", f"--id={identifier}", "--manage", "--offset=0", "--limit=30")
+        self.assertEqual((first["log"], first["offset"], first["next_offset"], first["eof"]), ("line one\n", 0, 9, False))
+        second = self.show("run-log", f"--id={identifier}", "--manage", f"--offset={first['next_offset']}", "--limit=80")
+        self.assertIn("https://***@x.example/?token=***", second["log"])
+        self.assertNotIn("secret", second["log"])
+        self.assertIn("red line", second["log"], "terminal codes removed")
+        rest = self.show("run-log", f"--id={identifier}", "--manage", f"--offset={second['next_offset']}", "--limit=1000000")
+        self.assertTrue(rest["eof"])
+        self.assertTrue(rest["log"].endswith("partial"), "the end of a finished log, partial line included")
+        self.assertEqual(rest["size"], log.stat().st_size)
+        self.assertEqual(self.show("run-log", f"--id={identifier}", "--offset=0")["status"], 403, "the log needs manage")
+        self.assertEqual(self.show("run-log", f"--id={identifier}", "--manage", "--limit=99999999")["status"], 400)
+
+    def test_resources_keep_their_peaks(self):
+        self.assertEqual([self.ts.size_mb(text) for text in ("512MiB", "1.5GiB", "300kB", "x", "12 TB")],
+                         [512.0, 1536.0, 0.3, None, None])
+        samples = iter([{"run-0123456789ab": (300.0, 120.0), "alpha-x-test-php-fpm": (80.0, 5.0)},
+                        {"run-0123456789ab": (900.0, 80.0), "alpha-x-test-php-fpm": (60.0, 9.0)},
+                        {"run-0123456789ab": (400.0, 30.0)}])
+        directory = self.ts.run_dir("run-0123456789ab")
+        directory.mkdir(parents=True)
+        with patch.object(self.ts, "sample_resources", lambda *a: next(samples, {})), \
+                patch.object(self.ts, "RESOURCE_EVERY", 0.05), patch.object(self.ts, "RESOURCE_FIRST", 0.01):
+            with self.ts.resource_watch("run-0123456789ab", "alpha-x-test-") as state:
+                for _ in range(100):
+                    if state["samples"] >= 3:
+                        break
+                    time.sleep(0.02)
+                live = self.ts.read_json(directory / "resources.json")
+        self.assertEqual(live["run"]["peak_memory_mb"], 900.0)
+        self.assertEqual((state["run"]["peak_memory_mb"], state["run"]["peak_cpu_percent"], state["run"]["memory_mb"]),
+                         (900.0, 120.0, None), "a finished run keeps only its peaks")
+        self.assertEqual(state["session"]["alpha-x-test-php-fpm"]["peak_memory_mb"], 80.0)
+        (self.root / "fakebin/stats.txt").write_text(
+            '{"Name":"run-0123456789ab","MemUsage":"1.2GiB / 2GiB","CPUPerc":"150.5%"}\n'
+            '{"Name":"other-prod-php","MemUsage":"9GiB / 9GiB","CPUPerc":"1%"}\nnot json\n')
+        self.assertEqual(self.ts.sample_resources("run-0123456789ab", "alpha-x-test-"), {"run-0123456789ab": (1228.8, 150.5)},
+                         "only the run's and its session's containers")
+
 class DigestTest(Base):
     """2, 14: the report and its attachments are the container's: read inside the results, bounded."""
 
@@ -1421,8 +1534,9 @@ class DigestTest(Base):
         many = {"status": "failed", "attachments": [{"path": "/e2e/data/a.txt"}] * 300}
         report = {"suites": [{"title": "f", "specs": [{"title": f"t{index}", "tests": [{"status": "unexpected", "results": [many]}]}
                                                       for index in range(600)]}]}
-        _, tests, artifacts = self.ts.digest(report, results, self.root / "artifacts", 50)
-        self.assertEqual((len(tests), len(artifacts)), (self.ts.TESTS_LIMIT, self.ts.ARTIFACTS_LIMIT))
+        with patch.object(self.ts, "TESTS_LIMIT", 500):  # the bound itself (20000 tests a run)
+            _, tests, artifacts = self.ts.digest(report, results, self.root / "artifacts", 50)
+        self.assertEqual((len(tests), len(artifacts)), (500, self.ts.ARTIFACTS_LIMIT))
         (results / "report.json").write_text("{}" + " " * 100)
         with patch.object(self.ts, "REPORT_LIMIT", 50):
             self.assertIsNone(self.ts.read_inside(results, "report.json", self.ts.REPORT_LIMIT))

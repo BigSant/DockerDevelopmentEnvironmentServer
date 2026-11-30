@@ -113,7 +113,11 @@ PATCH_ROOTS = ('tests/playwright', 'config/playwright')  # relative to app/, as 
 PACKAGE_FILES = ('package.json', 'package-lock.json', '.npmrc')  # the specs' dependencies: the trusted commit's only
 STATE_LIMIT = 1024 * 1024
 REPORT_LIMIT = 32 * 1024 * 1024
-TESTS_LIMIT, ARTIFACTS_LIMIT, MESSAGE_LIMIT = 500, 200, 4000
+TESTS_LIMIT, ARTIFACTS_LIMIT, MESSAGE_LIMIT = 20000, 2000, 4000
+RECORD_TESTS, RECORD_ARTIFACTS = 100, 200  # what run.json carries; tests.json and artifacts.json keep every one
+TEST_ORDER = {'failed': 0, 'timedOut': 1, 'interrupted': 2, 'flaky': 3, 'skipped': 4}
+TEST_STATUSES = tuple(TEST_ORDER)
+DEFAULT_TEST_STATUSES = ('failed', 'timedOut', 'interrupted', 'flaky')  # a run's page and GET /runs/{id} unless asked
 PATTERN_LIMIT = 1000
 DEFAULTS = {'TEST_SESSION_RESERVE_MB': 2048, 'TEST_SESSION_DISK_MB': 5120, 'TEST_SESSION_TTL_MINUTES': 120,
             'TEST_SESSION_MAX_MINUTES': 360, 'TEST_RUN_TIMEOUT_MINUTES': 60, 'TEST_RUN_MEMORY_MB': 1024, 'TEST_RUN_CPUS': 2,
@@ -2689,7 +2693,8 @@ def public_run(data, full=True):
                                             'env_ref', 'env_commit', 'tests_commit', 'shop_commit', 'grep', 'grep_invert',
                                             'files', 'deploy_check', 'stage_write_safe', 'patch_sha256', 'patch_files', 'oom',
                                             'client_run_id', 'step', 'error', 'errors', 'summary', 'tests', 'artifacts',
-                                            'created_by', 'roles', 'path', 'snapshot', 'workers', 'memory_mb', 'egress')}
+                                            'created_by', 'roles', 'path', 'snapshot', 'workers', 'memory_mb', 'egress',
+                                            'tests_counts', 'artifacts_total', 'resources')}
     shown['host'] = data.get('host') or 'local'
     executed = data.get('executed')
     if executed is None and data.get('status') in TERMINAL:
@@ -2889,6 +2894,60 @@ def progress_view(state, final):
 
 
 RUN_LOG_LIMIT = 64 * 1024  # the end of a run's log the UI shows
+
+
+def page_lists(options, data, shown):
+    """A run's tests and artifacts, a page of each: tests of the asked statuses (default: not passed and not skipped),
+    failures first, from tests.json (every one); artifacts (of one test when asked) from artifacts.json."""
+    statuses = DEFAULT_TEST_STATUSES
+    if options.status:
+        statuses = tuple(item for item in options.status.split(',') if item)
+        if not statuses or any(item not in TEST_STATUSES for item in statuses):
+            raise Refusal(400, f'status: some of {", ".join(TEST_STATUSES)}, separated by commas')
+    def given(value, default):
+        return default if value is None else value
+    offset, limit = given(options.offset, 0), given(options.limit, RECORD_TESTS)
+    artifacts_offset, artifacts_limit = given(options.artifacts_offset, 0), given(options.artifacts_limit, RECORD_ARTIFACTS)
+    if not 0 <= offset <= 10 ** 6 or not 1 <= limit <= 1000 or not 0 <= artifacts_offset <= 10 ** 6 or \
+            not 1 <= artifacts_limit <= 2000:
+        raise Refusal(400, 'offset: 0–1000000, limit: 1–1000, artifacts_offset: 0–1000000, artifacts_limit: 1–2000')
+    tests = read_json(run_dir(data['id']) / 'tests.json')
+    tests = tests if isinstance(tests, list) else (data.get('tests') or [])
+    chosen = [item for item in tests if isinstance(item, dict) and item.get('status') in statuses]
+    shown.update(tests=chosen[offset:offset + limit], tests_total=len(chosen), tests_offset=offset, tests_status=list(statuses))
+    artifacts = read_json(run_dir(data['id']) / 'artifacts.json')
+    artifacts = artifacts if isinstance(artifacts, list) else (data.get('artifacts') or [])
+    if options.test_id:
+        artifacts = [item for item in artifacts if isinstance(item, dict) and item.get('test_id') == options.test_id]
+    shown.update(artifacts=artifacts[artifacts_offset:artifacts_offset + artifacts_limit], artifacts_total=len(artifacts),
+                 artifacts_offset=artifacts_offset)
+
+
+LOG_PAGE, LOG_PAGE_MAX = 64 * 1024, 1024 * 1024
+
+
+def run_log_range(identifier, offset, limit):
+    """Bytes offset…offset+limit of a run's log, cut to whole lines (so redaction sees each credential whole),
+    terminal codes removed, credentials redacted: {log, offset, next_offset, size, eof}. Follow a running run with
+    offset=next_offset; eof: nothing more now (more may come while it runs)."""
+    find_run(identifier)
+    try:
+        directory = open_directory(run_dir(identifier), ())
+        try:
+            descriptor, size = open_regular(directory, 'log')
+        finally:
+            os.close(directory)
+    except OSError:
+        return {'log': '', 'offset': 0, 'next_offset': 0, 'size': 0, 'eof': True}
+    offset = min(offset, size)
+    with os.fdopen(descriptor, 'rb') as handle:
+        handle.seek(offset)
+        data = handle.read(limit)
+    if offset + len(data) < size and b'\n' in data:
+        data = data[:data.rfind(b'\n') + 1]  # whole lines; the rest comes with the next page
+    text = TERMINAL_CODES.sub('', data.decode('utf-8', 'replace')).replace('\r', '')
+    following = offset + len(data)
+    return {'log': redact(text), 'offset': offset, 'next_offset': following, 'size': size, 'eof': following >= size}
 
 
 def run_log(identifier, at=None):
@@ -3287,7 +3346,8 @@ def run_worker(identifier):
             settings_for_run += [f'AUTOTEST_EGRESS_PROXY={EGRESS_URL}', 'AUTOTEST_EGRESS_ALLOW=' + ','.join(session['egress'])]
         arguments.append('run_env=' + ' '.join(settings_for_run))
         # Launched once make e2e runs (recorded by the process itself): from then on some tests may have run.
-        with oom_watch(identifier, directory) as killed:
+        prefix = f'{session_name(session)}-test-' if data['target'] == 'test' and session.get('base_name') else None
+        with oom_watch(identifier, directory) as killed, resource_watch(identifier, prefix) as resources:
             code = make(log, app, 'e2e', *arguments, timeout=limits['TEST_RUN_TIMEOUT_MINUTES'] * 60, run=identifier,
                         quota=(results, limits['TEST_RUN_DISK_MB'] * 1024 * 1024),
                         record=lambda recorded: recorded and update_run(identifier, suite_started=True),
@@ -3297,6 +3357,7 @@ def run_worker(identifier):
         outcome = outcome_of(code, results, directory, limits, launched=True)
         with contextlib.suppress(OSError):
             run_progress(identifier, final=True)  # the last of its log counted: kept beside the report
+        outcome['resources'] = resources if resources['samples'] else None
         if data['target'] == 'test' and session.get('egress'):
             outcome['egress'] = egress_counts(session, data.get('started_at'))
         if killed():
@@ -3312,6 +3373,83 @@ def run_worker(identifier):
                    executed=launched)
     finally:
         finish_run(identifier)
+
+
+RESOURCE_EVERY = 10  # seconds between two samples of a run's containers (docker stats)
+RESOURCE_FIRST = 3  # seconds before the first sample
+SIZE_UNITS = {'b': 1, 'kib': 1024, 'mib': 1024 ** 2, 'gib': 1024 ** 3, 'tib': 1024 ** 4, 'kb': 1000, 'mb': 1000 ** 2,
+              'gb': 1000 ** 3}
+
+
+def size_mb(text):
+    match = re.fullmatch(r'\s*([0-9.]+)\s*([A-Za-z]+)\s*', text or '')
+    if not match or match[2].lower() not in SIZE_UNITS:
+        return None
+    return round(float(match[1]) * SIZE_UNITS[match[2].lower()] / 1024 ** 2, 1)
+
+
+def sample_resources(run_name, prefix):
+    """{container: (memory MB, CPU %)} of the run's container and the session's (names starting with prefix), now."""
+    result = subprocess.run(['docker', 'stats', '--no-stream', '--format', '{{json .}}'], capture_output=True, text=True,
+                            timeout=60, env=child_environment())
+    found = {}
+    for line in result.stdout.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        name = str(entry.get('Name') or '')
+        if name != run_name and not (prefix and name.startswith(prefix)):
+            continue
+        memory = size_mb(str(entry.get('MemUsage') or '').split('/')[0])
+        try:
+            cpu = round(float(str(entry.get('CPUPerc') or '').rstrip('%')), 1)
+        except ValueError:
+            cpu = None
+        found[name[:120]] = (memory, cpu)
+    return found
+
+
+@contextlib.contextmanager
+def resource_watch(identifier, prefix):
+    """While a run runs: its Playwright container's and its session's containers' memory and CPU, now and at their
+    highest so far (sampled every RESOURCE_EVERY s), in resources.json; the final one goes into the run."""
+    state = {'run': None, 'session': {}, 'samples': 0, 'every_s': RESOURCE_EVERY}
+    stop = threading.Event()
+
+    def merge(entry, memory, cpu):
+        entry = dict(entry or {'peak_memory_mb': None, 'peak_cpu_percent': None})
+        entry.update(memory_mb=memory, cpu_percent=cpu)
+        if memory is not None and (entry['peak_memory_mb'] is None or memory > entry['peak_memory_mb']):
+            entry['peak_memory_mb'] = memory
+        if cpu is not None and (entry['peak_cpu_percent'] is None or cpu > entry['peak_cpu_percent']):
+            entry['peak_cpu_percent'] = cpu
+        return entry
+
+    def loop():
+        while not stop.wait(RESOURCE_EVERY if state['samples'] else RESOURCE_FIRST):
+            try:
+                found = sample_resources(identifier, prefix)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            for name, (memory, cpu) in found.items():
+                if name == identifier:
+                    state['run'] = merge(state['run'], memory, cpu)
+                else:
+                    state['session'][name] = merge(state['session'].get(name), memory, cpu)
+            state['samples'] += 1
+            with contextlib.suppress(OSError):
+                write_json(run_dir(identifier) / 'resources.json', state)
+    thread = threading.Thread(target=loop, daemon=True)
+    thread.start()
+    try:
+        yield state
+    finally:
+        stop.set()
+        thread.join(70)
+        for entry in [state['run'], *state['session'].values()]:
+            if entry:
+                entry.update(memory_mb=None, cpu_percent=None)  # it has ended: only the peaks stay
 
 
 @contextlib.contextmanager
@@ -3418,8 +3556,14 @@ def outcome_of(code, results, directory, limits, launched=False):
         status, error = 'passed', None
     else:
         status, error = 'error', errors[0] if errors else f'Playwright ended with exit {code}'
-    outcome = {'status': status, 'error': error, 'errors': errors or None, 'summary': summary, 'tests': tests,
-               'artifacts': artifacts, 'executed': executed}
+    # Every test that did not pass and every artifact, beside the record (GET /runs/{id} pages them); the record keeps
+    # the first ones, failures first, and the counts.
+    write_private(directory / 'tests.json', json.dumps(tests))
+    write_private(directory / 'artifacts.json', json.dumps(artifacts))
+    counts = {status_name: sum(1 for item in tests if item['status'] == status_name) for status_name in TEST_STATUSES}
+    outcome = {'status': status, 'error': error, 'errors': errors or None, 'summary': summary, 'tests': tests[:RECORD_TESTS],
+               'artifacts': artifacts[:RECORD_ARTIFACTS], 'executed': executed, 'tests_counts': counts,
+               'artifacts_total': len(artifacts)}
     while tests and len(json.dumps(outcome)) > RECORD_LIMIT:
         del tests[len(tests) // 2:]  # the summary keeps the counts
         outcome['tests_truncated'] = True
@@ -3488,6 +3632,8 @@ def digest(report, results, target, limit_mb):
                         continue
                     results_list = [item for item in (test.get('results') or []) if isinstance(item, dict)]
                     last = results_list[-1] if results_list else {}
+                    if status == 'failed' and last.get('status') in ('timedOut', 'interrupted'):
+                        status = last['status']  # a failure by its kind: its own filter
                     error = last.get('error') or next((item.get('error') for item in results_list if item.get('error')), None)
                     error = error if isinstance(error, dict) else {}
                     names = []
@@ -3517,6 +3663,7 @@ def digest(report, results, target, limit_mb):
         os.close(output_fd)
         if results_fd is not None:
             os.close(results_fd)
+    tests.sort(key=lambda item: TEST_ORDER.get(item['status'], 9))  # failures first: never crowded out by skipped ones
     return summary, tests, artifacts
 
 
@@ -4208,6 +4355,11 @@ def parser(internal):
     found.add_argument('--minutes', type=int)
     found.add_argument('--offset', type=int)
     found.add_argument('--limit', type=int)
+    found.add_argument('--at', type=int)
+    found.add_argument('--status')
+    found.add_argument('--test-id')
+    found.add_argument('--artifacts-offset', type=int)
+    found.add_argument('--artifacts-limit', type=int)
     found.add_argument('--by', default='-')
     found.add_argument('--manage', action='store_true', help='the caller has "Test environments: manage"')
     if internal:
@@ -4261,7 +4413,7 @@ def normalized(options):
     """The options as --OPTION=VALUE arguments (a value such as --help stays a value)."""
     given = [options.command]
     for key in ('project', 'db', 'env_ref', 'shop_ref', 'id', 'session', 'name', 'client_run_id', 'ttl', 'minutes', 'by',
-                'offset', 'limit'):
+                'offset', 'limit', 'at', 'status', 'test_id', 'artifacts_offset', 'artifacts_limit'):
         value = getattr(options, key)
         if value is not None:
             given.append(f'--{key.replace("_", "-")}={value}')
@@ -4350,6 +4502,10 @@ def dispatch(options):
         if data.get('kind') == 'run' and ('tests' in shown or not data.get('roles')):
             with contextlib.suppress(OSError):
                 shown['progress'] = run_progress(options.id, final=data.get('status') not in ACTIVE)
+            if data.get('status') in ACTIVE:
+                shown['resources'] = read_json(run_dir(options.id) / 'resources.json')
+        if 'tests' in shown:
+            page_lists(options, data, shown)
         return answer({'run': shown})
     if command == 'runs':
         if options.project is not None and not NAME.fullmatch(options.project):
@@ -4363,9 +4519,17 @@ def dispatch(options):
     if command == 'run-log':
         if not options.manage:
             raise Refusal(403, 'a run\'s log needs the permission "manage" of Test environments')
-        if options.offset is not None and not 0 <= options.offset <= 1 << 40:
-            raise Refusal(400, 'offset: a byte offset in the log')
-        return answer({'run': options.id, **run_log(options.id, options.offset)})
+        if options.at is not None:  # the lines around one place (a failure's line)
+            if not 0 <= options.at <= 1 << 40:
+                raise Refusal(400, 'at: a byte offset in the log')
+            return answer({'run': options.id, **run_log(options.id, options.at)})
+        if options.offset is not None or options.limit is not None:  # a page of bytes (GET /runs/{id}/log)
+            offset = 0 if options.offset is None else options.offset
+            limit = LOG_PAGE if options.limit is None else options.limit
+            if not 0 <= offset <= 1 << 40 or not 1 <= limit <= LOG_PAGE_MAX:
+                raise Refusal(400, f'offset: a byte offset, limit: 1–{LOG_PAGE_MAX} bytes')
+            return answer({'run': options.id, **run_log_range(options.id, offset, limit)})
+        return answer({'run': options.id, **run_log(options.id)})
     if command == 'settings':
         return answer(settings_view())
     if command in ('origin', 'fetch'):

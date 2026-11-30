@@ -1704,6 +1704,16 @@ characters, its parentheses balanced) is ANDed in, `grep_invert` ORed into the e
 `tests_commit` before every run, then the patch); `stage`/`live` from `$WORK/test-external/<project>/` (the trusted
 commit; its dependency install kept between runs; `env_ref` only a trusted ref). One run at a time per session, and per
 project for stage/live (`409 run_active`).
+- **Everything of a run through the API** (what a runner reads; the pages show the same). `GET /runs/{id}` carries a
+  page of the tests that did not pass – every one is kept (`tests.json` beside the run), failures first:
+  `?status=failed,timedOut,interrupted,flaky,skipped` (default all but `skipped`), `?offset=&limit=` (default 100, at
+  most 1000), with `tests_total` (of that filter) and `tests_counts` (per status) – and of its artifacts
+  (`?artifacts_offset=&artifacts_limit=`, default 200; `?test_id=` for one test's; each artifact names its `test_id`,
+  each test its artifacts), with `artifacts_total`. `GET /runs/{id}/log?offset=&limit=` ("manage", as the log on the
+  page): a page of bytes (default 64 KiB, at most 1 MiB) cut to whole lines, terminal codes removed, credentials
+  redacted, with `next_offset`, `size` and `eof` – follow a running run with `offset=next_offset`. `resources`: the run's
+  Playwright container's and its session's containers' memory and CPU, sampled every 10 s (`docker stats`, on the
+  session's host): now while it runs, the peaks kept on the finished run – what sizes `TEST_RUN_WORKER_MEMORY_MB`.
 - **Progress.** While a run goes on, `GET /runs/{id}` (and its page) carries `progress`, read from Playwright's list
   reporter in its log (any project using it; setup's `json=1` adds it): each phase's `Running N tests using W workers`
   with total, done, passed, failed, skipped, flaky (a test that passed on a retry), the tests running now (when the
