@@ -121,7 +121,7 @@ DEFAULTS = {'TEST_SESSION_RESERVE_MB': 2048, 'TEST_SESSION_DISK_MB': 5120, 'TEST
             'TEST_STORAGE_STATE_MAX_AGE': 900, 'TEST_SNAPSHOT_TIMEOUT': 240, 'TEST_SPECS_FILES': 5000, 'TEST_SPECS_MB': 50,
             'TEST_CONTENT_FILES': 400000, 'TEST_CONTENT_MB': 4096, 'TEST_DISK_FLOOR_MB': 4096, 'TEST_LOG_MB': 20,
             'TEST_WORKER_MEMORY_MB': 1536, 'TEST_TOMBSTONES': 200, 'TEST_SESSION_TREE_MB': 12288,
-            'TEST_BUILD_CACHE_GB': 10}
+            'TEST_BUILD_CACHE_GB': 10, 'TEST_RUN_WORKER_MEMORY_MB': 512}
 # The container limits of a session's services (env/test.env, MB): what the memory gate counts for a session, with
 # TEST_RUN_MEMORY_MB for its Playwright container. A service the project does not use costs nothing but is counted.
 # DOCTRINE: setup's php-doctrine-migrations, fixed at 512 MB (not a setting); METRICS is never in a session.
@@ -189,6 +189,10 @@ SETTING_TEXTS = {
                            'none: it gets none (409 no_test_target) until one is registered.',
     'TEST_SHARED_HOSTS': 'Remote test hosts (space-separated) that are also a deploy target of a project here, or this host: '
                          'sessions run there anyway, the operator accepting the risk for each named host.',
+    'TEST_EGRESS': 'on (default): a session whose project lists outbound hosts (config/autotest/egress-allow.txt at its '
+                   'trusted commit) gets an egress proxy to them; off: no session on this host reaches anything outside.',
+    'TEST_EGRESS_DENY': 'Outbound hosts no session may reach, whatever a project lists (host:443 or *.host:443, '
+                        'separated by spaces); it wins over every egress-allow.txt.',
     'TEST_WORK_DIRECTORY': 'Where sessions, clones and runs live (an absolute path; default the server root). A filesystem '
                            'of its own bounds their disk.',
     'TEST_DOCKER_HOST': 'Another Docker daemon for every session (unix:///…, tcp://HOST:PORT or ssh://[USER@]HOST[:PORT]).',
@@ -199,6 +203,8 @@ SETTING_TEXTS = {
     'TEST_SESSION_MAX_MINUTES': 'The longest a session lives, extended or not (minutes from its creation).',
     'TEST_RUN_TIMEOUT_MINUTES': 'A run is stopped after this many minutes.',
     'TEST_RUN_MEMORY_MB': 'Memory (MB) of a run\'s Playwright container; a session takes the value at its create.',
+    'TEST_RUN_WORKER_MEMORY_MB': 'Memory (MB) each Playwright worker beyond the first adds to a run\'s container '
+                                 '(a run of N workers gets TEST_RUN_MEMORY_MB + (N-1) × this, checked when it starts).',
     'TEST_RUN_CPUS': 'CPUs of a run\'s Playwright container.',
     'TEST_RUN_DISK_MB': 'Disk quota (MB) of one run\'s results; over it the run is stopped.',
     'TEST_RUN_ARTIFACTS_MB': 'Artifacts (traces, screenshots; MB) a run keeps.',
@@ -245,6 +251,14 @@ def setting_problem(key, text):
             'unix:///PATH, tcp://HOST:PORT or ssh://[USER@]HOST[:PORT]'
     if key == 'TEST_DOCKER_ID':
         return None if re.fullmatch(r'[A-Za-z0-9:_-]{1,200}', text) else 'a daemon id (docker info --format {{.ID}})'
+    if key == 'TEST_EGRESS':
+        return None if text in ('on', 'off') else 'on or off'
+    if key == 'TEST_EGRESS_DENY':
+        try:
+            egress_entries(text)
+        except ValueError as error:
+            return str(error)
+        return None
     if key.startswith('TEST_URL_'):
         return None if re.fullmatch(r'https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~%/-]*)?', text) else \
             'http(s)://HOST[:PORT][/PATH]'
@@ -319,6 +333,117 @@ def settings_set(changes):
     os.chmod(temporary, 0o644)
     os.replace(temporary, path)
     return settings_view()
+
+
+WORKERS_MAX = 8
+# An outbound host a session's browser may reach: a DNS name (no IP literal: its last label has a letter), optionally
+# *. for its subdomains, and port 80 or 443.
+EGRESS_ENTRY = re.compile(r'(\*\.)?((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?):(80|443)')
+# Names that never leave a network: the framework (egressConfig) refuses them, and so does this host.
+EGRESS_LOCAL = re.compile(r'(?:^|\.)(?:local|internal|localhost)$')
+
+
+def egress_problem(item):
+    """Why item is no allowlist entry (None when it is one): the framework's rules, so a list it would stop on is
+    refused here first."""
+    match = EGRESS_ENTRY.fullmatch(item) if len(item) <= 260 else None
+    if not match:
+        return 'not host:443 or *.host:443 (a lower-case DNS name of two labels or more, port 80 or 443)'
+    if EGRESS_LOCAL.search(match[2]):
+        return 'a .local, .internal or .localhost name never leaves a network'
+    return None
+
+
+def egress_entries(text):
+    """Allowlist entries separated by spaces or commas (TEST_EGRESS_DENY); ValueError on any that is not one."""
+    entries = []
+    for item in re.split(r'[\s,]+', (text or '').strip()):
+        if not item:
+            continue
+        problem = egress_problem(item)
+        if problem:
+            raise ValueError(f'{item[:80]!r}: {problem}')
+        if item not in entries:
+            entries.append(item)
+    return entries
+
+
+EGRESS_FILE = 'app/config/autotest/egress-allow.txt'  # relative to the build root (config/autotest/ in the env repo)
+
+
+def egress_file_entries(text):
+    """The entries of an egress-allow.txt, validated as the framework's egressConfig does: one entry a line; a # comment
+    only on a line of its own (an entry followed by # is invalid); blank lines; no duplicate. ValueError naming the
+    first invalid line (never dropped silently)."""
+    entries, seen = [], {}
+    for number, line in enumerate((text or '').splitlines(), 1):
+        item = line.strip()
+        if not item or item.startswith('#'):
+            continue
+        problem = egress_problem(item)
+        if problem:
+            raise ValueError(f'line {number}: {item[:80]!r}: {problem}')
+        if item in seen:
+            raise ValueError(f'line {number}: {item!r} is a duplicate of line {seen[item]}')
+        seen[item] = number
+        entries.append(item)
+    if len(entries) > 50:
+        raise ValueError('more than 50 outbound hosts')
+    return entries
+
+
+def denied(entry, patterns):
+    """Whether a host-level deny pattern covers an allowlist entry entirely (the same host, or a *. that includes it)."""
+    host, _, port = entry.rpartition(':')
+    for pattern in patterns:
+        other, _, other_port = pattern.rpartition(':')
+        if other_port != port:
+            continue
+        if other == host or (other.startswith('*.') and (host.endswith(other[1:]) or host == '*' + other[1:])):
+            return True
+    return False
+
+
+def session_egress(root, commit):
+    """{entries, denied, commit, path, enabled} of a session made from commit: the project's egress-allow.txt at that
+    trusted commit (missing or empty: nothing, as before), minus what TEST_EGRESS_DENY covers; nothing when
+    TEST_EGRESS=off. 409 egress_invalid naming the line of an invalid file."""
+    path = in_repo(root, EGRESS_FILE)
+    enabled = (env_value_of(config_text(), 'TEST_EGRESS') or 'on') != 'off'
+    text = git(env_repo(root), 'show', f'{commit}:{path}', check=False, raw=True) if commit else None
+    text = text.decode('utf-8', 'replace') if isinstance(text, bytes) else (text or '')
+    try:
+        entries = egress_file_entries(text)
+    except ValueError as error:
+        raise Refusal(409, f'{path} at {commit[:12]}: {error}', 'egress_invalid') from None
+    deny = egress_entries(env_value_of(config_text(), 'TEST_EGRESS_DENY') or '')
+    kept = [entry for entry in entries if not denied(entry, deny)]
+    return {'entries': kept if enabled else [], 'listed': entries, 'denied': [entry for entry in entries if entry not in kept],
+            'deny': deny, 'commit': commit, 'path': path, 'enabled': enabled}
+
+
+def run_workers(request, root, commit):
+    """A run's Playwright workers: the request's workers (1–8), else the project's AUTOTEST_WORKERS_DEFAULT in
+    env/common.env at the run's trusted commit (1 when it has none)."""
+    given = request.get('workers')
+    if given is None:
+        path = in_repo(root, f'{docker_directory(root)}/env/common.env')
+        text = git(env_repo(root), 'show', f'{commit}:{path}', check=False, raw=True) if commit else ''
+        default = env_value_of(text or '', 'AUTOTEST_WORKERS_DEFAULT')
+        if default is None:
+            return 1
+        if not re.fullmatch(r'[1-8]', default):
+            raise Refusal(409, f'AUTOTEST_WORKERS_DEFAULT in {path} at {str(commit)[:12]} is not 1–{WORKERS_MAX}',
+                          'project_unconfigured')
+        return int(default)
+    if not isinstance(given, int) or isinstance(given, bool) or not 1 <= given <= WORKERS_MAX:
+        raise Refusal(400, f'workers: 1–{WORKERS_MAX}')
+    return given
+
+
+def run_memory_mb(limits, workers):
+    """A run's Playwright memory limit: TEST_RUN_MEMORY_MB, and TEST_RUN_WORKER_MEMORY_MB for each further worker."""
+    return limits['TEST_RUN_MEMORY_MB'] + (workers - 1) * limits['TEST_RUN_WORKER_MEMORY_MB']
 
 
 def session_memory_mb(limits):
@@ -1047,8 +1172,8 @@ def make(log, directory, target, *arguments, timeout=3600, run=None, quota=None,
 def require_setup():
     result = subprocess.run(['make', '-s', '-f', str(ROOT / 'setup/docker/project.mk'), 'setup-capabilities'],
                             capture_output=True, text=True, env=child_environment())
-    if 'test-session-v5' not in result.stdout.split():
-        raise Refusal(503, f'setup in {ROOT / "setup"} is too old for test sessions (no test-session-v5, 5.11.0+): '
+    if 'test-session-v6' not in result.stdout.split():
+        raise Refusal(503, f'setup in {ROOT / "setup"} is too old for test sessions (no test-session-v6, 5.12.0+): '
                            'bin/update-setup', 'gate_unknown')
 
 
@@ -1633,9 +1758,11 @@ def session_gates(limits, creating):
     disk_gate(limits['TEST_SESSION_DISK_MB'])
 
 
-def run_gates(limits):
-    """Before every run and snapshot: its Playwright container's limit must fit in memory, its quota on the disk."""
-    memory_gate(limits['TEST_RUN_MEMORY_MB'], what='a run')
+def run_gates(limits, memory=None, workers=1):
+    """Before every run and snapshot (on the host its Playwright container runs on): that container's limit, as its
+    workers make it, must fit in memory, its quota on the disk."""
+    memory_gate(memory or limits['TEST_RUN_MEMORY_MB'], what=f'a run of {workers} worker{"s" if workers > 1 else ""} '
+                                                              f'({memory or limits["TEST_RUN_MEMORY_MB"]} MB)')
     disk_gate(limits['TEST_RUN_DISK_MB'] + limits['TEST_RUN_ARTIFACTS_MB'], 'a run')
 
 
@@ -1697,7 +1824,8 @@ def public_session(data):
                                             'tests_commit', 'tests_source', 'shop_ref', 'shop_ref_used', 'shop_commit',
                                             'shop_source',
                                             'shop_dropped', 'step', 'error', 'created_by', 'active_run', 'domain',
-                                            'client_run_id', 'memory_mb', 'playwright_memory_mb', 'host_problem')}
+                                            'client_run_id', 'memory_mb', 'playwright_memory_mb', 'host_problem',
+                                            'egress', 'egress_source')}
     shown['host'] = data.get('host') or 'local'
     shown.update(created_at=iso(data.get('created_at')), expires_at=iso(data.get('expires_at')),
                  ready_at=iso(data.get('ready_at')), ended_at=iso(data.get('ended_at')),
@@ -1842,6 +1970,10 @@ def create(options):
     trusted_ref = bool(commit)
     if not commit:
         commit, branch = trusted_commit(root)
+    try:
+        egress = session_egress(root, commit)
+    except ValueError as error:  # an invalid TEST_EGRESS_DENY of this host
+        raise Refusal(503, f'TEST_EGRESS_DENY: {error}', 'host_unconfigured') from None
     with locked(SESSIONS / '.lock'), locked(RUNS / '.lock'):
         refuse_tombstone(options.project, client)
         existing = read_json(session_dir(options.project) / 'session.json')
@@ -1871,7 +2003,10 @@ def create(options):
                 'created_by': options.by, 'step': 'queued', 'client_run_id': client, 'format': SESSION_FORMAT,
                 'memory_mb': session_memory_mb(limits), 'playwright_memory_mb': limits['TEST_RUN_MEMORY_MB'],
                 # Where it runs, fixed at its creation (a later change of the test target moves the next session).
-                'host': remote.get('host') or 'local', 'remote': remote or None}
+                'host': remote.get('host') or 'local', 'remote': remote or None,
+                # Its outbound allowlist, fixed at its creation from its trusted commit (empty: fully closed).
+                'egress': egress['entries'] or None, 'egress_deny': egress['deny'] or None,
+                'egress_source': {key: egress[key] for key in ('path', 'commit', 'listed', 'denied', 'enabled')}}
         write_json(directory / 'session.json', data)
         data['worker'] = identity(detach('create-worker', f'--id={data["id"]}'))
         write_json(directory / 'session.json', data)
@@ -1903,7 +2038,7 @@ def session_name(data):
 
 
 def content_settings(content, data=None):
-    """setup's test-session mode (5.11.0+, test-session-v5): the specs, their configuration and the shop code come from
+    """setup's test-session mode (5.12.0+, test-session-v6): the specs, their configuration and the shop code come from
     these data directories outside the tree, ENV=test is confined from its rendered model, labelled with the session's
     id and under the tests' slice; the stacks are named after the session."""
     text = (f'TEST_SESSION=on\nE2E_TESTS_DIRECTORY={content / "tests"}\nE2E_CONFIG_DIRECTORY={content / "config"}\n'
@@ -2101,6 +2236,8 @@ def create_worker(identifier):
             if make(log, app, target, *arguments):
                 raise RuntimeError(f'make {target} failed (see the session log)')
         check_networks(f'{session_name(data)}-test')
+        if data.get('egress'):
+            start_egress(data, log)
         domain = env_value(app / 'env/test.env', 'DOMAIN')
         if not update_session(project, identifier, ('creating',), status='ready', step=None, ready_at=now(), domain=domain,
                               worker=None, command=None):
@@ -2230,6 +2367,9 @@ def teardown_here(data, log):
         for project in projects:
             if not compose_down(project, log, data['id'], directory):
                 return False
+        if not remove_egress(data, log):
+            say(log, 'its egress proxy is still there; tried again')
+            return False
         if owned_containers('setup.session', data['id']) or owned_containers('setup.owner', data['id']):
             say(log, 'a container of this session is still there; tried again')
             return False
@@ -2474,7 +2614,7 @@ def run_dir(identifier):
 
 # What "view" sees of a run that used storage states: its outcome in numbers, never text a page could have put there.
 VIEW_ONLY = ('id', 'kind', 'status', 'target', 'project', 'environment', 'session', 'client_run_id', 'summary', 'roles',
-             'created_at', 'started_at', 'finished_at', 'executed', 'env_commit', 'tests_commit')
+             'created_at', 'started_at', 'finished_at', 'executed', 'env_commit', 'tests_commit', 'workers')
 
 
 def public_run(data, full=True):
@@ -2484,7 +2624,7 @@ def public_run(data, full=True):
                                             'env_ref', 'env_commit', 'tests_commit', 'shop_commit', 'grep', 'grep_invert',
                                             'files', 'deploy_check', 'stage_write_safe', 'patch_sha256', 'patch_files', 'oom',
                                             'client_run_id', 'step', 'error', 'errors', 'summary', 'tests', 'artifacts',
-                                            'created_by', 'roles', 'path', 'snapshot')}
+                                            'created_by', 'roles', 'path', 'snapshot', 'workers', 'memory_mb', 'egress')}
     shown['host'] = data.get('host') or 'local'
     executed = data.get('executed')
     if executed is None and data.get('status') in TERMINAL:
@@ -2746,8 +2886,10 @@ def start_run(request, by, manage, states, kind='run'):
         environment = TARGETS[target]
         data.update(environment=environment, url=environment_url(root, environment, commit), env_ref=ref or branch,
                     env_commit=commit, tests_commit=commit)
+    workers = 1 if kind == 'snapshot' else run_workers(request, root, data.get('env_commit'))
+    data.update(workers=workers, memory_mb=run_memory_mb(limits, workers))
     with on_host(data.get('remote')):  # a run's memory and disk: where its Playwright container runs
-        run_gates(limits)
+        run_gates(limits, data['memory_mb'], workers)
     if kind == 'snapshot' and target != 'test' and not playwright_image():
         raise Refusal(503, 'no Playwright image on this host yet: a session or a stage/live run builds it', 'gate_unknown')
     identifier = ('run-' if kind == 'run' else 'snap-') + secrets.token_hex(6)
@@ -2925,6 +3067,14 @@ def run_worker(identifier):
             arguments.append('storage_states=' + ' '.join(f'{path.stem}={path}' for path in sorted(auth.glob('*.json'))))
         if data['target'] != 'test':
             arguments += [f'url={data["url"]}', f'data={results}']
+        # The run's own workers and memory (setup's make e2e memory= and run_env=, test-session-v6); a session's egress
+        # proxy and its allowlist when the project has one (the framework's AUTOTEST_EGRESS_PROXY / _ALLOW).
+        workers = int(data.get('workers') or 1)
+        arguments.append(f'memory={int(data.get("memory_mb") or run_memory_mb(limits, workers))}m')
+        settings_for_run = [f'AUTOTEST_WORKERS={workers}']
+        if data['target'] == 'test' and session.get('egress'):
+            settings_for_run += [f'AUTOTEST_EGRESS_PROXY={EGRESS_URL}', 'AUTOTEST_EGRESS_ALLOW=' + ','.join(session['egress'])]
+        arguments.append('run_env=' + ' '.join(settings_for_run))
         # Launched once make e2e runs (recorded by the process itself): from then on some tests may have run.
         with oom_watch(identifier, directory) as killed:
             code = make(log, app, 'e2e', *arguments, timeout=limits['TEST_RUN_TIMEOUT_MINUTES'] * 60, run=identifier,
@@ -2934,8 +3084,10 @@ def run_worker(identifier):
         if code == 130:
             raise Cancelled()
         outcome = outcome_of(code, results, directory, limits, launched=True)
+        if data['target'] == 'test' and session.get('egress'):
+            outcome['egress'] = egress_counts(session, data.get('started_at'))
         if killed():
-            outcome = out_of_memory(outcome, playwright_memory(app, data, limits))
+            outcome = out_of_memory(outcome, int(data.get('memory_mb') or playwright_memory(app, data, limits)))
         update_run(identifier, ('running',), step=None, finished_at=now(), worker=None, **outcome)
     except Cancelled:
         pass
@@ -3219,6 +3371,210 @@ def cancel_run_here(identifier, why, by=None, final='cancelled'):
                command=None, executed=bool(fresh.get('suite_started')), cleanup=None)
     finish_run(identifier)
     return read_json(run_dir(identifier) / 'run.json')
+
+
+# --- Egress -----------------------------------------------------------------------------------------
+# A session whose project lists outbound hosts (config/autotest/egress-allow.txt at its trusted commit) gets one proxy container on its host: on
+# the session's internal networks (as "egress") and on an outbound network of its own. The browser reaches the listed
+# names through it, and nothing else: it resolves each name itself, refuses every address that is not public unicast
+# (loopback, RFC 1918, CGNAT, link-local and metadata, multicast, reserved, IPv6 ULA and link-local, mapped and NAT64
+# prefixes, and the session host's own addresses), and connects to exactly the address it checked (no second lookup:
+# no rebinding). Only CONNECT (HTTPS) and GET/HEAD (HTTP) to a listed host:port. One JSON line per decision.
+EGRESS_PORT = 3128
+EGRESS_URL = f'http://egress:{EGRESS_PORT}'
+EGRESS_SCRIPT = r"""'use strict';
+const http = require('node:http');
+const net = require('node:net');
+const dns = require('node:dns');
+function rules(text) {
+  return (text || '').split(',').filter(Boolean).map((entry) => {
+    const at = entry.lastIndexOf(':');
+    return { host: entry.slice(0, at), port: Number(entry.slice(at + 1)) };
+  });
+}
+const allow = rules(process.env.EGRESS_ALLOW);
+const refused = rules(process.env.EGRESS_REFUSE);  // this host's TEST_EGRESS_DENY: wins over the project's list
+const blocked = new net.BlockList();
+for (const [address, prefix, type] of [
+  ['0.0.0.0', 8, 'ipv4'], ['10.0.0.0', 8, 'ipv4'], ['100.64.0.0', 10, 'ipv4'], ['127.0.0.0', 8, 'ipv4'],
+  ['169.254.0.0', 16, 'ipv4'], ['172.16.0.0', 12, 'ipv4'], ['192.0.0.0', 24, 'ipv4'], ['192.0.2.0', 24, 'ipv4'],
+  ['192.88.99.0', 24, 'ipv4'], ['192.168.0.0', 16, 'ipv4'], ['198.18.0.0', 15, 'ipv4'], ['198.51.100.0', 24, 'ipv4'],
+  ['203.0.113.0', 24, 'ipv4'], ['224.0.0.0', 4, 'ipv4'], ['240.0.0.0', 4, 'ipv4'],
+  ['::', 128, 'ipv6'], ['::1', 128, 'ipv6'], ['64:ff9b::', 96, 'ipv6'], ['100::', 64, 'ipv6'],
+  ['2001::', 32, 'ipv6'], ['2001:db8::', 32, 'ipv6'], ['2002::', 16, 'ipv6'], ['fc00::', 7, 'ipv6'], ['fe80::', 10, 'ipv6'],
+  ['ff00::', 8, 'ipv6']]) {
+  blocked.addSubnet(address, prefix, type);
+}
+for (const address of (process.env.EGRESS_DENY || '').split(/[\s,]+/).filter(Boolean)) {
+  if (net.isIP(address)) blocked.addAddress(address, net.isIPv6(address) ? 'ipv6' : 'ipv4');
+}
+const fixed = process.env.EGRESS_TEST_HOSTS ? JSON.parse(process.env.EGRESS_TEST_HOSTS) : null;
+const timeout = Number(process.env.EGRESS_CONNECT_TIMEOUT_MS || 15000);
+
+function say(entry) { console.log(JSON.stringify({ at: new Date().toISOString(), ...entry })); }
+
+function matches(list, host, port) {
+  return list.some((rule) => rule.port === port && (rule.host === host ||
+    (rule.host.startsWith('*.') && host.endsWith(rule.host.slice(1)) && host.length > rule.host.length - 1)));
+}
+
+async function decide(host, port) {
+  host = String(host || '').toLowerCase().replace(/\.$/, '');
+  if (!host || net.isIP(host) || !/^[a-z0-9.-]{1,253}$/.test(host)) return { why: 'not a host name' };
+  if (matches(refused, host, port)) return { why: 'denied on this host' };
+  if (!matches(allow, host, port)) return { why: 'not listed' };
+  let addresses;
+  try {
+    addresses = fixed ? (fixed[host] || []).map((address) => ({ address, family: net.isIPv6(address) ? 6 : 4 }))
+      : await dns.promises.lookup(host, { all: true, verbatim: true });
+  } catch (error) { return { why: 'does not resolve' }; }
+  if (!addresses.length) return { why: 'does not resolve' };
+  for (const item of addresses) {
+    // IPv4-mapped IPv6 (::ffff:a.b.c.d) is refused outright: BlockList treats it as its IPv4 address, so it is not listed.
+    if (/^::ffff:/i.test(item.address) || blocked.check(item.address, item.family === 6 ? 'ipv6' : 'ipv4')) {
+      return { why: `not public: ${item.address}` };
+    }
+  }
+  return { address: addresses[0].address };
+}
+
+function refuse(write, host, port, why) {
+  say({ allowed: false, host, port, why });
+  write(`HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\negress: ${host}:${port} refused (${why})\n`);
+}
+
+const server = http.createServer(async (request, response) => {
+  let target;
+  try { target = new URL(request.url); } catch (error) { target = null; }
+  if (!target || target.protocol !== 'http:' || !['GET', 'HEAD'].includes(request.method) || target.username) {
+    say({ allowed: false, host: target ? target.hostname : '', port: 80, why: 'only GET or HEAD of http://' });
+    response.writeHead(403, { 'Content-Type': 'text/plain', Connection: 'close' });
+    response.end('egress: only CONNECT, or GET and HEAD of http://\n');
+    return;
+  }
+  const port = Number(target.port || 80);
+  const verdict = await decide(target.hostname, port);
+  if (!verdict.address) {
+    say({ allowed: false, host: target.hostname, port, why: verdict.why });
+    response.writeHead(403, { 'Content-Type': 'text/plain', Connection: 'close' });
+    response.end(`egress: ${target.hostname}:${port} refused (${verdict.why})\n`);
+    return;
+  }
+  say({ allowed: true, host: target.hostname, port, address: verdict.address });
+  const headers = { ...request.headers, host: target.host, connection: 'close' };
+  delete headers['proxy-connection'];
+  delete headers['proxy-authorization'];
+  const upstream = http.request({ host: verdict.address, port, method: request.method, path: target.pathname + target.search,
+    headers, setHost: false, timeout }, (answer) => {
+    response.writeHead(answer.statusCode, answer.headers);
+    answer.pipe(response);
+  });
+  upstream.on('timeout', () => upstream.destroy(new Error('timeout')));
+  upstream.on('error', () => { if (!response.headersSent) response.writeHead(502); response.end(); });
+  upstream.end();
+});
+
+server.on('connect', async (request, socket, head) => {
+  const at = request.url.lastIndexOf(':');
+  const host = at > 0 ? request.url.slice(0, at) : request.url;
+  const port = at > 0 ? Number(request.url.slice(at + 1)) : 0;
+  socket.on('error', () => {});
+  const verdict = await decide(host.replace(/^\[|\]$/g, ''), port);
+  if (!verdict.address) { refuse((text) => socket.end(text), host, port, verdict.why); return; }
+  say({ allowed: true, host, port, address: verdict.address });
+  const upstream = net.connect({ host: verdict.address, port, timeout }, () => {
+    upstream.setTimeout(0);
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    if (head && head.length) upstream.write(head);
+    upstream.pipe(socket);
+    socket.pipe(upstream);
+  });
+  upstream.on('timeout', () => upstream.destroy(new Error('timeout')));
+  upstream.on('error', () => socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n'));
+});
+server.listen(Number(process.env.EGRESS_PORT || 3128), '0.0.0.0', () => say({ ready: true, allow: allow.length }));
+"""
+
+
+def egress_name(data):
+    return f'{session_name(data)}-egress'
+
+
+def host_addresses():
+    """The session host's own addresses (the proxy refuses them as destinations, whatever a name resolves to)."""
+    if HOST.get('ssh'):
+        code, text = ssh_answer('hostname -I 2>/dev/null || true')
+        text = text if code == 0 else ''
+    else:
+        text = subprocess.run(['hostname', '-I'], capture_output=True, text=True).stdout if shutil.which('hostname') else ''
+    return [item for item in text.split() if re.fullmatch(r'[0-9a-fA-F:.]{2,45}', item)]
+
+
+def start_egress(data, log):
+    """The session's egress proxy on its host (HOST): its own outbound network, then each internal network of the
+    session's Compose project, where Playwright reaches it as egress:3128. Hardened like a session container."""
+    image = playwright_image()
+    if not image:
+        raise RuntimeError('no Playwright image on the session host for its egress proxy')
+    name, label = egress_name(data), [f'setup.session={data["id"]}', f'setup.egress={data["id"]}']
+    if run_logged(log, ['docker', 'network', 'create', *[part for item in label for part in ('--label', item)], name],
+                  env=child_environment(), timeout=120):
+        raise RuntimeError(f'the egress network {name} could not be made')
+    deny = ','.join(host_addresses())
+    command = ['docker', 'run', '-d', '--name', name, *[part for item in label for part in ('--label', item)],
+               '--network', name, '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
+               '--user', '65534:65534', '--memory', '128m', '--memory-swap', '128m', '--pids-limit', '64', '--cpus', '0.25',
+               '--restart', 'unless-stopped', '--env', 'EGRESS_ALLOW=' + ','.join(data['egress']), '--env', f'EGRESS_DENY={deny}',
+               '--env', 'EGRESS_REFUSE=' + ','.join(data.get('egress_deny') or []),
+               '--env', f'EGRESS_PORT={EGRESS_PORT}', '--entrypoint', 'node', image, '-e', EGRESS_SCRIPT]
+    if run_logged(log, command, env=child_environment(), timeout=180):
+        raise RuntimeError('the egress proxy could not be started')
+    networks = subprocess.run(['docker', 'network', 'ls', '-q', '--filter',
+                               f'label=com.docker.compose.project={session_name(data)}-test'],
+                              capture_output=True, text=True, timeout=60, env=child_environment()).stdout.split()
+    if not networks:
+        raise RuntimeError('the session has no network for its egress proxy')
+    for network in networks:
+        if run_logged(log, ['docker', 'network', 'connect', '--alias', 'egress', network, name], env=child_environment(),
+                      timeout=120):
+            raise RuntimeError('the egress proxy could not join the session network')
+    say(log, f'egress proxy {name}: {", ".join(data["egress"])} through {EGRESS_URL}')
+
+
+def egress_counts(session, since):
+    """What the session's egress proxy let through and refused since a run started: {allowed, refused, refused_hosts}."""
+    with on_host(session.get('remote')):
+        result = subprocess.run(['docker', 'logs', *(['--since', str(since)] if since else []), egress_name(session)],
+                                capture_output=True, text=True, timeout=60, env=child_environment())
+    counts = {'allowed': 0, 'refused': 0, 'refused_hosts': []}
+    for line in result.stdout.splitlines()[-20000:]:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or 'allowed' not in entry:
+            continue
+        key = 'allowed' if entry.get('allowed') is True else 'refused'
+        counts[key] += 1
+        where = f'{str(entry.get("host"))[:120]}:{entry.get("port")}'
+        if key == 'refused' and where not in counts['refused_hosts'] and len(counts['refused_hosts']) < 20:
+            counts['refused_hosts'].append(where)
+    return counts
+
+
+def remove_egress(data, log):
+    """The session's egress proxy and its outbound network (by their label). True when both are gone."""
+    ids = subprocess.run(['docker', 'ps', '-aq', '--filter', f'label=setup.egress={data["id"]}'], capture_output=True,
+                         text=True, timeout=60, env=child_environment()).stdout.split()
+    if ids:
+        run_logged(log, ['docker', 'rm', '--force', *ids], env=child_environment(), timeout=120)
+    networks = subprocess.run(['docker', 'network', 'ls', '-q', '--filter', f'label=setup.egress={data["id"]}'],
+                              capture_output=True, text=True, timeout=60, env=child_environment()).stdout.split()
+    if networks:
+        run_logged(log, ['docker', 'network', 'rm', *networks], env=child_environment(), timeout=120)
+    left = subprocess.run(['docker', 'ps', '-aq', '--filter', f'label=setup.egress={data["id"]}'], capture_output=True,
+                          text=True, timeout=60, env=child_environment()).stdout.split()
+    return not left
 
 
 # --- Snapshots -------------------------------------------------------------------------------------
@@ -3619,7 +3975,7 @@ def prune_runs(budget):
 
 # --- Entry -----------------------------------------------------------------------------------------
 PUBLIC = ('create', 'list', 'show', 'extend', 'destroy', 'run', 'run-show', 'runs', 'artifact', 'snapshot', 'cancel',
-          'cancel-key', 'reconcile', 'run-log', 'settings', 'settings-set', 'check-host')
+          'cancel-key', 'reconcile', 'run-log', 'settings', 'settings-set', 'check-host', 'egress')
 INTERNAL = ('create-worker', 'destroy-worker', 'run-worker')
 
 
@@ -3790,6 +4146,15 @@ def dispatch(options):
         return answer({'run': options.id, **run_log(options.id)})
     if command == 'settings':
         return answer(settings_view())
+    if command == 'egress':
+        # The allowlist a new session of the project would get now: its egress-allow.txt at the deploy branch's tip.
+        root = build_root(options.project or '')
+        commit, branch = trusted_commit(root)
+        try:
+            found = session_egress(root, commit)
+        except Refusal as refusal:
+            return answer({**refusal.answer, 'project': options.project, 'commit': commit, 'branch': branch})
+        return answer({'project': options.project, 'branch': branch, **found})
     if command == 'check-host':
         if not NAME.fullmatch(options.project or ''):
             raise Refusal(400, 'project: a project name')

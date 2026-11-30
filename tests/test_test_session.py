@@ -1088,6 +1088,174 @@ class RemoteTargetTest(Base):
         (self.project / "target.test.env").write_text("DEPLOY_SSH=tests@vm.example\nDEPLOY_PATH=relative\n")
         self.refused(503, self.ts.test_target, self.project, reason="project_unconfigured")
 
+
+EGRESS_FILE = "app/config/autotest/egress-allow.txt"
+GOOD_EGRESS = "# fonts\nfonts.googleapis.com:443\n\n*.gstatic.com:443\ncdn.example.com:80\n"
+# Each refused as the framework's egressConfig refuses it (an entry per line, comments on their own line only).
+BAD_EGRESS = ["fonts.googleapis.com", "fonts.googleapis.com:8443", "fonts.googleapis.com:22", "Fonts.googleapis.com:443",
+              "https://fonts.googleapis.com:443", "93.184.216.34:443", "[2606:2800::1]:443", "localhost:443",
+              "intranet:443", "shop.local:443", "db.internal:443", "*:443", "*.gstatic.com:443 # fonts",
+              "fonts.googleapis.com:443\nfonts.googleapis.com:443"]
+
+
+class WorkersEgressTest(Base):
+    """A run's own workers (its memory follows), and a session's outbound allowlist from its trusted commit."""
+
+    def test_the_allowlist_file_is_validated_as_the_framework_does(self):
+        self.assertEqual(self.ts.egress_file_entries(GOOD_EGRESS), ["fonts.googleapis.com:443", "*.gstatic.com:443",
+                                                                    "cdn.example.com:80"])
+        self.assertEqual(self.ts.egress_file_entries(""), [])
+        self.assertEqual(len(BAD_EGRESS), 14)
+        for text in BAD_EGRESS:
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, r"line [12]"):
+                self.ts.egress_file_entries("# allowed\n" + text if "\n" not in text else text)
+        with self.assertRaisesRegex(ValueError, "line 3: .*duplicate of line 1"):
+            self.ts.egress_file_entries("a.example.com:443\n\na.example.com:443\n")
+
+    def test_a_session_takes_the_list_of_its_trusted_commit_and_the_host_can_narrow_it(self):
+        missing = git(self.project, "rev-parse", "origin/master")
+        commit = self.push_branch("master", {EGRESS_FILE: GOOD_EGRESS})
+        found = self.ts.session_egress(self.project, commit)
+        self.assertEqual((found["entries"], found["commit"], found["path"]),
+                         (["fonts.googleapis.com:443", "*.gstatic.com:443", "cdn.example.com:80"], commit,
+                          self.ts.in_repo(self.project, EGRESS_FILE)))
+        self.config("TEST_EGRESS_DENY=*.gstatic.com:443\n")
+        found = self.ts.session_egress(self.project, commit)
+        self.assertEqual((found["entries"], found["denied"]), (["fonts.googleapis.com:443", "cdn.example.com:80"], ["*.gstatic.com:443"]))
+        self.config("TEST_EGRESS=off\n")
+        self.assertEqual(self.ts.session_egress(self.project, commit)["entries"], [], "off: nothing leaves this host")
+        self.config("")
+        bad = self.push_branch("master", {EGRESS_FILE: "fonts.googleapis.com:443\nshop.local:443\n"})
+        answer = self.refused(409, self.ts.create, self.options(), reason="egress_invalid")
+        self.assertIn(f"at {bad[:12]}: line 2: 'shop.local:443'", answer["error"])
+        self.assertEqual(self.ts.session_egress(self.project, missing)["entries"], [], "no file: closed, as before")
+
+    def make_ready(self, egress_text=None):
+        (self.root / "fakebin/images.txt").write_text("playwright-1.61.1-s0123456789ab:latest\n")  # the proxy's image
+        if egress_text is not None:
+            self.push_branch("master", {EGRESS_FILE: egress_text})
+        session, _ = self.ready_session()
+        self.assertEqual(session["status"], "ready", (self.ts.SESSIONS / "alpha/log").read_text()[-2000:])
+        return session
+
+    def run_with(self, session, request):
+        made = []
+
+        def fake_make(log, directory, target, *arguments, **keywords):
+            made.append((target, arguments))
+            if target == "e2e":
+                results = directory / ".generated/test/data/playwright"
+                results.mkdir(parents=True, exist_ok=True)
+                (results / "report.json").write_text(json.dumps({"stats": {"expected": 1, "unexpected": 0, "duration": 10},
+                                                                 "suites": []}))
+            return 0
+        with patch.object(self.ts, "make", fake_make):
+            run, _ = self.ts.start_run({"target": "test", "session": session["id"], **request}, "t", True, {})
+            self.ts.run_worker(run["id"])
+        return self.ts.public_run(self.ts.find_run(run["id"])), [arguments for target, arguments in made if target == "e2e"][0]
+
+    def test_a_session_with_an_allowlist_gets_its_proxy_and_its_runs_the_env_contract(self):
+        session = self.make_ready(GOOD_EGRESS)
+        self.assertEqual(session["egress"], ["fonts.googleapis.com:443", "*.gstatic.com:443", "cdn.example.com:80"])
+        calls = self.docker_calls()
+        name = f"alpha-{session['id'][3:]}-egress"
+        self.assertTrue(any(call.startswith("network create --label setup.session=") and call.endswith(name) for call in calls))
+        started = next(call for call in calls if call.startswith(f"run -d --name {name}"))
+        for part in ("--read-only", "--cap-drop ALL", "no-new-privileges:true", "--user 65534:65534", "--memory 128m",
+                     "EGRESS_ALLOW=fonts.googleapis.com:443,*.gstatic.com:443,cdn.example.com:80", "--entrypoint node"):
+            self.assertIn(part, started)
+        self.assertTrue(any(call.startswith("network connect --alias egress ") for call in calls))
+        run, arguments = self.run_with(session, {"workers": 3})
+        self.assertIn("run_env=AUTOTEST_WORKERS=3 AUTOTEST_EGRESS_PROXY=http://egress:3128 "
+                      "AUTOTEST_EGRESS_ALLOW=fonts.googleapis.com:443,*.gstatic.com:443,cdn.example.com:80", arguments)
+        self.assertIn("memory=2048m", arguments, "1024 MB and 512 MB for each further worker")
+        self.assertEqual((run["workers"], run["memory_mb"]), (3, 2048))
+        self.assertEqual(run["egress"], {"allowed": 0, "refused": 0, "refused_hosts": []})
+        self.ts.destroy(session["id"], "t", wait=True)
+        self.assertIn(f"network ls -q --filter label=setup.egress={session['id']}", self.docker_calls())
+
+    def test_without_a_list_nothing_changes_and_workers_come_from_the_repo(self):
+        self.push_branch("master", {"app/env/common.env": "PROJECT_NAME=alpha\nAUTOTEST_WORKERS_DEFAULT=2\n"})
+        session = self.make_ready()
+        self.assertIsNone(session["egress"])
+        self.assertFalse([call for call in self.docker_calls() if "egress" in call], "no proxy, no egress network")
+        run, arguments = self.run_with(session, {})
+        self.assertIn("run_env=AUTOTEST_WORKERS=2", arguments, "the project's AUTOTEST_WORKERS_DEFAULT at the trusted commit")
+        self.assertFalse([item for item in arguments if "EGRESS" in item])
+        self.assertEqual(run["workers"], 2)
+        for workers in (0, 9, "2", True, 2.5):
+            with self.subTest(workers=workers):
+                self.refused(400, self.ts.start_run, {"target": "test", "session": session["id"], "workers": workers}, "t", True, {})
+        self.config("TEST_RUN_WORKER_MEMORY_MB=3000\n")
+        answer = self.refused(409, self.ts.start_run, {"target": "test", "session": session["id"], "workers": 8}, "t", True, {},
+                              reason="memory")
+        self.assertIn("a run of 8 workers (22024 MB)", answer["error"], "refused now, not an OOM later")
+
+
+@unittest.skipUnless(shutil.which("node"), "the egress proxy is a Node program (it runs in the Playwright image)")
+class EgressProxyTest(unittest.TestCase):
+    """The proxy itself, as a real Node process: what it lets through and what it refuses."""
+
+    def setUp(self):
+        import socket
+        loader = importlib.machinery.SourceFileLoader("egress_session", str(ROOT / "bin/test-session"))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader("egress_session", loader))
+        with patch.dict(os.environ, {"SETUP_SERVER_ROOT": tempfile.mkdtemp(), "SETUP_SERVER_CONFIG": tempfile.mkdtemp()}):
+            loader.exec_module(module)
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        self.port = probe.getsockname()[1]
+        probe.close()
+        hosts = {"public.example.com": ["192.0.43.10"], "home.example.com": ["127.0.0.1"], "lan.example.com": ["192.168.1.5"],
+                 "vpn.example.com": ["10.8.0.14"], "cgnat.example.com": ["100.64.1.1"], "meta.example.com": ["169.254.169.254"],
+                 "ula.example.com": ["fd00::1"], "linklocal.example.com": ["fe80::1"], "mapped.example.com": ["::ffff:127.0.0.1"],
+                 "rebind.example.com": ["192.0.43.10", "127.0.0.1"], "self.example.com": ["192.0.43.99"],
+                 "denied.example.com": ["192.0.43.10"], "multicast.example.com": ["224.0.0.1"]}
+        allow = ",".join(f"{name}:443" for name in hosts) + ",*.sub.example.com:443"
+        self.log = tempfile.TemporaryFile()
+        self.process = subprocess.Popen(["node", "-e", module.EGRESS_SCRIPT], stdout=self.log, stderr=subprocess.STDOUT, env={
+            **os.environ, "EGRESS_ALLOW": allow, "EGRESS_REFUSE": "denied.example.com:443", "EGRESS_DENY": "192.0.43.99",
+            "EGRESS_PORT": str(self.port), "EGRESS_TEST_HOSTS": json.dumps(hosts), "EGRESS_CONNECT_TIMEOUT_MS": "300"})
+        self.addCleanup(self.process.wait, 5)
+        self.addCleanup(self.process.kill)
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=0.2).close()
+                break
+            except OSError:
+                time.sleep(0.05)
+
+    def ask(self, line):
+        import socket
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as connection:
+            connection.sendall(line.encode() + b"\r\n\r\n")
+            return connection.recv(4096).decode(errors="replace").split("\r\n")[0]
+
+    def decisions(self):
+        self.log.seek(0)
+        return [json.loads(line) for line in self.log.read().decode().splitlines() if line.startswith("{")]
+
+    def test_only_a_listed_name_at_a_public_address_goes_through(self):
+        for host, port in (("home.example.com", 443), ("lan.example.com", 443), ("vpn.example.com", 443),
+                           ("cgnat.example.com", 443), ("meta.example.com", 443), ("ula.example.com", 443),
+                           ("linklocal.example.com", 443), ("mapped.example.com", 443), ("rebind.example.com", 443),
+                           ("self.example.com", 443), ("denied.example.com", 443), ("multicast.example.com", 443),
+                           ("other.example.com", 443), ("public.example.com", 22), ("127.0.0.1", 443),
+                           ("sub.example.com", 443)):
+            with self.subTest(host=host, port=port):
+                self.assertIn(" 403 ", self.ask(f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}"))
+        self.assertIn(" 403 ", self.ask("POST http://public.example.com/ HTTP/1.1\r\nHost: public.example.com"))
+        # A listed public name: let through to exactly the address it checked (no second lookup); here nothing answers.
+        self.assertNotIn(" 403 ", self.ask("CONNECT public.example.com:443 HTTP/1.1\r\nHost: public.example.com:443"))
+        decisions = self.decisions()
+        allowed = [item for item in decisions if item.get("allowed") is True]
+        self.assertEqual([(item["host"], item["address"]) for item in allowed], [("public.example.com", "192.0.43.10")])
+        why = {item["host"]: item["why"] for item in decisions if item.get("allowed") is False}
+        self.assertEqual(why["rebind.example.com"], "not public: 127.0.0.1", "any private answer refuses: no rebinding")
+        self.assertEqual(why["self.example.com"], "not public: 192.0.43.99", "the session host's own address")
+        self.assertEqual(why["denied.example.com"], "denied on this host")
+        self.assertEqual(why["sub.example.com"], "not listed", "*.sub.example.com is its subdomains, never the apex")
+
 class DigestTest(Base):
     """2, 14: the report and its attachments are the container's: read inside the results, bounded."""
 
@@ -1388,7 +1556,7 @@ class RoundThreeTest(Base):
                      reason="cancelled")
 
     def test_the_tombstone_is_checked_again_under_the_lock(self):
-        def cancel_meanwhile(limits):
+        def cancel_meanwhile(limits, *rest):
             self.ts.cancel_by_key("alpha", "late", "token:b")
         with patch.object(self.ts, "run_gates", cancel_meanwhile):
             self.refused(409, self.ts.start_run, {"target": "stage", "project": "alpha", "client_run_id": "late"}, "token:a",
@@ -1810,7 +1978,7 @@ class RoundFourTest(Base):
     def test_a_run_rechecks_its_session_under_the_lock(self):
         session = self.ready()
 
-        def ended(limits):
+        def ended(limits, *rest):
             self.ts.update_session("alpha", session["id"], status="destroying")
         with patch.object(self.ts, "run_gates", ended):
             self.refused(409, self.ts.start_run, {"target": "test", "session": session["id"]}, "t", True, {},

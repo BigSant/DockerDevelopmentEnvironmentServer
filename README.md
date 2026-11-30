@@ -821,9 +821,9 @@ the commands for manual recovery are printed.
 A server installed before the API (e.g. 2026-11-06) is updated by hand, in this order:
 
 1. **Look first** (as the clone's owner, no sudo): `cd ~/setup-server && bin/update --check --server-ref origin/master
-   --setup-ref v5.11.0` – setup must be 5.11.0 or newer for test sessions (`test-session-v5`).
+   --setup-ref v5.12.0` – setup must be 5.12.0 or newer for test sessions (`test-session-v6`).
 2. **Update** (no sudo; it asks for the password of its own `sudo` calls): `bin/update --server-ref origin/master
-   --setup-ref v5.11.0`. It fetches and switches both checkouts, rewrites the installed copies
+   --setup-ref v5.12.0`. It fetches and switches both checkouts, rewrites the installed copies
    (`install-backups`, `install-metrics`, `add-backup-key` and `install-ui --refresh`: `/usr/local/sbin/setup-server-*` and
    every command in `/usr/local/lib/setup-server/bin/`, `bin/test-session` too), restarts the UI, runs the health check
    (these tests, the setup checkout, the runners' PIDs) and returns everything on a failure. It never changes units,
@@ -841,7 +841,7 @@ sudo bin/install-ui --check | grep -E 'would|differs' || echo "install-ui: nothi
 systemctl list-timers setup-server-test-sessions.timer --no-pager      # next run within a minute
 sudo journalctl -u setup-server-test-sessions --since -5min --no-pager  # {"reconciled": []}
 sudo -u setup-ui sudo -n /usr/local/lib/setup-server/bin/test-session list   # {"sessions": []}
-sudo -u setup make -s -f /srv/setup-server/setup/docker/project.mk setup-capabilities  # … test-session-v5
+sudo -u setup make -s -f /srv/setup-server/setup/docker/project.mk setup-capabilities  # … test-session-v6
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9102/api/v1          # 401 without a token
 curl -s -H "Authorization: Bearer $OPS_TOKEN" http://127.0.0.1:9102/api/v1 | jq '[.endpoints[] | select(.needs == "testenv: manage")] | length'  # 8
 ```
@@ -1524,7 +1524,7 @@ and runs itself again as the `setup` account; on a systemd host every command ru
 `setup_server_tests.slice` with `MemoryMax=TEST_WORKER_MEMORY_MB` (1536), no swap and at most 1024 tasks, which its
 background workers stay in; root makes the scope and `setpriv --init-groups` drops to `setup` inside it (its own groups,
 the docker group among them, none of root's). The slice (bin/install-ui: `MemoryMax` 6G, `CPUWeight` and `IOWeight`
-20) also holds every session container (`cgroup_parent`) and the timer's unit. Needs setup 5.11.0+ (`test-session-v5`)
+20) also holds every session container (`cgroup_parent`) and the timer's unit. Needs setup 5.12.0+ (`test-session-v6`)
 and Docker Engine 28.2+ (an isolated network gateway; else `503 gate_unknown`).
 
 **Test targets: where a project's sessions run.** Server OPS decides, not the caller: each project's test target
@@ -1696,6 +1696,28 @@ characters, its parentheses balanced) is ANDed in, `grep_invert` ORed into the e
 `tests_commit` before every run, then the patch); `stage`/`live` from `$WORK/test-external/<project>/` (the trusted
 commit; its dependency install kept between runs; `env_ref` only a trusted ref). One run at a time per session, and per
 project for stage/live (`409 run_active`).
+- **Workers.** A run says how many Playwright workers it wants: `workers` (1–8) in `POST /runs` and the *Run the suite*
+  form; without it the project's `AUTOTEST_WORKERS_DEFAULT` in `env/common.env` at the trusted commit, else 1 (it lives
+  in git, like the specs). The run's container gets `AUTOTEST_WORKERS=<n>` as its own environment (setup 5.12.0+, `make
+  e2e run_env=`; never in an env file) and a memory limit of `TEST_RUN_MEMORY_MB` + (n−1) × `TEST_RUN_WORKER_MEMORY_MB`
+  (512), checked on the session's host when the run starts: `409 memory` ("a run of 8 workers (4608 MB)") instead of an
+  OOM later. A session's own gate counts one worker. `workers` and `memory_mb` are in the run (API, list, page).
+- **Outbound hosts (egress).** A session's browser reaches nothing outside its network – unless the project lists hosts
+  in `config/autotest/egress-allow.txt` of its environment repository, read at the session's trusted commit (the UI
+  shows it read-only, with that commit). One `host:port` a line (`fonts.googleapis.com:443`, `*.gstatic.com:443` for
+  subdomains only), port 80 or 443, lower case, two labels or more, no IP literal, no `.local`/`.internal`/`.localhost`,
+  no duplicate; `#` comments on lines of their own, blank lines. Missing or empty: closed, as before. An invalid line
+  refuses the session (`409 egress_invalid`, naming the line) – the framework's `egressConfig` checks the same.
+  Then the session gets an **egress proxy** on its host (a Node program in the session's Playwright image; read-only,
+  no capabilities, `nobody`, 128 MB), on the session's internal networks as `egress` and on an outbound network of its
+  own. Runs get `AUTOTEST_EGRESS_PROXY=http://egress:3128` and `AUTOTEST_EGRESS_ALLOW=<the entries, comma-separated>`.
+  It takes `CONNECT` (https) and `GET`/`HEAD` of `http://` to a listed host:port only; it resolves the name itself and
+  refuses unless every address is public unicast (loopback, RFC 1918 – the VPN too –, CGNAT, link-local and metadata,
+  multicast, reserved, IPv6 ULA and link-local, IPv4-mapped and NAT64, and the session host's own addresses are
+  refused), then connects to exactly the address it checked (no second lookup: no DNS rebinding). Any answer but 200
+  is a refusal. It logs each decision; a run shows how many it allowed and refused (`egress`). This host decides last:
+  `TEST_EGRESS=off` (Test settings) gives no session an egress, `TEST_EGRESS_DENY` (host:port patterns) wins over every
+  project's list (the proxy refuses them too). A teardown removes the proxy and its network.
 - **Out of memory.** Each run's Playwright container has `TEST_RUN_MEMORY_MB` (1024) of memory and no swap (for
   `test`, the value its session's create wrote into the session; a new session takes a changed setting). When the
   kernel kills Playwright or a browser in it for that limit, the run's `error` says `the test container ran out of
