@@ -12,6 +12,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -21,6 +22,12 @@ class AutoUpdateTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        # The processes auto-update looks at are the test's (none), never the host's: a make that a pipeline or a
+        # test session runs on this machine must not fail bin/update's health check.
+        (self.root / 'proc').mkdir()
+        environment = mock.patch.dict(os.environ, {'SETUP_SERVER_PROC': str(self.root / 'proc')})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.sources, self.paths, self.before = {}, {}, {}
         for name in ('server', 'setup'):
             remote, source, local = (self.root / (name + suffix) for suffix in ('.git', '-source', ''))
@@ -85,6 +92,19 @@ class AutoUpdateTest(unittest.TestCase):
 
     def status(self):
         return json.loads((self.state / 'status.json').read_text())
+
+    def test_a_running_make_of_this_account_waits_and_one_in_a_container_does_not(self):
+        for name in self.paths:
+            self.advance(name)
+        process = self.root / 'proc/4242'
+        process.mkdir()
+        (process / 'comm').write_text('make\n')
+        (process / 'cgroup').write_text('0::/user.slice/user-1000.slice/session-1.scope\n')
+        result = self.invoke()
+        self.assertIn('A make/pipeline process is running', result.stderr)
+        self.assertEqual(self.heads(), self.before)
+        (process / 'cgroup').write_text('0::/system.slice/docker-0123abcd.scope\n')
+        self.assertNotIn('A make/pipeline process is running', self.invoke().stderr, 'a make inside a container is not ours')
 
     def test_service_waits_for_ci_lock_then_applies_the_approved_commits(self):
         targets = {name: self.advance(name) for name in self.paths}
