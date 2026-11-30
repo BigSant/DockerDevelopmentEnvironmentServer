@@ -2846,7 +2846,9 @@ letter-spacing:.08em;text-transform:uppercase;color:var(--dim)}
 @media (max-width:600px){.ramp,.ramp.backups,.keyhead{grid-template-columns:1fr}.ramp li+li{border-left:none}
 .plate-version{font-size:28px}.keytitle{font-size:22px}h1{font-size:20px}
 input[type=text],input[type=password],textarea,select{font-size:16px}}
-progress.meter{width:100%;max-width:520px;height:14px;vertical-align:middle;accent-color:var(--amber);background:var(--panel)}
+svg.segbar{width:100%;max-width:520px;height:14px;vertical-align:middle;border:1px solid var(--rule);border-radius:3px}
+.segbar .seg-rest{fill:var(--term-bg)}.segbar .seg-pass{fill:var(--go)}.segbar .seg-fail{fill:var(--stop)}
+.segbar .seg-skip{fill:var(--steel)}.segbar .seg-flaky{fill:var(--amber)}
 .term li.hit{background:var(--amber-tint);outline:1px solid var(--amber-edge)}
 .refresh-note{position:fixed;right:16px;bottom:16px;z-index:5;display:flex;align-items:center;gap:10px;max-width:calc(100vw - 32px);
 padding:10px 12px;background:var(--panel);color:var(--ink);border:1px solid var(--amber-edge);border-radius:4px;font-size:13px}
@@ -5896,6 +5898,27 @@ class Page:
         return f'{seconds // 3600} h {seconds % 3600 // 60} min' if seconds >= 3600 else \
             f'{seconds // 60} min {seconds % 60} s' if seconds >= 60 else f'{seconds} s'
 
+    @staticmethod
+    def segment_bar(counts, total):
+        """A bar in segments: passed green, flaky amber, failed red, skipped grey, what has not run dark. SVG with its
+        widths as attributes (the Content-Security-Policy allows no inline style)."""
+        def number(value):
+            return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else 0
+        parts = [(number(counts.get(key)), kind, key) for key, kind in
+                 (('passed', 'pass'), ('flaky', 'flaky'), ('failed', 'fail'), ('skipped', 'skip'))]
+        whole = max(number(total), sum(count for count, _, _ in parts), 1)
+        rects, x = [], 0.0
+        for count, kind, label in parts:
+            if count:
+                width = count * 1000 / whole
+                rects.append(f'<rect class="seg-{kind}" x="{x:.1f}" y="0" width="{width:.1f}" height="10">'
+                             f'<title>{count} {label}</title></rect>')
+                x += width
+        described = ', '.join(f'{count} {label}' for count, _, label in parts if count) or 'nothing finished yet'
+        return (f'<svg class="segbar" viewBox="0 0 1000 10" preserveAspectRatio="none" role="img" '
+                f'aria-label="{e(described)} of {whole}"><rect class="seg-rest" x="0" y="0" width="1000" height="10"></rect>'
+                + ''.join(rects) + '</svg>')
+
     def testenv_progress(self, identifier, progress, can_log):
         """A run's progress from Playwright's list reporter: overall and per phase, failures so far (each to its place in the
         log), the last finished tests. Nothing until the reporter has said how many tests run."""
@@ -5905,7 +5928,7 @@ class Page:
             return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
         total, done = number(progress.get('total')), number(progress.get('done'))
         final = progress.get('final') is True
-        head = (f'<p><progress class="meter" value="{min(done, total)}" max="{max(total, 1)}"></progress> '
+        head = (f'<p>{self.segment_bar(progress, total)} '
                 f'<b>{done} / {total}</b> tests{" finished" if final else " done"} · {number(progress.get("failed"))} failed'
                 + (f' · about {e(self.testenv_duration(progress.get("eta_s")))} left' if progress.get('eta_s') and not final else '')
                 + '</p>')
@@ -5915,16 +5938,18 @@ class Page:
                 continue
             running = [str(item)[:300] for item in (phase.get('running') or [])[:12]]
             passed = number(phase.get('passed'))
-            rows.append(f'<tr class="is-{"bad" if number(phase.get("failed")) else "ok" if phase.get("finished") else "run"}">'
+            state = phase.get('state') if phase.get('state') in ('finished', 'running', 'incomplete') else \
+                ('finished' if phase.get('finished') else 'incomplete' if final else 'running')
+            rows.append(f'<tr class="is-{"bad" if number(phase.get("failed")) else "ok" if state == "finished" else "run" if state == "running" else "warn"}">'
                         f'<td data-label="Phase">{index}</td>'
-                        f'<td data-label="Progress"><progress class="meter" value="{min(number(phase.get("done")), number(phase.get("total")))}" '
-                        f'max="{max(number(phase.get("total")), 1)}"></progress> {number(phase.get("done"))} / {number(phase.get("total"))}'
+                        f'<td data-label="Progress">{self.segment_bar(phase, number(phase.get("total")))} '
+                        f'{number(phase.get("done"))} / {number(phase.get("total"))}'
                         f' <span class="muted">{number(phase.get("workers"))} worker{"s" if number(phase.get("workers")) != 1 else ""}</span></td>'
                         f'<td data-label="Results">{badge(str(passed) + " passed", "ok")} '
                         f'{badge(str(number(phase.get("failed"))) + " failed", "bad" if number(phase.get("failed")) else "muted")} '
                         f'{badge(str(number(phase.get("skipped"))) + " skipped", "muted")}'
                         + (f' {badge(str(number(phase.get("flaky"))) + " flaky", "warn")}' if number(phase.get('flaky')) else '')
-                        + f'</td><td data-label="State">{"finished" if phase.get("finished") else "running"}'
+                        + f'</td><td data-label="State">{e(state)}'
                         + (f' · ETA {e(self.testenv_duration(phase.get("eta_s")))}' if phase.get('eta_s') and not final else '')
                         + (''.join(f'<br><span class="muted">now: {e(item)}</span>' for item in running))
                         + '</td></tr>')

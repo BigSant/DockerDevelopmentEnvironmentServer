@@ -2780,15 +2780,33 @@ RETRY = re.compile(r'\s*\(retry #\d+\)\s*$')
 PROGRESS_READ = 2 * 1024 * 1024  # at most this much new log is read per look
 PROGRESS_KEEP = 20  # the last finished tests kept
 PROGRESS_FAILURES = 200
+PROGRESS_FORMAT = 2  # progress.json of another layout is read again from the log's start
 
 
 def progress_phase(total, workers):
     return {'total': total, 'workers': workers, 'done': 0, 'passed': 0, 'failed': 0, 'skipped': 0, 'flaky': 0,
-            'seconds': 0.0, 'timed': 0, 'finished': False, 'tests': {}, 'running': {}}
+            'seconds': 0.0, 'timed': 0, 'finished': False, 'tests': {}, 'titles': {}, 'running': {}, 'summary': {}}
+
+
+SUMMARY_KEYS = {'passed': 'passed', 'failed': 'failed', 'flaky': 'flaky', 'skipped': 'skipped', 'did not run': 'skipped',
+                'interrupted': 'failed'}
+
+
+def progress_count(phase):
+    """A phase's counts from its tests' latest statuses (each test once), or from its summary once it has one."""
+    if phase['summary']:
+        for key in ('passed', 'failed', 'flaky', 'skipped'):
+            phase[key] = sum(count for word, count in phase['summary'].items() if SUMMARY_KEYS[word] == key)
+    else:
+        for key in ('passed', 'failed', 'flaky', 'skipped'):
+            phase[key] = sum(1 for status in phase['tests'].values() if status == key)
+    phase['done'] = phase['passed'] + phase['failed'] + phase['flaky'] + phase['skipped']
 
 
 def progress_line(state, text, at):
-    """One log line (ANSI removed) into the progress state; at: its byte offset in the log."""
+    """One log line (ANSI removed) into the progress state; at: its byte offset in the log. A test counts once, by
+    its index (a retry line, by its title without "(retry #N)", replaces the status of the attempt before); a phase's
+    summary lines ("N passed", "N failed", …) are authoritative and finish it."""
     phases = state['phases']
     match = PHASE_LINE.search(text)
     if match:
@@ -2797,25 +2815,33 @@ def progress_line(state, text, at):
     if not phases:
         return
     phase = phases[-1]
+    match = SUMMARY_LINE.match(text)
+    if match and not RESULT_LINE.fullmatch(text):
+        phase['summary'][match[2]] = phase['summary'].get(match[2], 0) + int(match[1])
+        phase['finished'] = True
+        phase['running'] = {}
+        progress_count(phase)
+        return
+    if phase['finished']:
+        return
     match = RESULT_LINE.fullmatch(text)
-    if match and not phase['finished']:
+    if match:
         status = PROGRESS_MARKS[match[1]]
         title = match[3][:400]
         key = RETRY.sub('', title)
-        before = phase['tests'].get(key)
-        if before is None:
-            phase['done'] += 1
-        else:
-            phase[before] = max(0, phase[before] - 1)
-        if status == 'passed' and before == 'failed':
+        retry = key != title
+        index = phase['titles'].get(key, match[2]) if retry else match[2]
+        before = phase['tests'].get(index)
+        if status == 'passed' and before in ('failed', 'flaky') and retry:
             status = 'flaky'  # passed on a retry
-        phase['tests'][key] = status
-        phase[status] += 1
+        phase['tests'][index] = status
+        phase['titles'].setdefault(key, index)
         phase['running'].pop(match[2], None)
         if match[4]:
             seconds = float(match[4]) / (1000 if match[5] == 'ms' else 1) * (60 if match[5] == 'm' else 1)
             phase['seconds'] += seconds
             phase['timed'] += 1
+        progress_count(phase)
         entry = {'status': status, 'title': key, 'at': at, 'phase': len(phases)}
         state['last'] = (state['last'] + [entry])[-PROGRESS_KEEP:]
         failures = [item for item in state['failures'] if not (item['title'] == key and item['phase'] == len(phases))]
@@ -2824,13 +2850,8 @@ def progress_line(state, text, at):
         state['failures'] = failures[-PROGRESS_FAILURES:]
         return
     match = RUNNING_LINE.fullmatch(text)
-    if match and not phase['finished'] and len(phase['running']) < 64:
+    if match and len(phase['running']) < 64:
         phase['running'][match[1]] = match[2][:400]
-        return
-    match = SUMMARY_LINE.match(text)
-    if match and phase['done']:
-        phase['finished'] = True
-        phase['running'] = {}
 
 
 def run_progress(identifier, final=False):
@@ -2840,8 +2861,8 @@ def run_progress(identifier, final=False):
     directory = run_dir(identifier)
     with locked(directory / '.progress.lock'):
         state = read_json(directory / 'progress.json') or {}
-        if not isinstance(state.get('phases'), list):
-            state = {'offset': 0, 'phases': [], 'last': [], 'failures': []}
+        if not isinstance(state.get('phases'), list) or state.get('format') != PROGRESS_FORMAT:
+            state = {'offset': 0, 'phases': [], 'last': [], 'failures': [], 'format': PROGRESS_FORMAT}  # read again
         try:
             log = open_directory(directory, ())
             try:
@@ -2853,7 +2874,7 @@ def run_progress(identifier, final=False):
         if descriptor is not None:
             with os.fdopen(descriptor, 'rb') as handle:
                 if size < state['offset']:
-                    state = {'offset': 0, 'phases': [], 'last': [], 'failures': []}
+                    state = {'offset': 0, 'phases': [], 'last': [], 'failures': [], 'format': PROGRESS_FORMAT}
                 handle.seek(state['offset'])
                 data = handle.read(PROGRESS_READ)
             end = data.rfind(b'\n') + 1  # whole lines only; a partial one waits for the next look
@@ -2882,13 +2903,18 @@ def progress_view(state, final):
         average = phase['seconds'] / phase['timed'] if phase['timed'] else None
         eta = round(remaining * average / max(1, phase['workers'])) \
             if average is not None and remaining and not final and not phase['finished'] else None
+        # running while the run runs; once it has ended a phase without its summary is incomplete, never running.
+        phase_state = 'finished' if phase['finished'] else 'incomplete' if final else 'running'
         phases.append({key: phase[key] for key in ('total', 'workers', 'done', 'passed', 'failed', 'skipped', 'flaky',
                                                    'finished')} | {'eta_s': eta, 'seconds': round(phase['seconds'], 1),
+                                                                    'state': phase_state,
                                                                     'running': [] if final else list(phase['running'].values())})
     total = sum(item['total'] for item in phases)
     done = sum(item['done'] for item in phases)
     return {'phases': phases, 'total': total, 'done': done,
-            'failed': sum(item['failed'] for item in phases), 'eta_s': None if final else
+            'failed': sum(item['failed'] for item in phases), 'passed': sum(item['passed'] for item in phases),
+            'skipped': sum(item['skipped'] for item in phases), 'flaky': sum(item['flaky'] for item in phases),
+            'eta_s': None if final else
             (sum(item['eta_s'] for item in phases[-1:] if item['eta_s'] is not None) or None),
             'last': list(reversed(state['last'])), 'failures': state['failures'], 'final': bool(final)}
 
