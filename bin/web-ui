@@ -5533,7 +5533,8 @@ class Page:
     @staticmethod
     def testenv_kind(status):
         return {'ready': 'ok', 'passed': 'ok', 'done': 'ok', 'creating': 'run', 'queued': 'run', 'running': 'run',
-                'cancelling': 'run', 'destroying': 'run', 'failed': 'bad', 'error': 'bad'}.get(status or '', 'muted')
+                'cancelling': 'run', 'destroying': 'run', 'failed': 'bad', 'error': 'bad', 'timed_out': 'bad',
+                'cancelled': 'warn'}.get(status or '', 'muted')
 
     @staticmethod
     def testenv_time(text):
@@ -5779,6 +5780,8 @@ class Page:
                                      + (f' <span class="muted">refused: {e(refused)}</span>' if refused else '')))
         if run.get('error'):
             rows.append(('Error', f'<span class="bad">{e(run["error"])}</span>'))
+        if run.get('note'):
+            rows.append(('Note', f'<span class="warn">{e(run["note"])}</span>'))
         body += facts(rows)
         body += self.testenv_progress(identifier, run.get('progress'), log is not None)
         if run.get('status') in ('queued', 'running') and self.may('testenv-cancel'):
@@ -6938,8 +6941,10 @@ TESTENV_SCHEMAS = {
         'egress_source': {'type': ['object', 'null'], 'description': 'path and commit of the egress-allow.txt it came from'}}},
     'Run': {'type': 'object', 'required': ['id', 'kind', 'status', 'target', 'project'], 'properties': {
         'id': {'type': 'string', 'pattern': f'^{TESTENV_RUN}$'}, 'kind': {'type': 'string', 'enum': ['run', 'snapshot']},
-        'status': {'type': 'string', 'enum': ['queued', 'running', 'cancelling', 'passed', 'failed', 'error', 'cancelled', 'done'],
-                   'description': 'final: passed, failed, error, cancelled, done (a snapshot); not final: queued, running, '
+        'status': {'type': 'string', 'enum': ['queued', 'running', 'cancelling', 'passed', 'failed', 'error', 'cancelled', 'done',
+                                              'timed_out'],
+                   'description': 'final: passed, failed, error, cancelled, timed_out (TEST_RUN_TIMEOUT_MINUTES; its results are '
+                                  'of the tests that had run, as a cancelled run\'s), done (a snapshot); not final: queued, running, '
                                   'cancelling (a cancel is stopping its processes and container; the run keeps its slot)'},
         'executed': {'type': 'boolean', 'description': 'present on every final run: true when tests ran (they were '
                                                        'reported, some may have failed; or, for a cancelled run, the suite '

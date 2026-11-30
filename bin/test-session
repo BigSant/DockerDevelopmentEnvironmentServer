@@ -132,7 +132,8 @@ DEFAULTS = {'TEST_SESSION_RESERVE_MB': 2048, 'TEST_SESSION_DISK_MB': 5120, 'TEST
 SESSION_MEMORY_MB = {'PHP': 512, 'DATABASE': 768, 'WEBSERVER': 192, 'PROXY': 96, 'CRON': 128, 'MEMCACHED': 64,
                      'REDIS': 64, 'MAILPIT': 64, 'PMA': 128, 'DBMONITOR': 64, 'METRICS': 64, 'BACKUP': 64, 'DOCTRINE': 512}
 DOM_LIMIT = 200_000
-TERMINAL = ('passed', 'failed', 'error', 'cancelled', 'done')
+TERMINAL = ('passed', 'failed', 'error', 'cancelled', 'done', 'timed_out')
+RUN_STOP_GRACE = 60  # seconds Playwright gets after SIGINT to write its reports before it is killed
 # cancelling: a cancel was asked and the run's processes and container are being stopped; it keeps its slot.
 ACTIVE = ('queued', 'running', 'cancelling')
 STOP_GRACE = 15
@@ -686,6 +687,25 @@ def remove_container(name):
         return False
 
 
+def interrupt_run(name, process):
+    """A run's Playwright asked to stop as Ctrl-C would (SIGINT to its container: it ends its tests and writes its
+    reports), then RUN_STOP_GRACE seconds for the command to end by itself. True when it did."""
+    if not RUN_ID.fullmatch(name or ''):
+        return False
+    # Not to PID 1: that is npx, which as PID 1 neither acts on SIGINT nor passes it on; Playwright's own processes take
+    # it as Ctrl-C (checked: it stops, marks what had not run skipped and writes its JSON report).
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        sent = subprocess.run(['docker', 'exec', name, 'sh', '-c', 'for p in $(pgrep -f playwright); do [ "$p" = 1 ] || '
+                               'kill -INT "$p" 2>/dev/null; done'], capture_output=True, timeout=60, env=child_environment())
+        if sent.returncode:
+            subprocess.run(['docker', 'kill', '--signal=SIGINT', name], capture_output=True, timeout=60, env=child_environment())
+    try:
+        process.wait(RUN_STOP_GRACE)
+        return True
+    except subprocess.TimeoutExpired:
+        return False
+
+
 def stop_command(recorded, container):
     """A command's process group: SIGTERM, then SIGKILL after STOP_GRACE seconds; then its owner's containers. True only
     when both are confirmed gone."""
@@ -736,7 +756,7 @@ def copy_output(stream, log):
                 handle.flush()
 
 
-def run_logged(log, command, cwd=None, env=None, timeout=None, run=None, quota=None, record=None):
+def run_logged(log, command, cwd=None, env=None, timeout=None, run=None, quota=None, record=None, interrupt=False):
     """Run a command (in its own process group) with its output in the log (bounded). Its exit code; 124 on a timeout,
     125 when quota (directory, bytes) is exceeded (looked at while it runs and once more when it ends), 130 when run
     (an id) is being cancelled; in those cases its process group and the run's container are stopped. The group is
@@ -780,6 +800,8 @@ def run_logged(log, command, cwd=None, env=None, timeout=None, run=None, quota=N
                 code = 130
             if code:
                 say(log, {124: 'timed out', 125: 'over its disk quota', 130: 'cancelled'}[code] + ': stopping it')
+                if code in (124, 130) and run and interrupt and interrupt_run(run, process):
+                    say(log, 'Playwright stopped after its interrupt (its report is kept)')
                 stop_command(recorded, run)
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     process.wait(30)
@@ -1152,22 +1174,23 @@ def git(directory, *arguments, check=True, raw=False, git_dir=None):
         result.stdout.decode(errors='replace').strip()
 
 
-def make(log, directory, target, *arguments, timeout=3600, run=None, quota=None, record=None, fetch=('env/',), send=()):
+def make(log, directory, target, *arguments, timeout=3600, run=None, quota=None, record=None, fetch=('env/',), send=(),
+         interrupt=False):
     """make TARGET VAR=value ...: a value's $ is doubled, so make passes it as written. On a remote test target the
     session's tree goes there first (sync_up, then send), make runs there over SSH (a pseudo-terminal: a stopped ssh
     ends it there too), and what this host reads comes back (fetch); a run's disk quota is checked once its results
     are back."""
     values = [item.replace('$', '$$') for item in arguments]
     if not HOST.get('ssh'):
-        return run_logged(log, ['make', '--no-print-directory', target, *values],
-                          cwd=directory, env=child_environment(), timeout=timeout, run=run, quota=quota, record=record)
+        return run_logged(log, ['make', '--no-print-directory', target, *values], cwd=directory, env=child_environment(),
+                          timeout=timeout, run=run, quota=quota, record=record, interrupt=interrupt)
     if not sync_up(log, directory, send):
         return 1
     code = run_logged(log, ssh_command(remote_make_script(directory, target, values), tty=True), env=child_environment(),
-                      timeout=timeout, run=run, record=record)
+                      timeout=timeout, run=run, record=record, interrupt=interrupt)
+    fetched = sync_down(log, directory, fetch)  # also after a stop: what an interrupted run reported
     if code in (124, 130):
         return code
-    fetched = sync_down(log, directory, fetch)
     if quota and tree_size(quota[0]) > quota[1]:
         return 125
     return code if code or fetched else 1
@@ -2697,7 +2720,7 @@ def public_run(data, full=True):
                                             'files', 'deploy_check', 'stage_write_safe', 'patch_sha256', 'patch_files', 'oom',
                                             'client_run_id', 'step', 'error', 'errors', 'summary', 'tests', 'artifacts',
                                             'created_by', 'roles', 'path', 'snapshot', 'workers', 'memory_mb', 'egress',
-                                            'tests_counts', 'artifacts_total', 'resources')}
+                                            'tests_counts', 'artifacts_total', 'resources', 'note')}
     shown['host'] = data.get('host') or 'local'
     executed = data.get('executed')
     if executed is None and data.get('status') in TERMINAL:
@@ -3231,6 +3254,16 @@ def start_run(request, by, manage, states, kind='run'):
         session = usable_session(request.get('session') or '', root.name)
         data['session'] = session['id']
         data['url'] = f'https://{session["domain"]}' if session.get('domain') else None
+        # The session outlives the run: extended so the run's timeout fits, up to TEST_SESSION_MAX_MINUTES.
+        needed = now() + limits['TEST_RUN_TIMEOUT_MINUTES'] * 60 + 900
+        if int(session.get('expires_at') or 0) < needed and kind == 'run':
+            ceiling = int(session.get('created_at') or now()) + limits['TEST_SESSION_MAX_MINUTES'] * 60
+            longer = min(ceiling, needed)
+            if longer > int(session.get('expires_at') or 0):
+                update_session(root.name, session['id'], ('ready',), expires_at=longer)
+            if longer < needed:
+                data['note'] = (f'its session ends at {iso(longer)} (TEST_SESSION_MAX_MINUTES), before this run could reach '
+                                f'TEST_RUN_TIMEOUT_MINUTES ({limits["TEST_RUN_TIMEOUT_MINUTES"]})')
         data.update(env_ref=session.get('env_ref'), env_commit=session.get('env_commit'),
                     tests_commit=session.get('tests_commit'), shop_commit=session.get('shop_commit'),
                     host=session.get('host') or 'local', remote=session.get('remote'))
@@ -3445,8 +3478,15 @@ def run_worker(identifier):
             code = make(log, app, 'e2e', *arguments, timeout=limits['TEST_RUN_TIMEOUT_MINUTES'] * 60, run=identifier,
                         quota=(results, limits['TEST_RUN_DISK_MB'] * 1024 * 1024),
                         record=lambda recorded: recorded and update_run(identifier, suite_started=True),
-                        fetch=('.generated/test/data/playwright/',))
+                        fetch=('.generated/test/data/playwright/',), interrupt=True)
         if code == 130:
+            # Cancelled: what the interrupted Playwright reported stays with the run (its status is the cancel's).
+            partial = outcome_of(code, results, directory, limits, launched=True)
+            if partial.get('summary'):
+                update_run(identifier, ('cancelling',), **{key: value for key, value in partial.items()
+                                                          if key not in ('status', 'error')})
+            with contextlib.suppress(OSError):
+                run_progress(identifier, final=True)
             raise Cancelled()
         outcome = outcome_of(code, results, directory, limits, launched=True)
         with contextlib.suppress(OSError):
@@ -3631,6 +3671,9 @@ def outcome_of(code, results, directory, limits, launched=False):
         report = None
     note = {124: ' (timed out)', 125: f' (over TEST_RUN_DISK_MB, {limits["TEST_RUN_DISK_MB"]} MB)'}.get(code, f' (exit {code})')
     if not isinstance(report, dict):
+        if code == 124:
+            return {'status': 'timed_out', 'executed': launched, 'error': f'the run reached TEST_RUN_TIMEOUT_MINUTES '
+                    f'({limits["TEST_RUN_TIMEOUT_MINUTES"]}) and was stopped before Playwright wrote a report'}
         if code == 125:
             return {'status': 'error', 'executed': launched,
                     'error': f'the run went over its disk quota (TEST_RUN_DISK_MB, {limits["TEST_RUN_DISK_MB"]} MB) and was stopped'}
@@ -3640,8 +3683,11 @@ def outcome_of(code, results, directory, limits, launched=False):
     errors = [item for item in errors if item]
     summary, tests, artifacts = digest(report, results, directory / 'artifacts', limits['TEST_RUN_ARTIFACTS_MB'])
     executed = summary['passed'] + summary['failed'] + summary['flaky'] > 0
-    if code in (124, 125):
-        status, error = 'error', ('the run timed out' if code == 124 else 'the run went over its disk quota')
+    if code == 124:
+        status, error = 'timed_out', (f'the run reached TEST_RUN_TIMEOUT_MINUTES ({limits["TEST_RUN_TIMEOUT_MINUTES"]}) and '
+                                      'was stopped; the results are of the tests that had run')
+    elif code == 125:
+        status, error = 'error', 'the run went over its disk quota'
     elif summary['failed']:
         status, error = 'failed', None
     elif not executed:
@@ -3809,7 +3855,7 @@ def cancel_run_here(identifier, why, by=None, final='cancelled'):
         data = read_json(run_dir(identifier) / 'run.json') or {}
         if data.get('status') != 'cancelling':
             return data
-    deadline = time.monotonic() + STOP_GRACE + 15
+    deadline = time.monotonic() + RUN_STOP_GRACE + STOP_GRACE + 15  # the worker interrupts Playwright first
     while alive(data.get('worker')) and time.monotonic() < deadline:
         time.sleep(0.5)
     if alive(data.get('worker')):
@@ -3822,7 +3868,7 @@ def cancel_run_here(identifier, why, by=None, final='cancelled'):
                                                         'tries again')
         return read_json(run_dir(identifier) / 'run.json')
     update_run(identifier, ('cancelling',), status=fresh.get('final_status') or 'cancelled', finished_at=now(), worker=None,
-               command=None, executed=bool(fresh.get('suite_started')), cleanup=None)
+               command=None, executed=bool(fresh.get('suite_started') or fresh.get('executed')), cleanup=None)
     finish_run(identifier)
     return read_json(run_dir(identifier) / 'run.json')
 

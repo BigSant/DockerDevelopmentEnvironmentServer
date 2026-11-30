@@ -1758,8 +1758,13 @@ project for stage/live (`409 run_active`).
   its N MB (TEST_RUN_MEMORY_MB)` and the run has `oom: true` – also when Playwright then ended without a report. Raise
   it in `/etc/setup-server/test-sessions.env` (`TEST_RUN_MEMORY_MB=2048`; the memory gate counts it) or run fewer
   workers.
-- **Stopping.** A timeout (`TEST_RUN_TIMEOUT_MINUTES`, 60), a run over its disk quota (`TEST_RUN_DISK_MB` of results,
-  looked at every 20 s and once more when it ends) or a cancel stops the run's command (SIGTERM, SIGKILL after 15 s) and
+- **Stopping.** On a timeout (`TEST_RUN_TIMEOUT_MINUTES`, 60, Test settings) or a cancel Playwright is interrupted
+  first, as Ctrl-C would (SIGINT to its own processes in the container, not to `npx`, PID 1, which passes nothing on): it
+  stops, marks what had not run skipped and writes its report within `RUN_STOP_GRACE` (60 s). That report is kept: a
+  timed-out run ends `timed_out`, a cancelled one `cancelled`, each with the summary, tests and artifacts of what had run.
+  Starting a run extends its session so the run's timeout fits (up to `TEST_SESSION_MAX_MINUTES`, 360; the run's `note`
+  says when even that is short). Then, as for a run over its disk quota (`TEST_RUN_DISK_MB` of results,
+  looked at every 20 s and once more when it ends), the run's command is stopped (SIGTERM, SIGKILL after 15 s) and
   removes its containers (`docker rm -f`; every container a run or session starts is named or labelled
   `setup.owner=<id>`, the one-off `npm ci` of `make e2e-install` too). A **cancel** first sets `cancelling` (the run keeps
   its slot, no other run can start there), lets the worker stop its command (it looks every 2 s), kills the worker if it
