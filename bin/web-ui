@@ -1454,6 +1454,9 @@ def plan_testenv_run(form, status):
         given = value(form, key, None, label, limit=TESTENV_PATTERN_LIMIT)
         if given:
             body[key] = given
+    workers = value(form, 'workers', re.compile(r'[1-8]'), 'Workers (1–8)')
+    if workers:
+        body['workers'] = int(workers)  # empty: the project's AUTOTEST_WORKERS_DEFAULT (env/common.env), else 1
     files = [line.strip() for line in form.get('files', '').splitlines() if line.strip()]
     if len(files) > 100:
         raise Invalid('Spec files: at most 100.')
@@ -3280,6 +3283,7 @@ class Page:
     def __init__(self, user, token, permissions, admin=False):
         self.user, self.token, self.permissions = user, token, permissions
         self.admin = admin  # in the group administrators: may change this host's settings (ADMIN_ACTIONS)
+        self.egress = None  # the project's outbound allowlist a page shows (test-session egress), when it read it
 
     def can(self, section, level='view'):
         return PERMISSION_LEVELS.index(self.permissions.get(section, '')) >= PERMISSION_LEVELS.index(level)
@@ -4036,8 +4040,12 @@ class Page:
         test = entry.get('test_target')
         shown = ('<span class="muted">not set: TEST_TARGET_DEFAULT (this host unless set to none)</span>' if not test else
                  'this host' if test.get('mode') == 'local' else f'<code>ssh://{e(test.get("ssh"))}{e(test.get("path"))}</code>')
-        body += facts([('Test target', shown + ' <span class="muted">· where its test sessions run '
-                                               f'(<a href="/testenv/project/{e(name)}">Tests</a>)</span>')])
+        rows = [('Test target', shown + ' <span class="muted">· where its test sessions run '
+                                        f'(<a href="/testenv/project/{e(name)}">Tests</a>)</span>')]
+        if isinstance(self.egress, dict):
+            rows.append(('Test outbound hosts', f'<span class="bad">{e(self.egress["error"])}</span>' if self.egress.get('error')
+                         else self.testenv_egress(self.egress.get('entries'), self.egress)))
+        body += facts(rows)
         test_hidden = (f'<input type="hidden" name="project" value="{e(name)}"><input type="hidden" name="environment" value="test">')
         forms += self.form('project-target', 'Set the test target',
                            test_hidden + '<input type="hidden" name="operation" value="set">' +
@@ -5523,7 +5531,9 @@ class Page:
         return ' '.join(parts)
 
     def testenv_selection(self, run):
-        shown = []
+        shown = [f'{int(run["workers"])} worker{"s" if int(run["workers"]) > 1 else ""}'
+                 + (f' · {int(run["memory_mb"])} MB' if isinstance(run.get('memory_mb'), int) else '')] \
+            if isinstance(run.get('workers'), int) else []
         for key, label in (('grep', 'grep'), ('grep_invert', 'skip'), ('files', 'files')):
             given = run.get(key)
             if given:
@@ -5579,11 +5589,26 @@ class Page:
                 ('Memory', f'{int(memory)} MB counted, Playwright {int(session.get("playwright_memory_mb") or 0)} MB'
                            if isinstance(memory, int) else '<span class="muted">not recorded (an older session)</span>'),
                 ('By', e(session.get('created_by') or '—'))]
+        rows.append(('Outbound', self.testenv_egress(session.get('egress'), session.get('egress_source'))))
         if session.get('error'):
             rows.append(('Error', f'<span class="bad">{e(session["error"])}</span>'))
         if session.get('active_run'):
             rows.append(('Active run', f'<a href="/testenv/runs/{e(session["active_run"])}">{e(session["active_run"])}</a>'))
         return facts(rows)
+
+    @staticmethod
+    def testenv_egress(entries, source):
+        """The outbound allowlist in effect (read-only: it lives in the project's repository) and where it came from."""
+        source = source if isinstance(source, dict) else {}
+        where = (f' <span class="muted">from <code>{e(source.get("path") or "config/autotest/egress-allow.txt")}</code> at '
+                 f'<code>{e(str(source.get("commit") or "?")[:12])}</code></span>') if source else ''
+        if source and source.get('enabled') is False:
+            return 'none: <span class="muted">TEST_EGRESS=off on this host</span>' + where
+        denied = source.get('denied') or []
+        note = f' <span class="muted">denied on this host: {e(", ".join(str(item) for item in denied))}</span>' if denied else ''
+        if not entries:
+            return '<span class="muted">none – nothing outside the session is reachable</span>' + where + note
+        return ', '.join(f'<code>{e(item)}</code>' for item in entries) + where + note
 
     @staticmethod
     def testenv_live(session):
@@ -5622,6 +5647,10 @@ class Page:
         if error:
             body += f'<div class="callout bad"><p>{e(error)}</p></div>'
         body += '<h2>Session</h2>' + self.testenv_session_facts(session)
+        if isinstance(self.egress, dict):
+            found = self.egress
+            body += facts([('Outbound (next session)', f'<span class="bad">{e(found["error"])}</span>' if found.get('error') else
+                            self.testenv_egress(found.get('entries'), found))])
         if self.can('testenv', 'manage'):
             body += (f'<p><a class="btn" href="/testenv/project/{e(name)}/check">Check the test server</a> <span class="muted">'
                      'where this project\'s sessions run (its test target): reachable, Docker 28.2+, tools, disk, memory</span></p>')
@@ -5653,6 +5682,7 @@ class Page:
         forms += self.form('testenv-run', 'Run the suite',
                            hidden + session_field +
                            f'<label><span>Target</span><select name="target">{targets}</select></label>' +
+                           self.text_field('workers', 'Workers (1–8; empty: the project\'s AUTOTEST_WORKERS_DEFAULT)', 'default') +
                            self.text_field('grep', 'Only tests matching (grep, optional)', '@smoke|cart') +
                            self.text_field('grep_invert', 'Skip tests matching (grep_invert, optional)', '@slow') +
                            '<label><span>Spec files (optional, one per line, FILE[:LINE])</span><textarea name="files" '
@@ -5663,7 +5693,8 @@ class Page:
                            '@stage-write tests too (stage_write_safe; only for a STAGE safe for writes)</label>',
                            note='The tag rule decides what each target runs (test: every test; stage: @stage and @live, '
                                 '@stage-write only with stage_write_safe; live: @live). grep, grep_invert and the files only '
-                                'narrow it. Workers come from the project\'s Playwright config.',
+                                'narrow it. Each worker beyond the first adds TEST_RUN_WORKER_MEMORY_MB to the run\'s '
+                                'memory, checked when it starts (AUTOTEST_WORKERS reaches the run).',
                            command='POST /api/v1/runs')
         if forms:
             body += '<div class="deck">' + forms + '</div>'
@@ -5699,6 +5730,11 @@ class Page:
                  (f' · {e(round(float((run.get("summary") or {}).get("duration_s") or 0)))} s' if (run.get('summary') or {}).get('duration_s') else ''))]
         if run.get('executed') is not None:
             rows.append(('Executed', 'yes – tests ran' if run['executed'] else 'no – no test ran'))
+        egress = run.get('egress')
+        if isinstance(egress, dict):
+            refused = ', '.join(str(item) for item in (egress.get('refused_hosts') or [])[:20])
+            rows.append(('Outbound', f'{int(egress.get("allowed") or 0)} allowed, {int(egress.get("refused") or 0)} refused'
+                                     + (f' <span class="muted">refused: {e(refused)}</span>' if refused else '')))
         if run.get('error'):
             rows.append(('Error', f'<span class="bad">{e(run["error"])}</span>'))
         body += facts(rows)
@@ -6467,7 +6503,9 @@ TESTENV_ROUTES = (
                                 '@stage-write only with stage_write_safe; live runs @live, never @stage-write; '
                                 'deploy_check also requires @deploy; grep, grep_invert and files only narrow; error names '
                                 'an out-of-memory end, oom: true): {target: test|stage|live, project, session? (test), grep?, '
-                                'grep_invert?, files?, patch? (test only), deploy_check?, stage_write_safe?, client_run_id?, '
+                                'grep_invert?, files?, workers? (1–8; default: AUTOTEST_WORKERS_DEFAULT of env/common.env at the '
+                                'trusted commit, else 1; the run\'s memory follows), patch? (test only), deploy_check?, '
+                                'stage_write_safe?, client_run_id?, '
                                 'env_ref? (stage/live: a trusted commit only), storage_states?} → 202 {run, created} (200 with '
                                 'the existing run for a client_run_id given again; 409 reason cancelled when that '
                                 'client_run_id was cancelled first).', (200, 202, 400, 403, 404, 409, 413, 500, 503)),
@@ -6639,7 +6677,7 @@ TESTENV_SCHEMAS = {
                                               'storage_state_expired', 'gate_unknown', 'cancelled', 'cleanup_pending',
                                               'content_too_large', 'client_run_id_conflict', 'tombstones_full',
                                               'host_unconfigured', 'project_unconfigured', 'no_test_target',
-                                              'storage_state_unsupported'],
+                                              'storage_state_unsupported', 'egress_invalid'],
                    'description': 'a 409/503 the client can act on'},
         'capacity': {'type': 'boolean', 'description': 'true: no room now (memory, disk, run_active, deploy_locked); retry '
                                                        'later. Absent otherwise: retrying the same request does not help.'},
@@ -6661,7 +6699,10 @@ TESTENV_SCHEMAS = {
         'max_expires_at': {'type': 'string', 'format': 'date-time'}, 'active_run': {'type': ['string', 'null']},
         'client_run_id': {'type': ['string', 'null']},
         'host': {'type': 'string', 'description': 'where it runs: local (this host) or the project\'s remote test host'},
-        'host_problem': {'type': ['string', 'null'], 'description': 'set while its remote test host cannot be reached'}}},
+        'host_problem': {'type': ['string', 'null'], 'description': 'set while its remote test host cannot be reached'},
+        'egress': {'type': ['array', 'null'], 'items': {'type': 'string'},
+                   'description': 'outbound host:port its browser reaches through AUTOTEST_EGRESS_PROXY (null: none)'},
+        'egress_source': {'type': ['object', 'null'], 'description': 'path and commit of the egress-allow.txt it came from'}}},
     'Run': {'type': 'object', 'required': ['id', 'kind', 'status', 'target', 'project'], 'properties': {
         'id': {'type': 'string', 'pattern': f'^{TESTENV_RUN}$'}, 'kind': {'type': 'string', 'enum': ['run', 'snapshot']},
         'status': {'type': 'string', 'enum': ['queued', 'running', 'cancelling', 'passed', 'failed', 'error', 'cancelled', 'done'],
@@ -6679,7 +6720,10 @@ TESTENV_SCHEMAS = {
         'client_run_id': {'type': 'string'}, 'env_commit': {'type': 'string', 'pattern': '^[0-9a-f]{40}$'},
         'tests_commit': {'type': 'string', 'pattern': '^[0-9a-f]{40}$'}, 'shop_commit': {'type': 'string', 'pattern': '^[0-9a-f]{40}$'},
         'roles': {'type': 'array', 'items': {'type': 'string'}}, 'snapshot': {'type': 'object'},
-        'host': {'type': 'string', 'description': 'where it ran: local, or its session\'s remote test host'}}},
+        'host': {'type': 'string', 'description': 'where it ran: local, or its session\'s remote test host'},
+        'workers': {'type': 'integer', 'description': 'Playwright workers (AUTOTEST_WORKERS)'},
+        'memory_mb': {'type': 'integer', 'description': 'its Playwright container\'s memory limit'},
+        'egress': {'type': 'object', 'description': 'what its session\'s egress proxy allowed and refused during it'}}},
 }
 
 
@@ -7185,6 +7229,8 @@ def handler(accounts):
                 return self.reply(200, page.worker_metrics(data, error))
             match = re.fullmatch(r'/project/([a-z0-9][a-z0-9_-]{0,63})', path)
             if match:
+                if page.can('testenv'):
+                    page.egress = test_session_helper(['egress', ('--project', match[1])])[1]
                 data, error = status(fresh='fresh' in query)
                 rendered = page.project(data, match[1]) if data else \
                     page.layout('Project', f'<div class="callout bad"><p>{e(error)}</p></div>', section='projects')
@@ -7592,6 +7638,7 @@ def handler(accounts):
                 code, listed = test_session_helper(['list'])
                 session = next((item for item in (listed.get('sessions') or []) if isinstance(item, dict)
                                 and item.get('project') == match[1]), None) if code == 200 else None
+                page.egress = test_session_helper(['egress', ('--project', match[1])])[1]
                 found, data = test_session_helper(['runs', ('--project', match[1]),
                                                    ('--offset', str(number * Page.TESTENV_PAGE_RUNS)),
                                                    ('--limit', str(Page.TESTENV_PAGE_RUNS)), *manage])

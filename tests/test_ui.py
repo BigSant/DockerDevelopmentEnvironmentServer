@@ -1972,7 +1972,7 @@ class WebUiTest(Worker):
         (self.root / "config/test-sessions.env").write_text("TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk\n")
         # setup's capabilities, as bin/test-session asks them (make -f setup/docker/project.mk setup-capabilities).
         (self.tree.root / "setup/docker").mkdir(parents=True, exist_ok=True)
-        (self.tree.root / "setup/docker/project.mk").write_text("setup-capabilities:\n\t@echo test-session-v5\n")
+        (self.tree.root / "setup/docker/project.mk").write_text("setup-capabilities:\n\t@echo test-session-v6\n")
 
     def user_with(self, name, **levels):
         """A user in a group of its own with these section levels: (login, its CSRF token)."""
@@ -2150,6 +2150,47 @@ class WebUiTest(Worker):
         self.assertEqual(status, 200, body)
         self.assertIn("this host", body, "no target.test.env: this host (TEST_TARGET_DEFAULT=local)")
         self.assert_board_cells_labelled(body)
+
+    def test_workers_and_the_outbound_list_are_shown_and_the_list_is_read_only(self):
+        self.testenv_fixture()
+        build = self.tree.projects / "alpha_shop"
+        (build / "app/config/autotest").mkdir(parents=True)
+        (build / "app/config/autotest/egress-allow.txt").write_text("# fonts\nfonts.googleapis.com:443\n*.gstatic.com:443\n")
+        for arguments in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "egress"],
+                          ["update-ref", "refs/remotes/origin/master", "HEAD"]):
+            subprocess.run(["git", "-C", str(build), *arguments], check=True, capture_output=True)
+        commit = subprocess.run(["git", "-C", str(build), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        for path in ("/testenv/project/alpha_shop", "/project/alpha_shop"):
+            with self.subTest(path=path):
+                status, _, body = self.request("GET", path)
+                self.assertEqual(status, 200, body)
+                self.assertIn("<code>fonts.googleapis.com:443</code>, <code>*.gstatic.com:443</code>", body)
+                self.assertIn(f"<code>{commit[:12]}</code>", body)
+                self.assertNotIn('name="setting:TEST_EGRESS_ALLOW', body, "no editing: it lives in the repository")
+        (build / "app/config/autotest/egress-allow.txt").write_text("fonts.googleapis.com:443 # fonts\n")
+        for arguments in (["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-am", "bad"],
+                          ["update-ref", "refs/remotes/origin/master", "HEAD"]):
+            subprocess.run(["git", "-C", str(build), *arguments], check=True, capture_output=True)
+        self.assertIn("line 1: ", self.request("GET", "/testenv/project/alpha_shop")[2], "an invalid file names its line")
+        self.write_run("run-0123456789ab", workers=3, memory_mb=2048,
+                       egress={"allowed": 12, "refused": 2, "refused_hosts": ["<b>evil.example.com</b>:443"]})
+        status, _, body = self.request("GET", "/testenv/runs/run-0123456789ab")
+        self.assertIn("3 workers · 2048 MB", body)
+        self.assertIn("12 allowed, 2 refused", body)
+        self.assertIn("&lt;b&gt;evil.example.com&lt;/b&gt;:443", body)
+        self.assertIn("3 workers", self.request("GET", "/testenv/project/alpha_shop")[2])
+        session = {"session": "ts-0123456789ab", "project": "alpha_shop", "target": "test"}
+        for workers in ("0", "9", "x", "-1"):
+            with self.subTest(workers=workers):
+                self.assertEqual(self.preview("testenv-run", workers=workers, **session)[0], 400)
+        status, _, body = self.preview("testenv-run", workers="4", **session)
+        self.assertEqual(status, 200, body)
+        self.assertIn("&quot;workers&quot;: 4", body)
+        status, _, body = self.preview("testenv-run", **session)
+        self.assertNotIn("workers", body.split("<pre")[1].split("</pre>")[0], "empty: the project's default")
+        status, _, body = self.request("GET", "/testenv/settings")
+        for key in ("TEST_RUN_WORKER_MEMORY_MB", "TEST_EGRESS", "TEST_EGRESS_DENY"):
+            self.assertIn(key, body)
 
     def test_a_project_gets_a_test_target_from_the_forms(self):
         status, _, body = self.request("GET", "/projects/new")
