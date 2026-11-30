@@ -537,7 +537,8 @@ def project(build_root, errors):
     name = build_root.name
     directory = environment_directory(build_root)
     entry = {'name': name, 'layout': None, 'repository': None, 'code_repository': None, 'branch': None,
-             'monorepo': False, 'project_name': name, 'targets': {}, 'target_files': [], 'environments': {}}
+             'monorepo': False, 'project_name': name, 'targets': {}, 'target_files': [], 'environments': {},
+             'test_target': None}
     if directory is None:
         errors.append(f'{name}: no environment repository (app/ with a Makefile and env/)')
         return entry
@@ -567,6 +568,11 @@ def project(build_root, errors):
         targets[environment] = parse_env(read_text(build_root / f'target.{environment}.env'))
     entry['targets'] = {scope or 'all': {key: values[key] for key in TARGET_KEYS if key in values}
                         for scope, values in targets.items() if values}
+    # Where the project's test sessions run (bin/add-project --target test=…; never a deploy): None when not set.
+    test = parse_env(read_text(build_root / 'target.test.env')) if (build_root / 'target.test.env').is_file() and \
+        not (build_root / 'target.test.env').is_symlink() else {}
+    entry['test_target'] = ({'mode': 'ssh' if test.get('DEPLOY_SSH') else 'local', 'ssh': test.get('DEPLOY_SSH') or None,
+                             'path': test.get('DEPLOY_PATH') if test.get('DEPLOY_SSH') else None} if test else None)
     for environment in environments:
         declared = (directory / f'env/{environment}.env').is_file()
         # The environment's own target file, else the shared one: as setup reads them (never the two mixed).

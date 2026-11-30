@@ -242,6 +242,11 @@ and change nothing. Run them with `--check` first.
      work as for any target. Changing a target from `ssh://` to `files:ssh://` removes the stale Docker context `setup-<name>[-<env>]`
      (`--check` says it would); registering `ssh://` again creates it as before. What setup skips for such a target is in its own
      documentation.
+   - **`test=local` / `test=ssh://USER@HOST/PATH`** – where the project's **test sessions** run (`target.test.env`; never
+     a deploy, no pipeline deploys to it): this host, or a Docker host reached with the account's key (checked first: the
+     login, Docker 28.2+, rsync, make, python3, git, `PATH` writable). A project may have only a test target.
+     `--tests-only` is its old name (`--target test=local`); `--remove-target test NAME` deletes it (no shared target
+     needed). *Test environments → Test targets* says what an unset one means.
    - **`stage=…` / `prod=…` / `demo=…`** – one environment only (`target.<env>.env`, wins over the shared `target.env`),
      when stage and prod are on different servers, or for an extra environment (see "Extra environments"). `--target` can be repeated.
    - **Stage and prod on the same server – each in its own directory:** `--target stage=local:/PATH/stage --target
@@ -1354,8 +1359,11 @@ and `bin/test-session`, the same validation and audit lines), each action previe
   `bin/test-session settings-set` as root (each value checked first; other lines kept). `UI_ALLOWED_HOSTS` and the tests
   slice's `MemoryMax` are shown read-only with their command: `bin/install-ui` writes the UI's own sudo rule and unit, so
   the UI never runs it.
-- **Projects:** *Add a project* has "Tests only (no deploy target)" (`bin/add-project --tests-only`); a tests-only project's
-  page adds a stage/prod target later (*Add an environment*).
+- **Projects:** *Add a project* has the field "test (where test sessions run)" beside the deploy targets (`local` or
+  `ssh://USER@HOST/PATH`; it may be the only one); the project page shows the test target with *Set the test target* /
+  *Remove the test target*, and adds a stage/prod target later (*Add an environment*).
+- **Where a session runs:** every session and run shows its host; *Check the test server* (manage) checks a project's
+  test target; Test settings has `TEST_TARGET_DEFAULT` and the per-host acceptance `TEST_SHARED_HOSTS`.
 
 **Deploys through Bitbucket.** On the project page – "Deploy to stage", "Deploy to prod" and for every extra environment
 "Deploy to demo" (custom pipelines `deploy-stage`, `deploy-<env>`,
@@ -1515,6 +1523,31 @@ background workers stay in; root makes the scope and `setpriv --init-groups` dro
 the docker group among them, none of root's). The slice (bin/install-ui: `MemoryMax` 6G, `CPUWeight` and `IOWeight`
 20) also holds every session container (`cgroup_parent`) and the timer's unit. Needs setup 5.11.0+ (`test-session-v5`)
 and Docker Engine 28.2+ (an isolated network gateway; else `503 gate_unknown`).
+
+**Test targets: where a project's sessions run.** Server OPS decides, not the caller: each project's test target
+(`bin/add-project --target test=…`, the project page in the UI) – `local` (this host, as before) or
+`ssh://USER@HOST/PATH` (a remote Docker host). The runner always talks to this one Server OPS. Without a
+`target.test.env` `TEST_TARGET_DEFAULT` decides: `local` (the default, so every project that had sessions keeps them
+here, nothing to migrate) or `none` (`409 no_test_target` until one is registered). A session keeps the host it was
+created on (`host`, in the API and the pages); the next one follows a changed target.
+- *On a remote test target* the trusted clone, the specs and the shop code are made here as for a local session (the
+  trust rules above), then copied to `PATH/test-sessions/<project>/` there (rsync over SSH; their `.generated/` is the
+  remote's own), with this host's setup checkout to `PATH/setup/`, and every `make` step runs there over SSH (a stopped
+  ssh ends it there too). What this host reads comes back: `env/`, the session budget, a run's results (its report,
+  traces, screenshots, so the run pages and artifacts read as for a local one). This host's own Docker calls (the
+  networks' check, `compose down`, the images, the OOM events, the build cache, a run's container) go to the remote's
+  daemon (`DOCKER_HOST=ssh://USER@HOST`). The memory and disk gates and the disk floor are measured there.
+- *Safety:* a remote test host that is also a deploy target of a project registered here (or this host itself) is
+  refused (`503 host_unconfigured`) unless `TEST_SHARED_HOSTS` names it (the operator's acceptance, per host; Test
+  settings). `TEST_HOST_ROLE` and `TEST_SESSIONS_SHARE_PRODUCTION_HOST` are about this host only.
+- *Unreachable:* a session whose host does not answer shows `host_problem` (never destroyed for a disk floor it cannot
+  read); a teardown that cannot reach it stays `destroying` with `cleanup` saying so and is tried again every minute.
+- *Not supported there (yet):* `storage_states` (Vault's handoff is on this host: `400 storage_state_unsupported`);
+  `TEST_RUN_DISK_MB` is checked once a run's results are back, not while it runs; the slice `setup_server_tests.slice`
+  bounds the containers there only when that host has one (bin/install-ui is not run there); reconcile removes orphaned
+  containers on this host only.
+- *Check:* `bin/test-session check-host --project=NAME` (the UI: *Tests → project → Check the test server*): reachable,
+  Docker 28.2+, the tools, the directory, memory, disk, and the deploy-target separation.
 
 **Sessions are refused (`503 host_unconfigured`) until the operator has chosen where they run**: either
 `TEST_WORK_DIRECTORY` on a filesystem of its own together with `TEST_DOCKER_HOST` (another daemon) and `TEST_DOCKER_ID`
@@ -1795,95 +1828,64 @@ through reconcile.
 
 ## Dedicated test server
 
-A second host that runs setup and Server OPS **only for test sessions**: no deploy runner, no production project, no
-deploy target. An agent's test sessions (and its stage/live runs against the real sites) then never share a disk, a
-Docker daemon or a kernel with production. Until one exists, sessions run on the production host with
-`TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk`.
+Test sessions run client code, so they belong on a host of their own. The normal way: a **remote test target** of the
+one Server OPS (example-ops) – a plain Docker host that Server OPS drives over SSH. The runner (llm-index) keeps
+talking to example-ops only; which host a project's sessions run on is that project's test target there.
 
-**Requirements.**
-- Ubuntu 22.04+ with systemd; Docker Engine **28.2+** (an isolated network gateway; `bin/prepare-host` installs Docker's
-  current one); 8–16 GB RAM; **100 GB+ disk** (images, BuildKit's cache, a session's copies and database).
-- Outgoing access to Bitbucket (`ssh.bitbucket.org:22`, the project repositories and submodules), GitHub (the setup
-  repository), Docker Hub (base images, `prestashop/prestashop:<version>`), the npm registry (the specs' dependencies)
-  and every STAGE/LIVE URL the projects' stage/live runs open.
-- Reachable from the VPN on the port its reverse proxy serves (the UI and the API).
+**Requirements of the test host.** Ubuntu with systemd; Docker Engine **28.2+** (an isolated network gateway); 8–16 GB
+RAM; **100 GB+** disk; `rsync`, `make`, `python3`, `git`; a login user in the `docker` group; outgoing access to Docker
+Hub (base and PrestaShop images), the npm registry (the specs' dependencies) and the sites its sessions need. It needs
+no Server OPS, no setup checkout of its own (Server OPS copies its own), no Bitbucket access and no deploy key.
 
-**Install, in this order** (on the new host, as an administrator with sudo; `bin/install-runner` is **not** run):
+**Prepare it** (on the test host, as root):
 
 ```bash
-git clone git@github.com:BigSant/DockerDevelopmentEnvironmentServer.git ~/setup-server && cd ~/setup-server
-sudo bin/prepare-host --setup-ref v5.11.0       # Docker, the setup account and its git key, the setup checkout
-sudo SETUP_SERVER_TESTS_MEMORY=12G bin/install-ui --allowed-hosts "tests.local"   # UI, API, sudo rule, timer, slice
-sudo bin/install-auto-update                     # optional: follow CI by itself (README: Automatic update)
+apt install -y rsync make python3 git           # Docker 28.2+: docs.docker.com/engine/install/ubuntu
+adduser --disabled-password --gecos "" tests && usermod -aG docker tests
+install -d -o tests -g tests -m 0750 /srv/tests
+# The key of example-ops' setup account (bin/prepare-host printed it; /srv/setup-server/.ssh/id_ed25519.pub there):
+install -d -o tests -m 0700 ~tests/.ssh && echo 'ssh-ed25519 AAAA… setup@example-ops' >> ~tests/.ssh/authorized_keys
 ```
 
-`SETUP_SERVER_TESTS_MEMORY` is the `MemoryMax` of `setup_server_tests.slice`, which holds every session container (6G by
-default, sized for a production host): on a dedicated host give it most of the RAM (12G on 16 GB). The memory gate counts
-MemAvailable as everywhere. `bin/install-backups` and `bin/install-metrics` are not needed (no production data here).
-
-**Projects.** One read-only deploy key: the account's `$ROOT/.ssh/id_ed25519.pub` (`bin/prepare-host` prints it), added
-as an *Access key* (read) to the environment repository, the code repository and every submodule – for BETA
-`beta_docker`, `beta` and `framework_v3_tests`. Then each project without a deploy target:
+**Point a project at it** (on example-ops; or the project page in the UI → *Set the test target*):
 
 ```bash
-sudo bin/add-project --tests-only beta_docker git@bitbucket.org:<workspace>/beta_docker.git git@bitbucket.org:<workspace>/beta.git
+sudo bin/add-project --target test=ssh://tests@test-host/srv/tests beta_docker git@bitbucket.org:<ws>/beta_docker.git git@bitbucket.org:<ws>/beta.git
 ```
 
-`--tests-only` writes no `target.env`; it refuses `--target` and a build root that already has one. Its `app/public`
-stays on the branch whose code a session takes when no `shop_ref` is given.
+It logs in with the account's key (recording the host key), and checks Docker 28.2+, the tools and the directory before
+it writes `target.test.env`. Then *Tests → beta_docker → Check the test server* (or `sudo
+/usr/local/lib/setup-server/bin/test-session check-host --project=beta_docker`) shows each check.
 
-**`/etc/setup-server/test-sessions.env`** (root, 0644):
+**Settings** (*Tests → Test settings*, or `/etc/setup-server/test-sessions.env`):
+- `TEST_TARGET_DEFAULT=local` (default) or `none` – what a project without a test target gets;
+- `TEST_SHARED_HOSTS=host …` – only if the test host is also a deploy target of a project here (not recommended);
+- `TEST_BUILD_CACHE_GB`, `TEST_RUN_MEMORY_MB` – the remote's build cache and Playwright memory.
+example-ops itself keeps `TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk` only while some project still runs its
+sessions there (`test=local` or unset with `TEST_TARGET_DEFAULT=local`).
+
+**Smoke check** (example-ops, as root; the API and the Tests pages answer the same):
 
 ```bash
-TEST_HOST_ROLE=dedicated          # instead of TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk
-TEST_BUILD_CACHE_GB=20            # BuildKit's cache after each session (a dedicated disk can keep more)
-TEST_RUN_MEMORY_MB=2048           # Playwright container; raise it for several browser workers
-# TEST_URL_BETA_DOCKER_STAGE=https://stage.example   # only when env/stage.env.example has no DOMAIN
-```
-
-**Token.** In the UI (*Users* → *API tokens* → "+ New token"): a token whose group has **Test environments: manage**
-(and *view*). The agent sends it as `Authorization: Bearer …`.
-
-**Exposing the UI/API.** nginx on the host (TLS, or plain HTTP inside the VPN) in front of `127.0.0.1:9102`, passing the
-request unchanged:
-
-```nginx
-server {
-    listen 10.8.0.20:443 ssl;  server_name tests.local;
-    location / { proxy_pass http://127.0.0.1:9102; proxy_set_header Host $host; proxy_set_header X-Forwarded-Proto $scheme; }
-}
-```
-
-The name must be one of `UI_ALLOWED_HOSTS` (`sudo bin/install-ui --allowed-hosts "tests.local"`): no Host or Origin
-rewrite. Check: `curl -s -o /dev/null -w '%{http_code}\n' https://tests.local/api/v1` answers `401`, a request with another
-Host `400`.
-
-**Smoke check** (on the host, as root; the API answers the same):
-
-```bash
-sudo /usr/local/lib/setup-server/bin/test-session create --project=beta_docker --db=dataset:dev --by=smoke
-sudo /usr/local/lib/setup-server/bin/test-session show --id=ts-…            # creating → ready (a first build takes longer)
+sudo /usr/local/lib/setup-server/bin/test-session create --project=beta_docker --db=dataset:dev --by=smoke   # "host": "test-host"
+sudo /usr/local/lib/setup-server/bin/test-session show --id=ts-…            # creating → ready
 echo '{"target": "test", "session": "ts-…"}' | sudo /usr/local/lib/setup-server/bin/test-session run --by=smoke --manage
 sudo /usr/local/lib/setup-server/bin/test-session run-show --id=run-…       # passed | failed, with a summary
 sudo /usr/local/lib/setup-server/bin/test-session destroy --id=ts-… --by=smoke
 ```
 
-A `503 host_unconfigured` names what makes the host look like a production one (a runner, a deploy target).
+**Moving a project's sessions to the test host.** Let its current session end (finish or cancel the runs that hold it,
+then destroy it, or let it expire), set the test target, and create the next session: it runs there. The runner
+changes nothing (`AUTOTEST_OPS_URL` stays example-ops). Once no project uses this host for sessions, remove
+`TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk`.
 
-**Moving the llm-index runner to the dedicated host.**
-1. On the old host, let the runner's work end: no new runs; finish or cancel its runs that hold a session
-   (`POST /runs/{id}/cancel`, or `POST /runs/cancel` by `client_run_id`), then `DELETE /test-sessions/{id}` its sessions
-   (or let them expire). `GET /test-sessions` and `GET /runs` show nothing `creating`, `ready`, `queued` or `running`.
-2. Point the runner's `AUTOTEST_OPS_URL` at `https://tests.local` and its token at the new host's token; restart it.
-3. Run the smoke check through the API. Sessions, runs and their artifacts are not moved: the new host starts empty,
-   the old one keeps its history (24 h for ended sessions, `TEST_RUN_KEEP_DAYS` for runs).
-4. On the old host remove `TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk` from `test-sessions.env`: it refuses
-   sessions from then on (`503 host_unconfigured`).
+**Not on a remote test target (yet):** `storage_states` (Vault's handoff is on example-ops), the run disk quota while a
+run runs (checked when its results are back), the tests slice there, orphan cleanup there (a teardown removes what its
+session made; reconcile's orphan sweep looks at this host only).
 
-**What a dedicated host does not do (yet).** No deploys, backups or metrics of production projects. `storage_states`
-of stage/live runs come from Vault's handoff directory (`/run/vault-handoff`) on the same host: without Vault there, a
-run that asks for them gets `409 storage_state_missing`. Behind the proxy every client is `127.0.0.1` to the UI, so the
-rate limit of wrong logins counts all of them together.
+**A second, standalone Server OPS** (its own UI and API, `TEST_HOST_ROLE=dedicated`, `bin/add-project --target
+test=local`, `UI_ALLOWED_HOSTS` behind a reverse proxy) still works, but then the runner must be pointed at it and the
+projects registered twice; the remote test target above replaces it.
 
 ## Project containers on the server
 

@@ -597,26 +597,14 @@ class InstallGitHubRunnerRootTest(ScriptTest):
 
 
 class AddProjectTest(ScriptTest):
-    def test_a_dedicated_test_host_registers_a_project_without_a_deploy_target(self):
+    def test_tests_only_is_the_old_name_of_a_local_test_target(self):
         result = self.run_script("add-project", "--tests-only", "--check", "beta_docker",
                                  "git@bitbucket.org:ws/beta_docker.git", "git@bitbucket.org:ws/beta.git")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"would clone git@ssh.bitbucket.org:ws/beta_docker.git into {self.root}/srv/projects/beta_docker/app",
-                      result.stdout)
-        self.assertIn("no deploy target (--tests-only)", result.stdout)
-        self.assertNotIn("Name the deploy target", result.stderr)
-        both = self.run_script("add-project", "--tests-only", "--target", "local", "--check", "beta_docker",
-                               "git@bitbucket.org:ws/beta_docker.git")
-        self.assertEqual(both.returncode, 64)
-        self.assertIn("not with --target", both.stderr)
-        (self.root / "srv/projects/beta_docker").mkdir(parents=True)
-        (self.root / "srv/projects/beta_docker/target.env").write_text("DEPLOY_CONTEXT=x\n")
-        deploying = self.run_script("add-project", "--tests-only", "--check", "beta_docker",
-                                    "git@bitbucket.org:ws/beta_docker.git")
-        self.assertEqual(deploying.returncode, 65)
-        self.assertIn("has a deploy target", deploying.stderr)
+        self.assertIn(f"would write {self.root}/srv/projects/beta_docker/target.test.env:", result.stdout)
+        self.assertNotIn("target.env:", result.stdout.replace("target.test.env:", ""), "no deploy target")
         plain = self.run_script("add-project", "--check", "beta", "git@bitbucket.org:ws/beta.git")
-        self.assertEqual(plain.returncode, 64, "without --tests-only the target is still required")
+        self.assertEqual(plain.returncode, 64, "without any target (a test one counts) nothing is planned")
 
     def test_check_plans_the_build_root(self):
         result = self.run_script("add-project", "--target", "local", "--check", "alpha", "git@bitbucket.org:ws/alpha_shop.git")
@@ -707,9 +695,17 @@ class AddProjectTargetTest(ScriptTest):
         self.assertEqual(demo.returncode, 0, demo.stdout + demo.stderr)
         self.assertIn(f"would write {build_root}/target.demo.env:", demo.stdout)
         self.assertIn("DEPLOY_CONTEXT=setup-alpha_shop-demo\n", demo.stdout)
-        reserved = self.run_script("add-project", "--check", "--target", "test=local", "git@bitbucket.org:example-team/alpha_shop.git")
+        # test: where its test sessions run (never a deploy): this host or an ssh:// Docker host, nothing else.
+        test = self.run_script("add-project", "--check", "--target", "test=local", "git@bitbucket.org:example-team/alpha_shop.git")
+        self.assertEqual(test.returncode, 0, test.stdout + test.stderr)
+        self.assertIn(f"would write {build_root}/target.test.env:", test.stdout)
+        for spec in ("test=files:local:/srv/x", "test=local:/srv/x", "test=files:ssh://u@h/srv/x"):
+            refused = self.run_script("add-project", "--check", "--target", spec, "git@bitbucket.org:example-team/alpha_shop.git")
+            self.assertEqual(refused.returncode, 64, spec)
+            self.assertIn("a test target is local (this host) or ssh://USER@HOST/PATH", refused.stderr)
+        reserved = self.run_script("add-project", "--check", "--target", "local=local", "git@bitbucket.org:example-team/alpha_shop.git")
         self.assertEqual(reserved.returncode, 64)
-        self.assertIn("test is not a deploy environment", reserved.stderr)
+        self.assertIn("local is not a deploy environment", reserved.stderr)
         bad = self.run_script("add-project", "--target", "local", "--check", "--target", "ftp://x/y", "git@bitbucket.org:example-team/alpha_shop.git")
         self.assertEqual(bad.returncode, 64)
         self.assertIn("expected local, local:/PATH or ssh://USER@HOST/ABSOLUTE/PATH", bad.stderr)
@@ -728,6 +724,26 @@ class AddProjectTargetTest(ScriptTest):
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertIn(f"deploy target kept: {target} (change it with --target)", again.stdout)
         self.assertTrue(target.read_text().endswith("# edited\n"))
+
+    def test_a_remote_test_target_is_checked_as_a_test_host_and_never_deploys(self):
+        url = "git@bitbucket.org:example-team/alpha_shop.git"
+        spec = "test=ssh://tests@vm.example/srv/tests"
+        for answer, message in (("1012\n1013\n27.3.1\nwritable\n\n", "needs Docker Engine 28.2 or newer"),
+                                ("1012\n1013\n29.0.0\nwritable\nrsync make \n", "needs rsync make"),
+                                ("1012\n1013\n29.0.0\nnot-writable\n\n", "not writable")):
+            with self.subTest(message=message):
+                refused = self.run_add("--target", spec, url, FAKE_SSH_ANSWER=answer)
+                self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+                self.assertIn(message, refused.stderr)
+                self.assertFalse((self.root / "srv/projects/alpha_shop/target.test.env").exists())
+        made = self.run_add("--target", spec, url, FAKE_SSH_ANSWER="1012\n1013\n29.0.0\nwritable\n\n")
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        text = (self.root / "srv/projects/alpha_shop/target.test.env").read_text()
+        self.assertIn("DEPLOY_SSH=tests@vm.example\nDEPLOY_PATH=/srv/tests\n", text)
+        self.assertFalse((self.root / "srv/projects/alpha_shop/target.env").exists(), "a project may have only a test target")
+        removed = self.run_add("--remove-target", "test", "alpha_shop")
+        self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+        self.assertFalse((self.root / "srv/projects/alpha_shop/target.test.env").exists(), "no shared target.env is needed")
 
     def test_a_rerun_moves_an_old_bitbucket_remote_to_the_new_ssh_host(self):
         self.assertEqual(self.run_add("--target", "local", "git@bitbucket.org:example-team/alpha_shop.git").returncode, 0)
@@ -953,7 +969,8 @@ class AddProjectTargetTest(ScriptTest):
                 (("--remove-target", "demo", "git@bitbucket.org:example-team/shop.git"), 64, "no repository URL"),
                 (("--remove-target", "demo"), 64, "give the project's NAME"),
                 (("--remove-target", "demo", "--name", "shop", "other"), 64, "differ"),
-                (("--remove-target", "test", "shop"), 64, "test is not a deploy environment"),
+                (("--remove-target", "test", "shop"), 65, "test has no target of its own"),
+                (("--remove-target", "local", "shop"), 64, "local is not a deploy environment"),
                 (("--remove-target", "DEMO", "shop"), 64, "ENV is stage, prod or an extra environment")):
             for check in (("--check",), ()):
                 with self.subTest(arguments=arguments, check=check):

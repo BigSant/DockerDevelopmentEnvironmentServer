@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import quote
 import getpass
 import hashlib
+import html
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.machinery
@@ -2130,15 +2131,57 @@ class WebUiTest(Worker):
         self.assertIn("written by root only", body)
         self.assertIn("settings-set TEST_BUILD_CACHE_GB=20 (asked)", self.log.read_text())
 
-    def test_a_tests_only_project_is_added_without_a_target(self):
-        status, _, body = self.request("GET", "/projects/new")
-        self.assertIn('name="tests_only"', body)
-        status, _, body = self.preview("add-project", env_repo="git@bitbucket.org:ws/shop.git", tests_only="yes", target_all="local")
-        self.assertEqual(status, 400)
-        self.assertIn("Tests only", body)
-        status, _, body = self.preview("add-project", env_repo="git@bitbucket.org:ws/shop.git", tests_only="yes")
+    def test_the_tests_pages_say_where_a_session_runs_and_check_the_test_server(self):
+        self.testenv_fixture()
+        directory = self.tree.root / "test-sessions/alpha_shop"
+        directory.mkdir(parents=True)
+        (directory / "session.json").write_text(json.dumps({
+            "id": "ts-0123456789ab", "project": "alpha_shop", "status": "ready", "db": "dataset:dev", "created_at": 1700000000,
+            "expires_at": 4102444800, "host": "vm.example", "remote": {"ssh": "tests@vm.example", "path": "/srv/tests", "host": "vm.example"},
+            "host_problem": "the remote test host vm.example cannot be reached <b>x</b>"}))
+        status, _, body = self.request("GET", "/testenv/project/alpha_shop")
         self.assertEqual(status, 200, body)
-        self.assertIn("--tests-only", body)
+        self.assertIn("vm.example", body)
+        self.assertIn("cannot be reached &lt;b&gt;x&lt;/b&gt;", body)
+        self.assertIn('href="/testenv/project/alpha_shop/check"', body)
+        watcher, _ = self.user_with("watcher", testenv="view")
+        self.assertEqual(self.request("GET", "/testenv/project/alpha_shop/check", login=watcher)[0], 403)
+        status, _, body = self.request("GET", "/testenv/project/alpha_shop/check")
+        self.assertEqual(status, 200, body)
+        self.assertIn("this host", body, "no target.test.env: this host (TEST_TARGET_DEFAULT=local)")
+        self.assert_board_cells_labelled(body)
+
+    def test_a_project_gets_a_test_target_from_the_forms(self):
+        status, _, body = self.request("GET", "/projects/new")
+        self.assertIn('name="target_test"', body)
+        self.assertNotIn('name="tests_only"', body, "the test target replaces the old checkbox")
+        for given in ("files:local:/srv/x", "local:/srv/x", "ssh://u@h/../x"):
+            with self.subTest(given=given):
+                status, _, body = self.preview("add-project", env_repo="git@bitbucket.org:ws/shop.git", target_test=given)
+                self.assertEqual(status, 400)
+                self.assertIn("Invalid test target", body)
+        status, _, body = self.preview("add-project", env_repo="git@bitbucket.org:ws/shop.git",
+                                       target_test="ssh://tests@vm.example/srv/tests")
+        self.assertEqual(status, 200, body)
+        self.assertIn("--target test=ssh://tests@vm.example/srv/tests", html.unescape(body))
+        status, _, body = self.request("GET", "/project/alpha_shop")
+        self.assertIn("Set the test target", body)
+        self.assertIn("not set: TEST_TARGET_DEFAULT", body)
+        status, _, body = self.preview("project-target", project="alpha_shop", environment="test", operation="set",
+                                       target="ssh://tests@vm.example/srv/tests")
+        self.assertEqual(status, 200, body)
+        self.assertIn("--target test=ssh://tests@vm.example/srv/tests alpha_shop", html.unescape(body))
+        self.assertEqual(self.preview("project-target", project="alpha_shop", environment="test", operation="remove")[0], 400,
+                         "no test target to remove")
+        (self.tree.projects / "alpha_shop/target.test.env").write_text("DEPLOY_CONTEXT=setup-alpha_shop-test\n"
+                                                                     "DEPLOY_SSH=tests@vm.example\nDEPLOY_PATH=/srv/tests\n")
+        status, _, body = self.request("GET", "/project/alpha_shop?fresh=1")
+        self.assertIn("ssh://tests@vm.example/srv/tests", body)
+        self.assertIn("Remove the test target", body)
+        self.assertNotIn("Deploy to test", body, "a test target is never a deploy")
+        status, _, body = self.preview("project-target", project="alpha_shop", environment="test", operation="remove")
+        self.assertEqual(status, 200, body)
+        self.assertIn("--remove-target test --name alpha_shop", html.unescape(body))
 
     def test_only_the_loopback_address_and_complete_settings_are_accepted(self):
         def run(*arguments, **settings):
@@ -2882,7 +2925,9 @@ class WebUiTest(Worker):
                  ("add-project", {"env_repo": "git@bitbucket.org:ws/shop.git", "code_repo": "git@bitbucket.org:ws/code.git",
                                   "monorepo": "yes"}, "leave &quot;Code repo URL&quot; empty"),
                  ("project-target", {"project": "missing", "environment": "prod", "target": "local"}, "There is no project"),
-                 ("project-target", {"project": "alpha_shop", "environment": "test", "target": "local"}, "&quot;Environment&quot;"),
+                 ("project-target", {"project": "alpha_shop", "environment": "test", "target": "files:local:/srv/x"},
+                  "Invalid test target"),
+                 ("project-target", {"project": "alpha_shop", "environment": "local", "target": "local"}, "&quot;Environment&quot;"),
                  ("project-target", {"project": "alpha_shop", "environment": "Dev", "target": "local"}, "&quot;Environment&quot;"),
                  ("project-target", {"project": "alpha_shop", "environment": "prod", "target": "ftp://h/p"}, "Invalid target"),
                  ("project-target", {"project": "alpha_shop", "environment": "prod", "target": "prod=local"}, "Invalid target"),

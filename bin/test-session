@@ -53,6 +53,7 @@ import pwd
 import re
 import secrets
 import shlex
+import socket
 import shutil
 import signal
 import stat
@@ -184,6 +185,10 @@ def config_text():
 SETTING_TEXTS = {
     'TEST_HOST_ROLE': 'dedicated: this host runs test sessions only (refused while it has a deploy runner or a deploy target).',
     'TEST_SESSIONS_SHARE_PRODUCTION_HOST': 'accept-risk: sessions share this production host (its disk, daemon and kernel).',
+    'TEST_TARGET_DEFAULT': 'local: a project without a test target (target.test.env) runs its sessions on this host; '
+                           'none: it gets none (409 no_test_target) until one is registered.',
+    'TEST_SHARED_HOSTS': 'Remote test hosts (space-separated) that are also a deploy target of a project here, or this host: '
+                         'sessions run there anyway, the operator accepting the risk for each named host.',
     'TEST_WORK_DIRECTORY': 'Where sessions, clones and runs live (an absolute path; default the server root). A filesystem '
                            'of its own bounds their disk.',
     'TEST_DOCKER_HOST': 'Another Docker daemon for every session (unix:///…, tcp://HOST:PORT or ssh://[USER@]HOST[:PORT]).',
@@ -225,6 +230,11 @@ def setting_problem(key, text):
         return None if re.fullmatch(r'[0-9]{1,9}', text) else 'a whole number (0–999999999)'
     if key == 'TEST_HOST_ROLE':
         return None if text == 'dedicated' else 'dedicated (or empty)'
+    if key == 'TEST_TARGET_DEFAULT':
+        return None if text in ('local', 'none') else 'local or none'
+    if key == 'TEST_SHARED_HOSTS':
+        return None if re.fullmatch(r'[a-z0-9.:-]{1,253}(?: [a-z0-9.:-]{1,253}){0,49}', text) else \
+            'host names in lower case, separated by spaces'
     if key == 'TEST_SESSIONS_SHARE_PRODUCTION_HOST':
         return None if text == 'accept-risk' else 'accept-risk (or empty)'
     if key == 'TEST_WORK_DIRECTORY':
@@ -795,7 +805,202 @@ def child_environment():
     host = docker_host()
     if host:
         environment['DOCKER_HOST'] = host
+    if HOST.get('ssh'):  # a session on a remote test target: its Docker is that host's, over SSH
+        environment['DOCKER_HOST'] = f'ssh://{HOST["ssh"]}'
     return environment
+
+
+# --- Remote test targets ---------------------------------------------------------------------------
+# HOST: the remote test target of the session this process works for ({'ssh': USER@HOST, 'path': /ABSOLUTE, 'host':
+# HOST}); empty: this host. A worker sets it for its whole life; reconcile and a cancel for one session (on_host).
+HOST = {}
+SSH_OPTIONS = ('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=4')
+REMOTE_PATH = re.compile(r'/[A-Za-z0-9._/-]{1,200}')
+REMOTE_SSH = re.compile(r'(?:[a-z_][a-z0-9_.-]{0,31}@)?([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)')
+# make's PATH on the remote (SETUP_SERVER_REMOTE_PATH: the tests' fake make; sudo and the units never pass it).
+REMOTE_PATHS = os.environ.get('SETUP_SERVER_REMOTE_PATH') or '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+
+
+@contextlib.contextmanager
+def on_host(remote):
+    previous = dict(HOST)
+    HOST.clear()
+    HOST.update(remote or {})
+    try:
+        yield
+    finally:
+        HOST.clear()
+        HOST.update(previous)
+
+
+def ssh_command(script, tty=False):
+    """ssh to the current remote test target with script for its shell (every value in it quoted by the caller)."""
+    return ['ssh', *SSH_OPTIONS, *(['-tt'] if tty else []), HOST['ssh'], script]
+
+
+def ssh_answer(script, timeout=60):
+    """(exit code, output) of script on the remote test target; 255 when it cannot be reached."""
+    try:
+        result = subprocess.run(ssh_command(script), capture_output=True, text=True, timeout=timeout, env=child_environment())
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return 255, str(error)
+    return result.returncode, result.stdout if result.returncode == 0 else (result.stderr or result.stdout)
+
+
+def remote_of(local):
+    """Where a path below the sessions' directory is on the remote test target (PATH/test-sessions/…)."""
+    return f'{HOST["path"]}/test-sessions/{Path(local).relative_to(SESSIONS)}'
+
+
+def rsync(log, source, destination, *options):
+    return run_logged(log, ['rsync', '-a', '--no-links', '-e', 'ssh ' + ' '.join(SSH_OPTIONS), *options, source, destination],
+                      env=child_environment(), timeout=1800)
+
+
+def sync_setup(log):
+    """setup's checkout of this host, as it is, to PATH/setup on the remote test target (the version require_setup
+    checked here is the one that runs there)."""
+    if ssh_answer(f'mkdir -p -- {shlex.quote(HOST["path"] + "/setup")}')[0]:
+        raise RuntimeError(f'the remote test host {HOST["host"]} cannot be reached (ssh {HOST["ssh"]})')
+    if rsync(log, f'{os.path.realpath(ROOT / "setup")}/', f'{HOST["ssh"]}:{HOST["path"]}/setup/', '--delete'):
+        raise RuntimeError(f'setup could not be copied to {HOST["host"]}')
+
+
+def sync_up(log, app, send=()):
+    """The session's trusted tree and data directories (never their .generated: that is the remote's own) to the remote
+    test target, then any send paths (relative to app) below .generated. False when it failed."""
+    session = SESSIONS / Path(app).relative_to(SESSIONS).parts[0]
+    parts = [part for part in ('repo', 'content') if (session / part).is_dir()]
+    if ssh_answer('mkdir -p -- ' + ' '.join(shlex.quote(remote_of(session / part)) for part in parts))[0]:
+        say(log, f'the remote test host {HOST["host"]} cannot be reached')
+        return False
+    for part in parts:
+        if rsync(log, f'{session / part}/', f'{HOST["ssh"]}:{remote_of(session / part)}/', '--delete', '--exclude=.generated/',
+                 '--exclude=/.code.git/'):
+            return False
+    for relative in send:
+        local = Path(app) / relative
+        if ssh_answer(f'mkdir -p -- {shlex.quote(remote_of(local))}')[0] or \
+                rsync(log, f'{local}/', f'{HOST["ssh"]}:{remote_of(local)}/', '--delete'):
+            return False
+    return True
+
+
+def sync_down(log, app, fetch):
+    """What the remote wrote that this host reads (fetch: paths relative to app; a directory ends with /), symlinks left
+    out. False when it failed."""
+    ok = True
+    for relative in fetch:
+        local = Path(app) / relative.rstrip('/')
+        if relative.endswith('/'):
+            local.mkdir(parents=True, exist_ok=True)
+            code = rsync(log, f'{HOST["ssh"]}:{remote_of(local)}/', f'{local}/', '--delete')
+        else:
+            local.parent.mkdir(parents=True, exist_ok=True)
+            code = rsync(log, f'{HOST["ssh"]}:{remote_of(local)}', str(local))
+        ok = ok and code == 0
+    return ok
+
+
+def remote_clear(app, relative):
+    """Empty a directory below .generated on the remote test target (a run's results), as clear_directory does here."""
+    target = shlex.quote(remote_of(Path(app) / relative))
+    return ssh_answer(f'mkdir -p -- {target} && find {target} -mindepth 1 -delete')[0] == 0
+
+
+def remote_make_script(app, target, values):
+    remote = remote_of(app)
+    return (f'cd {shlex.quote(remote)} && exec env -i PATH={REMOTE_PATHS} HOME="$HOME" LANG=C.UTF-8 GIT_TERMINAL_PROMPT=0 '
+            f'SETUP_DIRECTORY={shlex.quote(HOST["path"] + "/setup")} make --no-print-directory '
+            + ' '.join(shlex.quote(item) for item in [target, *values]))
+
+
+def test_target(root):
+    """Where a project's test sessions run: {} (this host) or {'ssh', 'path', 'host'} from its target.test.env
+    (bin/add-project --target test=…). Without one: TEST_TARGET_DEFAULT (local; none: 409 no_test_target)."""
+    path = root / 'target.test.env'
+    if path.is_symlink() or not path.is_file():
+        if (env_value_of(config_text(), 'TEST_TARGET_DEFAULT') or 'local') == 'none':
+            raise Refusal(409, f'{root.name} has no test target: register one (bin/add-project --target test=local or '
+                               'test=ssh://USER@HOST/PATH; the project page in the UI)', 'no_test_target')
+        return {}
+    text = path.read_text(errors='replace')
+    ssh, where = env_value_of(text, 'DEPLOY_SSH') or '', env_value_of(text, 'DEPLOY_PATH') or ''
+    if not ssh:
+        return {}
+    match = REMOTE_SSH.fullmatch(ssh)
+    if not match or not REMOTE_PATH.fullmatch(where) or '..' in where.split('/'):
+        raise Refusal(503, f'{path}: DEPLOY_SSH and DEPLOY_PATH are not USER@HOST and an absolute path', 'project_unconfigured')
+    return {'ssh': ssh, 'path': where.rstrip('/'), 'host': match[1].lower()}
+
+
+def deploy_hosts():
+    """{host: [project environment, …]} of every deploy target registered here (target.env, target.<env>.env; never
+    target.test.env): a remote host, or "this host" for a local one."""
+    found = {}
+    with contextlib.suppress(OSError):
+        for project in sorted(PROJECTS.iterdir()):
+            for path in sorted(project.glob('target*.env')):
+                match = re.fullmatch(r'target(?:\.([a-z0-9]+))?\.env', path.name)
+                if not match or match[1] == 'test' or path.is_symlink():
+                    continue
+                ssh = env_value_of(path.read_text(errors='replace'), 'DEPLOY_SSH') or ''
+                host = (REMOTE_SSH.fullmatch(ssh)[1].lower() if REMOTE_SSH.fullmatch(ssh) else ssh) if ssh else 'this host'
+                found.setdefault(host, []).append(f'{project.name} {match[1] or "stage/prod"}')
+    return found
+
+
+def remote_separation(remote):
+    """503 host_unconfigured when the remote test target is also a deploy target of a project registered here (or this
+    host itself), unless TEST_SHARED_HOSTS names it: the operator's acceptance for that host."""
+    host = remote['host']
+    accepted = (env_value_of(config_text(), 'TEST_SHARED_HOSTS') or '').lower().split()
+    if host in ('localhost', '127.0.0.1', '::1') or host == socket.gethostname().lower():
+        if host not in accepted:
+            raise Refusal(503, f'the test target {host} is this host: use --target test=local, or accept it with '
+                               f'TEST_SHARED_HOSTS={host}', 'host_unconfigured')
+        return
+    users = deploy_hosts().get(host)
+    if users and host not in accepted:
+        raise Refusal(503, f'the test host {host} is also a deploy target ({", ".join(users[:5])}): test sessions run '
+                           f'client code there; accept it with TEST_SHARED_HOSTS={host} (Test settings)', 'host_unconfigured')
+
+
+def check_host(project):
+    """What a project's test target needs, checked now: reachable, Docker 28.2+, rsync, make, python3, git, its
+    directory writable, not a deploy target (or accepted), its memory and disk."""
+    root = build_root(project)
+    remote = test_target(root)
+    checks = []
+    if not remote:
+        return {'project': project, 'host': 'local', 'checks': [{'name': 'target', 'ok': True,
+                                                                  'detail': 'this host (bin/test-session runs here)'}]}
+    with on_host(remote):
+        code, answer = ssh_answer(f'docker version --format "{{{{.Server.Version}}}}" 2>/dev/null || echo no-docker; '
+                                  f'for tool in rsync make python3 git; do command -v $tool >/dev/null || printf "%s " $tool; '
+                                  f'done; echo; mkdir -p -- {shlex.quote(remote["path"])} && test -w {shlex.quote(remote["path"])} '
+                                  '&& echo writable || echo not-writable')
+        checks.append({'name': 'ssh', 'ok': code == 0, 'detail': f'ssh {remote["ssh"]}' + ('' if code == 0 else f': {answer.strip()[-200:]}')})
+        if code == 0:
+            lines = (answer.splitlines() + ['', '', ''])[:3]
+            version = re.match(r'(\d+)\.(\d+)', lines[0])
+            checks.append({'name': 'docker', 'ok': bool(version) and (int(version[1]), int(version[2])) >= GATEWAY_ISOLATION,
+                           'detail': f'Docker {lines[0].strip()} (28.2+ isolates a network\'s gateway)'})
+            checks.append({'name': 'tools', 'ok': not lines[1].strip(),
+                           'detail': f'missing: {lines[1].strip()}' if lines[1].strip() else 'rsync, make, python3, git'})
+            checks.append({'name': 'directory', 'ok': lines[2].strip() == 'writable', 'detail': remote['path']})
+            for name, measure in (('memory', available_mb), ('disk', free_disk_mb)):
+                try:
+                    checks.append({'name': name, 'ok': True, 'detail': f'{measure()} MB free'})
+                except Refusal as refusal:
+                    checks.append({'name': name, 'ok': False, 'detail': refusal.answer['error']})
+        try:
+            remote_separation(remote)
+            checks.append({'name': 'separation', 'ok': True, 'detail': 'not a deploy target of a project here (or accepted)'})
+        except Refusal as refusal:
+            checks.append({'name': 'separation', 'ok': False, 'detail': refusal.answer['error']})
+    return {'project': project, 'host': remote['host'], 'ssh': remote['ssh'], 'path': remote['path'], 'checks': checks,
+            'ok': all(item['ok'] for item in checks)}
 
 
 # Every git over a project's repositories: no hooks, no fsmonitor, no system or global configuration.
@@ -818,10 +1023,25 @@ def git(directory, *arguments, check=True, raw=False, git_dir=None):
         result.stdout.decode(errors='replace').strip()
 
 
-def make(log, directory, target, *arguments, timeout=3600, run=None, quota=None, record=None):
-    """make TARGET VAR=value ...: a value's $ is doubled, so make passes it as written."""
-    return run_logged(log, ['make', '--no-print-directory', target, *[item.replace('$', '$$') for item in arguments]],
-                      cwd=directory, env=child_environment(), timeout=timeout, run=run, quota=quota, record=record)
+def make(log, directory, target, *arguments, timeout=3600, run=None, quota=None, record=None, fetch=('env/',), send=()):
+    """make TARGET VAR=value ...: a value's $ is doubled, so make passes it as written. On a remote test target the
+    session's tree goes there first (sync_up, then send), make runs there over SSH (a pseudo-terminal: a stopped ssh
+    ends it there too), and what this host reads comes back (fetch); a run's disk quota is checked once its results
+    are back."""
+    values = [item.replace('$', '$$') for item in arguments]
+    if not HOST.get('ssh'):
+        return run_logged(log, ['make', '--no-print-directory', target, *values],
+                          cwd=directory, env=child_environment(), timeout=timeout, run=run, quota=quota, record=record)
+    if not sync_up(log, directory, send):
+        return 1
+    code = run_logged(log, ssh_command(remote_make_script(directory, target, values), tty=True), env=child_environment(),
+                      timeout=timeout, run=run, record=record)
+    if code in (124, 130):
+        return code
+    fetched = sync_down(log, directory, fetch)
+    if quota and tree_size(quota[0]) > quota[1]:
+        return 125
+    return code if code or fetched else 1
 
 
 def require_setup():
@@ -1335,11 +1555,18 @@ def apply_patch(specs, text, directory):
 
 # --- Gates -----------------------------------------------------------------------------------------
 def available_mb():
-    """MemAvailable in MB; a 503 when it cannot be read (the gates fail closed)."""
-    try:
-        text = (PROC / 'meminfo').read_text()
-    except OSError:
-        text = ''
+    """MemAvailable in MB (on the remote test target: read there); a 503 when it cannot be read (the gates fail closed)."""
+    if HOST.get('ssh'):
+        code, text = ssh_answer('cat /proc/meminfo')
+        text = text if code == 0 else ''
+        if not text:
+            raise Refusal(503, f'the remote test host {HOST["host"]} cannot be reached: the memory gate cannot be checked',
+                          'gate_unknown')
+    else:
+        try:
+            text = (PROC / 'meminfo').read_text()
+        except OSError:
+            text = ''
     match = re.search(r'^MemAvailable:\s+(\d+) kB', text, re.M)
     if not match:
         raise Refusal(503, f'{PROC / "meminfo"} has no MemAvailable: the memory gate cannot be checked', 'gate_unknown')
@@ -1358,6 +1585,15 @@ def docker_root():
 def free_disk_mb():
     """The least free space (MB) of the sessions' and runs' tree and Docker's data root (images, containers, volumes;
     with TEST_DOCKER_HOST another machine's, which that machine bounds itself)."""
+    if HOST.get('ssh'):  # the remote test target: its directory and its Docker's data root, measured there
+        where = shlex.quote(HOST['path'])
+        code, text = ssh_answer(f'df -Pm {where} "$(docker info --format "{{{{.DockerRootDir}}}}")" | tail -n +2')
+        values = [int(line.split()[3]) for line in text.splitlines() if len(line.split()) > 3 and line.split()[3].isdigit()] \
+            if code == 0 else []
+        if not values:
+            why = 'cannot be reached' if code == 255 else 'gave no free space'
+            raise Refusal(503, f'the remote test host {HOST["host"]} {why}: the disk gate cannot be checked', 'gate_unknown')
+        return min(values)
     free = []
     targets = [WORK if WORK.exists() else WORK.parent]
     if not docker_host():
@@ -1458,7 +1694,8 @@ def public_session(data):
                                             'tests_commit', 'tests_source', 'shop_ref', 'shop_ref_used', 'shop_commit',
                                             'shop_source',
                                             'shop_dropped', 'step', 'error', 'created_by', 'active_run', 'domain',
-                                            'client_run_id', 'memory_mb', 'playwright_memory_mb')}
+                                            'client_run_id', 'memory_mb', 'playwright_memory_mb', 'host_problem')}
+    shown['host'] = data.get('host') or 'local'
     shown.update(created_at=iso(data.get('created_at')), expires_at=iso(data.get('expires_at')),
                  ready_at=iso(data.get('ready_at')), ended_at=iso(data.get('ended_at')),
                  max_expires_at=iso(data.get('created_at', 0) + settings()['TEST_SESSION_MAX_MINUTES'] * 60),
@@ -1543,7 +1780,8 @@ def deploy_signals():
                 found.append(f'a deploy runner in {runner}')
     with contextlib.suppress(OSError):
         for project in sorted(PROJECTS.iterdir()):
-            targets = sorted(path.name for path in project.glob('target*.env') if re.fullmatch(r'target(\.[a-z0-9]+)?\.env', path.name))
+            targets = sorted(path.name for path in project.glob('target*.env') if re.fullmatch(r'target(\.[a-z0-9]+)?\.env', path.name)
+                             and path.name != 'target.test.env')  # where test sessions run is no deploy
             if targets:
                 found.append(f'{project.name} has a deploy target ({", ".join(targets)})')
     return found
@@ -1588,9 +1826,14 @@ def create(options):
     if not 1 <= ttl <= limits['TEST_SESSION_MAX_MINUTES']:
         raise Refusal(400, f'ttl_minutes: 1–{limits["TEST_SESSION_MAX_MINUTES"]}')
     docker_directory(root)
-    host_separation()
+    remote = test_target(root)
+    if remote:
+        remote_separation(remote)
+    else:
+        host_separation()
     require_setup()
-    require_engine()
+    with on_host(remote):
+        require_engine()
     # The host-side tree: env_ref itself when trusted, else the deploy branch's tip with env_ref's specs on it.
     commit, branch = trusted_commit(root, options.env_ref) if options.env_ref else (None, None)
     trusted_ref = bool(commit)
@@ -1609,7 +1852,9 @@ def create(options):
                           'session_exists', session=existing['id'])
         if deploy_running(root):
             raise Refusal(409, f'a deploy of {options.project} is running; try again when it has finished', 'deploy_locked')
-        session_gates(limits, sum(1 for item in sessions() if item.get('status') == 'creating'))
+        with on_host(remote):  # the gates measure the host the session runs on
+            session_gates(limits, sum(1 for item in sessions() if item.get('status') == 'creating'
+                                      and (item.get('remote') or {}).get('host') == remote.get('host')))
         directory = session_dir(options.project)
         if not archive_session(options.project):
             raise Refusal(503, f'the previous session of {options.project} is still being removed', 'cleanup_pending')
@@ -1621,7 +1866,9 @@ def create(options):
                 'tests_commit': commit if (trusted_ref or not options.env_ref) else None,
                 'shop_ref': options.shop_ref, 'created_at': moment, 'expires_at': moment + ttl * 60,
                 'created_by': options.by, 'step': 'queued', 'client_run_id': client, 'format': SESSION_FORMAT,
-                'memory_mb': session_memory_mb(limits), 'playwright_memory_mb': limits['TEST_RUN_MEMORY_MB']}
+                'memory_mb': session_memory_mb(limits), 'playwright_memory_mb': limits['TEST_RUN_MEMORY_MB'],
+                # Where it runs, fixed at its creation (a later change of the test target moves the next session).
+                'host': remote.get('host') or 'local', 'remote': remote or None}
         write_json(directory / 'session.json', data)
         data['worker'] = identity(detach('create-worker', f'--id={data["id"]}'))
         write_json(directory / 'session.json', data)
@@ -1792,6 +2039,7 @@ def create_worker(identifier):
     if not update_session(project, identifier, ('creating',), worker=identity(os.getpid())):
         return
     RECORDER['record'] = session_recorder(project, identifier)
+    HOST.update(data.get('remote') or {})  # its whole life on the host it was created for
     limits = settings()
     root = build_root(project)
     tree, content = directory / 'repo', directory / 'content'
@@ -1815,10 +2063,14 @@ def create_worker(identifier):
             real_directory_below(content, part)
         advance('env', base_name=name, compose_project=f'{session_name(data)}-test', git_dirs=git_dirs,
                 clone=str(clone_dir.relative_to(directory)), spec_prefix=in_repo(root, 'app'))
-        write_local_env(app, project, limits, content, data)
-        write_private(app / 'env/test.env', session_env(limits, content, data))
+        # The data directories as make sees them: here, or their copies on the remote test target.
+        place = Path(remote_of(content)) if HOST.get('ssh') else content
+        write_local_env(app, project, limits, place, data)
+        write_private(app / 'env/test.env', session_env(limits, place, data))
         # The images are built from the trusted tree alone, before anything of the caller's is written anywhere.
         advance('build')
+        if HOST.get('ssh'):
+            sync_setup(log)
         if make(log, app, 'build'):
             raise RuntimeError('make build failed (see the session log)')
         step = 'specs'
@@ -1835,7 +2087,7 @@ def create_worker(identifier):
         shop, dropped, shop_source = shop_code(root, clone_dir, data.get('shop_ref'), content, log, git_dirs, data['env_commit'])
         advance('test-init', shop_commit=shop, shop_dropped=dropped or None, shop_source=shop_source,
                 shop_ref_used=data.get('shop_ref') or default_shop_ref(root, data))
-        if make(log, app, 'test-init'):
+        if make(log, app, 'test-init', fetch=('env/', '.generated/test/session-budget.json')):
             raise RuntimeError('make test-init failed (see the session log)')
         # The session's domain as soon as test-init wrote it into env/test.env (a failure after it still says it).
         advance('test-init', domain=env_value(app / 'env/test.env', 'DOMAIN'))
@@ -1926,7 +2178,33 @@ def stop_worker(recorded):
     return not alive(recorded)
 
 
+TEARDOWN_PROBLEM = {}  # why the last teardown is not complete, when it is something the operator must know
+
+
 def teardown(data, log):
+    """teardown_here on the session's host (its remote test target, or this host)."""
+    TEARDOWN_PROBLEM.clear()
+    remote = data.get('remote') or (read_json(session_dir(data['project']) / 'session.json') or {}).get('remote')
+    with on_host(remote):
+        if remote and ssh_answer('true', timeout=30)[0]:
+            TEARDOWN_PROBLEM['text'] = (f'the remote test host {remote["host"]} cannot be reached: its containers, images '
+                                        'and copies are still there; reconcile tries again every minute')
+            say(log, TEARDOWN_PROBLEM['text'])
+            return False
+        if not teardown_here(data, log):
+            return False
+        if remote:
+            # The session's copy there (its clone, data directories, ENV=test's copy and data), then this host's.
+            target = shlex.quote(f'{remote["path"]}/test-sessions/{data["project"]}')
+            code, answer = ssh_answer(f'rm -rf -- {target} && test ! -e {target}', timeout=600)
+            if code:
+                TEARDOWN_PROBLEM['text'] = f'{remote["host"]}: {target} could not be removed ({answer.strip()[-200:]})'
+                say(log, TEARDOWN_PROBLEM['text'])
+                return False
+        return True
+
+
+def teardown_here(data, log):
     """Stop a session's run, its worker and its commands, remove its containers (its own, checked by label), networks,
     volumes and images, delete its tree. True only when all of that is confirmed gone (else a retry runs it again)."""
     directory = session_dir(data['project'])
@@ -2051,12 +2329,13 @@ def destroy_worker(identifier):
             try_update_session(data['project'], identifier, ('destroying',), status=final,
                                step=data.get('step') if final == 'failed' else None,  # a failure keeps where it failed
                                worker=None, command=None, ended_at=now(), active_run=None, cleanup=None)
-            # After the session has ended: a long prune never holds the project's next session back.
-            bound_build_cache(log)
+            # After the session has ended: a long prune never holds the project's next session back (on its host).
+            with on_host(data.get('remote')):
+                bound_build_cache(log)
         else:
             try_update_session(data['project'], identifier, ('destroying',), worker=None,
                                attempts=int(data.get('attempts') or 0) + 1,
-                               cleanup='the teardown is not complete; reconcile tries again')
+                               cleanup=TEARDOWN_PROBLEM.get('text') or 'the teardown is not complete; reconcile tries again')
 
 
 def extend(identifier, minutes):
@@ -2203,6 +2482,7 @@ def public_run(data, full=True):
                                             'files', 'deploy_check', 'stage_write_safe', 'patch_sha256', 'patch_files', 'oom',
                                             'client_run_id', 'step', 'error', 'errors', 'summary', 'tests', 'artifacts',
                                             'created_by', 'roles', 'path', 'snapshot')}
+    shown['host'] = data.get('host') or 'local'
     executed = data.get('executed')
     if executed is None and data.get('status') in TERMINAL:
         executed = data.get('status') in ('passed', 'failed', 'done')
@@ -2445,7 +2725,11 @@ def start_run(request, by, manage, states, kind='run'):
         data['session'] = session['id']
         data['url'] = f'https://{session["domain"]}' if session.get('domain') else None
         data.update(env_ref=session.get('env_ref'), env_commit=session.get('env_commit'),
-                    tests_commit=session.get('tests_commit'), shop_commit=session.get('shop_commit'))
+                    tests_commit=session.get('tests_commit'), shop_commit=session.get('shop_commit'),
+                    host=session.get('host') or 'local', remote=session.get('remote'))
+        if session.get('remote') and states:
+            raise Refusal(400, 'storage_states are not supported on a remote test target (Vault\'s handoff is on this '
+                               'host); run without them, or against stage/live', 'storage_state_unsupported')
     else:
         if request.get('session'):
             raise Refusal(400, 'session goes with target test only')
@@ -2459,7 +2743,8 @@ def start_run(request, by, manage, states, kind='run'):
         environment = TARGETS[target]
         data.update(environment=environment, url=environment_url(root, environment, commit), env_ref=ref or branch,
                     env_commit=commit, tests_commit=commit)
-    run_gates(limits)
+    with on_host(data.get('remote')):  # a run's memory and disk: where its Playwright container runs
+        run_gates(limits)
     if kind == 'snapshot' and target != 'test' and not playwright_image():
         raise Refusal(503, 'no Playwright image on this host yet: a session or a stage/live run builds it', 'gate_unknown')
     identifier = ('run-' if kind == 'run' else 'snap-') + secrets.token_hex(6)
@@ -2601,9 +2886,12 @@ def run_worker(identifier):
         advance(step)
         if data['target'] == 'test':
             session = usable_session(data['session'], data['project'], end_old=False)
+            HOST.update(session.get('remote') or {})  # the session's host: its make, Docker and results are there
             app = session_app(session)
             results = app / '.generated/test/data/playwright'
             clear_directory(results)
+            if HOST.get('ssh') and not remote_clear(app, '.generated/test/data/playwright'):
+                raise RuntimeError(f'the remote test host {HOST["host"]} cannot be reached')
             step = 'specs'
             advance(step)
             specs = session_specs(session, log)
@@ -2618,7 +2906,7 @@ def run_worker(identifier):
             clear_directory(results)
         step = 'e2e-install'
         advance(step)
-        if make(log, app, 'e2e-install', f'container={identifier}', timeout=900, run=identifier):
+        if make(log, app, 'e2e-install', f'container={identifier}', timeout=900, run=identifier, fetch=()):
             raise RuntimeError('make e2e-install failed')
         step = 'e2e'
         advance(step)
@@ -2638,7 +2926,8 @@ def run_worker(identifier):
         with oom_watch(identifier, directory) as killed:
             code = make(log, app, 'e2e', *arguments, timeout=limits['TEST_RUN_TIMEOUT_MINUTES'] * 60, run=identifier,
                         quota=(results, limits['TEST_RUN_DISK_MB'] * 1024 * 1024),
-                        record=lambda recorded: recorded and update_run(identifier, suite_started=True))
+                        record=lambda recorded: recorded and update_run(identifier, suite_started=True),
+                        fetch=('.generated/test/data/playwright/',))
         if code == 130:
             raise Cancelled()
         outcome = outcome_of(code, results, directory, limits, launched=True)
@@ -2707,6 +2996,11 @@ def session_specs(session, log):
 
 
 def finish_run(identifier):
+    with on_host((read_json(run_dir(identifier) / 'run.json') or {}).get('remote')):
+        return finish_run_here(identifier)
+
+
+def finish_run_here(identifier):
     """What a run leaves when it has ended: its container, its storage states, a stage/live run's results directory
     (traces, the HTML report: its artifacts are copied), and its slot. A run still being cancelled keeps the slot."""
     data = read_json(run_dir(identifier) / 'run.json') or {}
@@ -2889,6 +3183,11 @@ def copy_attachment(results_fd, output_fd, attachment, index, budget):
 
 
 def cancel_run(identifier, why, by=None, final='cancelled'):
+    with on_host((read_json(run_dir(identifier) / 'run.json') or {}).get('remote')):  # its container is on its host
+        return cancel_run_here(identifier, why, by, final)
+
+
+def cancel_run_here(identifier, why, by=None, final='cancelled'):
     """Stop a queued or running run. Status cancelling first (under the lock: a run that has just finished keeps its
     outcome; the slot stays the run's), then the worker is asked to stop its command (it looks every 2 s) and, if it
     has not within STOP_GRACE + 15 s, killed, the record read again and the command it recorded last stopped, its
@@ -3054,9 +3353,12 @@ def snapshot_worker(identifier):
     try:
         if data['target'] == 'test':
             session = usable_session(data['session'], data['project'], end_old=False)
+            HOST.update(session.get('remote') or {})
             app = session_app(session)
             results = app / '.generated/test/data/playwright'
             clear_directory(results)  # nothing a spec left there (a node_modules) is found by the script
+            if HOST.get('ssh') and not remote_clear(app, '.generated/test/data/playwright'):
+                raise RuntimeError(f'the remote test host {HOST["host"]} cannot be reached')
             work = results / f'ops-{identifier}'
             inside = f'/e2e/data/ops-{identifier}'
         else:
@@ -3070,7 +3372,8 @@ def snapshot_worker(identifier):
         if data['target'] == 'test':
             command = shlex.join(['node', f'{inside}/snapshot.cjs', data['path'], inside, str(DOM_LIMIT)])
             code = make(log, app, 'e2e', f'cmd={command}', f'container={identifier}', timeout=limits['TEST_SNAPSHOT_TIMEOUT'],
-                        run=identifier, quota=(results, limits['TEST_RUN_DISK_MB'] * 1024 * 1024))
+                        run=identifier, quota=(results, limits['TEST_RUN_DISK_MB'] * 1024 * 1024),
+                        send=('.generated/test/data/playwright',), fetch=('.generated/test/data/playwright/',))
         else:
             code = external_snapshot(data, work, log, limits)
         if code == 130:
@@ -3170,6 +3473,26 @@ def reconcile():
 
 
 def reconcile_session(data, limits, floor):
+    """One session on its own host: a remote test target's disk floor is that host's; an unreachable one is said
+    (host_problem) and never destroys a session for a floor it cannot read."""
+    remote = data.get('remote')
+    if not remote:
+        return reconcile_session_here(data, limits, floor)
+    with on_host(remote):
+        if data['status'] in ('creating', 'ready'):
+            try:
+                free = free_disk_mb()
+                floor = f'free disk {free} MB on {remote["host"]} is below TEST_DISK_FLOOR_MB' \
+                    if free < limits['TEST_DISK_FLOOR_MB'] else None
+                problem = None
+            except Refusal as refusal:
+                floor, problem = None, refusal.answer['error']
+            if problem != data.get('host_problem'):
+                try_update_session(data['project'], data['id'], ('creating', 'ready'), host_problem=problem)
+        return reconcile_session_here(data, limits, floor)
+
+
+def reconcile_session_here(data, limits, floor):
     moment, project, identifier = now(), data['project'], data['id']
     over = data['status'] in ('creating', 'ready') and (floor or session_too_large(data, limits))
     if over:
@@ -3293,7 +3616,7 @@ def prune_runs(budget):
 
 # --- Entry -----------------------------------------------------------------------------------------
 PUBLIC = ('create', 'list', 'show', 'extend', 'destroy', 'run', 'run-show', 'runs', 'artifact', 'snapshot', 'cancel',
-          'cancel-key', 'reconcile', 'run-log', 'settings', 'settings-set')
+          'cancel-key', 'reconcile', 'run-log', 'settings', 'settings-set', 'check-host')
 INTERNAL = ('create-worker', 'destroy-worker', 'run-worker')
 
 
@@ -3464,6 +3787,10 @@ def dispatch(options):
         return answer({'run': options.id, **run_log(options.id)})
     if command == 'settings':
         return answer(settings_view())
+    if command == 'check-host':
+        if not NAME.fullmatch(options.project or ''):
+            raise Refusal(400, 'project: a project name')
+        return answer(check_host(options.project))
     if command == 'settings-set':
         raise Refusal(403, 'the settings are written by root only (through the sudo rule)')
     if command == 'artifact':
