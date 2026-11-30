@@ -1256,6 +1256,63 @@ class EgressProxyTest(unittest.TestCase):
         self.assertEqual(why["denied.example.com"], "denied on this host")
         self.assertEqual(why["sub.example.com"], "not listed", "*.sub.example.com is its subdomains, never the apex")
 
+
+class FreshBuildRootTest(Base):
+    """A session's create fetches the build root first: a project nothing deploys still gets its newest commits."""
+
+    def push_master(self, path, text):
+        """A commit on origin's master that the build root has not fetched (no deploy fetches a tests-only project)."""
+        (self.work / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.work / path).write_text(text)
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-q", "-m", path)
+        git(self.work, "push", "-q", "origin", "master")
+        return git(self.work, "rev-parse", "HEAD")
+
+    def test_a_new_session_takes_the_newest_trusted_commit_without_a_deploy(self):
+        registered = git(self.project, "rev-parse", "origin/master")
+        newer = self.push_master("app/tests/playwright/new.spec.ts", "// newer\n")
+        self.assertEqual(git(self.project, "rev-parse", "origin/master"), registered, "nothing fetched it yet")
+        session = self.ts.create(self.options())[0]
+        self.assertEqual(session["env_commit"], newer)
+        self.assertEqual(git(self.project, "rev-parse", "origin/master"), newer)
+        self.assertEqual(git(self.project, "symbolic-ref", "refs/remotes/origin/HEAD"), "refs/remotes/origin/master",
+                         "--prune keeps origin/HEAD, which names the deploy branch")
+        self.assertEqual(git(self.project, "rev-parse", "HEAD"), registered, "the working tree is never touched")
+        state = self.ts.origin_state(self.project)
+        self.assertEqual((state["branch"], state["commit"]), ("master", newer))
+        self.assertRegex(state["fetched_at"], r"^\d{4}-\d\d-\d\dT")
+
+    def test_a_failed_fetch_creates_nothing_and_a_running_deploy_is_left_alone(self):
+        git(self.project, "remote", "set-url", "origin", str(self.root / "gone.git"))
+        answer = self.refused(503, self.ts.create, self.options(), reason="fetch_failed")
+        self.assertIn("git fetch of alpha failed", answer["error"])
+        self.assertFalse((self.ts.SESSIONS / "alpha/session.json").exists())
+        with patch.object(self.ts, "deploy_running", lambda root: True):
+            notes = self.ts.fetch_build_root(self.project)
+        self.assertIn("a deploy of the project is running", notes[0], "never fetched while a deploy fetches")
+
+    def test_the_shop_code_defaults_to_its_repositorys_origin_tip(self):
+        code = self.root / "work/code"
+        code.mkdir(parents=True)
+        (code / "index.php").write_text("<?php 1;")
+        git(code, "init", "-q", "-b", "master")
+        git(code, "add", "-A")
+        git(code, "commit", "-q", "-m", "registered")
+        origin = self.root / "origins/code.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(code), str(origin)], check=True)
+        subprocess.run(["git", "clone", "-q", str(origin), str(self.project / "app/public")], check=True)
+        (code / "index.php").write_text("<?php 2;")
+        git(code, "commit", "-q", "-am", "newer")
+        git(code, "push", "-q", str(origin), "master")
+        newer = git(code, "rev-parse", "HEAD")
+        self.ts.fetch_build_root(self.project)
+        self.assertEqual(self.ts.origin_state(self.project)["code"]["commit"], newer)
+        content = self.ts.SESSIONS / "alpha/content"
+        commit, _, _ = self.ts.shop_code(self.project, self.project, None, content, self.root / "log", {}, None)
+        self.assertEqual(commit, newer, "the fetched tip, not the working tree's registration commit")
+        self.assertEqual((content / "public/index.php").read_text(), "<?php 2;")
+
 class DigestTest(Base):
     """2, 14: the report and its attachments are the container's: read inside the results, bounded."""
 

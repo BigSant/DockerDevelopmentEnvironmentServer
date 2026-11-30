@@ -318,7 +318,8 @@ ACTION_SECTIONS = {'pipeline': ('overview',), 'unit': ('overview',), 'remove-pro
                    'tool-access': ('access',), 'tool-bulk': ('access',), 'tool-password': ('access',),
                    'tool-person': ('access',), 'tool-ips': ('access',), 'tool-apply': ('access',),
                    'testenv-create': ('testenv',), 'testenv-run': ('testenv',), 'testenv-cancel': ('testenv',),
-                   'testenv-extend': ('testenv',), 'testenv-destroy': ('testenv',), 'testenv-settings': ('testenv',)}
+                   'testenv-extend': ('testenv',), 'testenv-destroy': ('testenv',), 'testenv-settings': ('testenv',),
+                   'testenv-fetch': ('testenv', 'projects')}
 # Actions that change this host's settings: an administrator's only (the group administrators), whatever the sections.
 ADMIN_ACTIONS = ('testenv-settings',)
 ADMINISTRATORS = 'administrators'
@@ -1499,6 +1500,13 @@ def plan_testenv_destroy(form, status):
                        'Its run is cancelled; its containers, database and copies are removed.')
 
 
+def plan_testenv_fetch(form, status):
+    project = value(form, 'project', NAME, 'Project', required=True)
+    return TestenvPlan('testenv-fetch', f'Fetch the build root of {project}', 'fetch', 'fetch', {}, {'project': project},
+                       form.get('back') if form.get('back') in (f'/project/{project}', testenv_project_back(project))
+                       else testenv_project_back(project))
+
+
 def plan_testenv_settings(form, status):
     """The settings whose field differs from the value the page showed (original:KEY): {KEY: value, "" removes}."""
     changes = {}
@@ -1533,7 +1541,8 @@ ACTIONS = {'add-project': plan_add_project, 'remove-project': plan_remove_projec
            'tool-person': plan_tool_person, 'tool-ips': plan_tool_ips, 'tool-apply': plan_tool_apply,
            'testenv-create': plan_testenv_create, 'testenv-run': plan_testenv_run,
            'testenv-cancel': plan_testenv_cancel, 'testenv-extend': plan_testenv_extend,
-           'testenv-destroy': plan_testenv_destroy, 'testenv-settings': plan_testenv_settings}
+           'testenv-destroy': plan_testenv_destroy, 'testenv-settings': plan_testenv_settings,
+           'testenv-fetch': plan_testenv_fetch}
 
 
 # --- Running commands ----------------------------------------------------------------------------
@@ -3284,6 +3293,7 @@ class Page:
         self.user, self.token, self.permissions = user, token, permissions
         self.admin = admin  # in the group administrators: may change this host's settings (ADMIN_ACTIONS)
         self.egress = None  # the project's outbound allowlist a page shows (test-session egress), when it read it
+        self.origin = None  # the build root's origin tips and last fetch (test-session origin), when a page read them
 
     def can(self, section, level='view'):
         return PERMISSION_LEVELS.index(self.permissions.get(section, '')) >= PERMISSION_LEVELS.index(level)
@@ -4042,6 +4052,12 @@ class Page:
                  'this host' if test.get('mode') == 'local' else f'<code>ssh://{e(test.get("ssh"))}{e(test.get("path"))}</code>')
         rows = [('Test target', shown + ' <span class="muted">· where its test sessions run '
                                         f'(<a href="/testenv/project/{e(name)}">Tests</a>)</span>')]
+        if isinstance(self.origin, dict) and not self.origin.get('error'):
+            rows.append(('Origin tip', f'origin/{e(self.origin.get("branch") or "?")} '
+                                       f'<code>{e(str(self.origin.get("commit") or "?")[:12])}</code> <span class="muted">fetched '
+                                       f'{e(str(self.origin.get("fetched_at") or "never").replace("T", " ").replace("Z", " UTC"))}</span>'
+                                       + (self.button('testenv-fetch', {'project': name, 'back': f'/project/{name}'}, 'Fetch now')
+                                          if self.may('testenv-fetch') else '')))
         if isinstance(self.egress, dict):
             rows.append(('Test outbound hosts', f'<span class="bad">{e(self.egress["error"])}</span>' if self.egress.get('error')
                          else self.testenv_egress(self.egress.get('entries'), self.egress)))
@@ -5581,6 +5597,11 @@ class Page:
                            f' · specs <code>{e(str(session.get("tests_commit") or "?")[:12])}</code>'
                            f' · shop <code>{e(str(session.get("shop_commit") or "?")[:12])}</code> '
                            f'<span class="muted">{e(session.get("shop_ref_used") or "")}</span>'),
+                *([('Newer', f'<span class="warn">newer commit on origin/{e(self.origin["branch"])}: '
+                                f'<code>{e(str(self.origin["commit"])[:12])}</code> – a new session takes it</span>')]
+                  if isinstance(self.origin, dict) and self.origin.get('commit') and self.testenv_live(session)
+                  and session.get('env_branch') == self.origin.get('branch')
+                  and session.get('env_commit') != self.origin.get('commit') else []),
                 ('Data set', e(session.get('db') or '?')),
                 ('Expires', f'{self.testenv_time(session.get("expires_at"))} <span class="muted">(at most '
                             f'{self.testenv_time(session.get("max_expires_at"))})</span>'),
@@ -5609,6 +5630,22 @@ class Page:
         if not entries:
             return '<span class="muted">none – nothing outside the session is reachable</span>' + where + note
         return ', '.join(f'<code>{e(item)}</code>' for item in entries) + where + note
+
+    def testenv_origin(self, name, back):
+        """The build root's origin/<branch> tips a new session takes, when they were fetched, and Fetch now."""
+        state = self.origin if isinstance(self.origin, dict) else None
+        if state is None:
+            return ''
+        if state.get('error'):
+            return facts([('Build root', f'<span class="bad">{e(state["error"])}</span>')])
+        def tip(item):
+            when = str(item.get('fetched_at') or '').replace('T', ' ').replace('Z', ' UTC')
+            return (f'origin/{e(item.get("branch") or "?")} <code>{e(str(item.get("commit") or "?")[:12])}</code> '
+                    f'<span class="muted">fetched {e(when) if when else "never"}</span>')
+        cell = tip(state) + (f'<br>code: {tip(state["code"])}' if isinstance(state.get('code'), dict) else '')
+        button = self.button('testenv-fetch', {'project': name, 'back': back}, 'Fetch now') \
+            if self.may('testenv-fetch') else ''
+        return facts([('Build root', cell + (f' <span class="muted">· a session\'s create fetches it first</span>{button}'))])
 
     @staticmethod
     def testenv_live(session):
@@ -5646,6 +5683,7 @@ class Page:
         body = f'<p><a href="/testenv">← Test environments</a> · <a href="/project/{e(name)}">project {e(name)}</a></p>'
         if error:
             body += f'<div class="callout bad"><p>{e(error)}</p></div>'
+        body += self.testenv_origin(name, testenv_project_back(name))
         body += '<h2>Session</h2>' + self.testenv_session_facts(session)
         if isinstance(self.egress, dict):
             found = self.egress
@@ -5855,6 +5893,13 @@ class Page:
 
     def testenv_preview(self, plan, pending):
         back, section = plan.back
+        if plan.route == 'fetch':
+            body = (f'<p>git fetch origin of the build root of <code>{e(plan.body["project"])}</code> (its environment and code '
+                    'repositories, refs only: no working tree, no deploy is touched), as a session\'s create does.</p>')
+            body += (f'<form class="action" method="post" action="/run"><input type="hidden" name="csrf" value="{e(self.token)}">'
+                     f'<input type="hidden" name="pending" value="{e(pending)}"><div class="form-foot">'
+                     f'<a class="btn" href="{e(back)}">Cancel</a><button class="run">Run</button></div></form>')
+            return self.layout(f'Preview: {plan.title}', body, section=section)
         if plan.route == 'settings':
             request = '\n'.join(f'{key}={value}' if value else f'{key} (removed)' for key, value in sorted(plan.body.items()))
             body = '<p>Writes these lines of the test settings (bin/test-session settings-set):</p>' + term(request)
@@ -6677,7 +6722,7 @@ TESTENV_SCHEMAS = {
                                               'storage_state_expired', 'gate_unknown', 'cancelled', 'cleanup_pending',
                                               'content_too_large', 'client_run_id_conflict', 'tombstones_full',
                                               'host_unconfigured', 'project_unconfigured', 'no_test_target',
-                                              'storage_state_unsupported', 'egress_invalid'],
+                                              'storage_state_unsupported', 'egress_invalid', 'fetch_failed'],
                    'description': 'a 409/503 the client can act on'},
         'capacity': {'type': 'boolean', 'description': 'true: no room now (memory, disk, run_active, deploy_locked); retry '
                                                        'later. Absent otherwise: retrying the same request does not help.'},
@@ -7231,6 +7276,7 @@ def handler(accounts):
             if match:
                 if page.can('testenv'):
                     page.egress = test_session_helper(['egress', ('--project', match[1])])[1]
+                    page.origin = test_session_helper(['origin', ('--project', match[1])])[1]
                 data, error = status(fresh='fresh' in query)
                 rendered = page.project(data, match[1]) if data else \
                     page.layout('Project', f'<div class="callout bad"><p>{e(error)}</p></div>', section='projects')
@@ -7639,6 +7685,7 @@ def handler(accounts):
                 session = next((item for item in (listed.get('sessions') or []) if isinstance(item, dict)
                                 and item.get('project') == match[1]), None) if code == 200 else None
                 page.egress = test_session_helper(['egress', ('--project', match[1])])[1]
+                page.origin = test_session_helper(['origin', ('--project', match[1])])[1]
                 found, data = test_session_helper(['runs', ('--project', match[1]),
                                                    ('--offset', str(number * Page.TESTENV_PAGE_RUNS)),
                                                    ('--limit', str(Page.TESTENV_PAGE_RUNS)), *manage])
@@ -7664,6 +7711,16 @@ def handler(accounts):
             """A previewed test-environment action: its audit line first (a destroy or a cancel goes on without one, as on
             the API), then the same testenv_request the API makes (the settings: bin/test-session settings-set)."""
             caller = f'user:{name}'
+            if plan.route == 'fetch':
+                try:
+                    record(caller, self.client(), 'testenv', f'fetch project={plan.body["project"]} (asked)')
+                except OSError as error:
+                    return self.reply(500, page.invalid(f'The action log cannot be written ({error.strerror}): nothing was done.'))
+                code, data = test_session_helper(['fetch', ('--project', plan.body['project'])])
+                with contextlib.suppress(OSError):
+                    record(caller, self.client(), 'testenv', f'fetch project={plan.body["project"]} '
+                                                             f'commit={(data or {}).get("commit") or "-"} status={code}')
+                return self.redirect(plan.back[0]) if code == 200 else self.reply(code, page.testenv_result(plan, code, data))
             if plan.route == 'settings':
                 what = 'settings-set ' + ' '.join(f'{key}={value[:100]}' if value else f'{key}=(removed)'
                                                   for key, value in sorted(plan.body.items()))

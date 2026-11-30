@@ -1418,7 +1418,8 @@ class WebUiTest(Worker):
         (build / "app/env/stage.env.example").write_text("DOMAIN=stage.alpha.example\n")  # of the trusted commit
         for arguments in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "x"],
                           ["update-ref", "refs/remotes/origin/master", "HEAD"],
-                          ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master"]):
+                          ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master"],
+                          ["remote", "add", "origin", str(build)]):  # a build root's origin (a session's create fetches it)
             subprocess.run(["git", "-C", str(build), *arguments], check=True, capture_output=True)
         (self.root / "tsproc").mkdir()
         (self.root / "tsproc/meminfo").write_text("MemAvailable: 9000000 kB\n")
@@ -1961,7 +1962,8 @@ class WebUiTest(Worker):
         (build / "app/env/stage.env.example").write_text("DOMAIN=stage.alpha.example\n")
         for arguments in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "x"],
                           ["update-ref", "refs/remotes/origin/master", "HEAD"],
-                          ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master"]):
+                          ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master"],
+                          ["remote", "add", "origin", str(build)]):  # a build root's origin (a session's create fetches it)
             subprocess.run(["git", "-C", str(build), *arguments], check=True, capture_output=True)
         (self.root / "tsproc").mkdir(exist_ok=True)
         (self.root / "tsproc/meminfo").write_text("MemAvailable: 9000000 kB\n")
@@ -2191,6 +2193,35 @@ class WebUiTest(Worker):
         status, _, body = self.request("GET", "/testenv/settings")
         for key in ("TEST_RUN_WORKER_MEMORY_MB", "TEST_EGRESS", "TEST_EGRESS_DENY"):
             self.assertIn(key, body)
+
+    def test_the_build_roots_origin_tip_is_shown_fetched_and_a_newer_one_said(self):
+        self.testenv_fixture()
+        build = self.tree.projects / "alpha_shop"
+        tip = subprocess.run(["git", "-C", str(build), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        for path in ("/testenv/project/alpha_shop", "/project/alpha_shop"):
+            with self.subTest(path=path):
+                body = self.request("GET", path)[2]
+                self.assertIn(f"origin/master <code>{tip[:12]}</code>", body)
+                self.assertIn('value="testenv-fetch"', body)
+        status, _, body = self.preview("testenv-fetch", project="alpha_shop", back="/project/alpha_shop")
+        self.assertEqual(status, 200, body)
+        pending = re.search(r'name="pending" value="([^"]+)"', body)[1]
+        status, headers, body = self.request("POST", "/run", {"csrf": self.csrf(), "pending": pending})
+        self.assertEqual((status, headers.get("Location")), (303, "/project/alpha_shop"), body)
+        self.assertTrue(self.sudo_calls("test-session fetch --project=alpha_shop"))
+        self.assertIn(f"fetch project=alpha_shop commit={tip} status=200", self.log.read_text())
+        self.assertNotIn("fetched never", self.request("GET", "/testenv/project/alpha_shop")[2], "FETCH_HEAD now says when")
+        watcher, token = self.user_with("watcher", testenv="view")
+        self.assertNotIn('value="testenv-fetch"', self.request("GET", "/testenv/project/alpha_shop", login=watcher)[2])
+        self.assertEqual(self.request("POST", "/preview", {"csrf": token, "action": "testenv-fetch", "project": "alpha_shop"},
+                                      login=watcher)[0], 403)
+        directory = self.tree.root / "test-sessions/alpha_shop"
+        directory.mkdir(parents=True)
+        (directory / "session.json").write_text(json.dumps({
+            "id": "ts-0123456789ab", "project": "alpha_shop", "status": "ready", "db": "dataset:dev", "created_at": 1700000000,
+            "expires_at": 4102444800, "env_branch": "master", "env_commit": "0" * 40}))
+        body = self.request("GET", "/testenv/project/alpha_shop")[2]
+        self.assertIn(f"newer commit on origin/master: <code>{tip[:12]}</code>", body)
 
     def test_a_project_gets_a_test_target_from_the_forms(self):
         status, _, body = self.request("GET", "/projects/new")

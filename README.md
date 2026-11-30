@@ -1583,7 +1583,15 @@ trusted:
   `make` runs here – comes only from a **trusted commit**: one reachable from the project's deploy branch (the build
   root's `origin/HEAD`, read by its full name; every reference is resolved by its exact name
   `refs/remotes/origin/<branch>`, never by a short name a tag could shadow, and the commit id is carried through), or
-  from a branch the operator lists as `TEST_TRUSTED_REFS_<PROJECT>=release next`. Nothing is fetched for it. The
+  from a branch the operator lists as `TEST_TRUSTED_REFS_<PROJECT>=release next`. **A session's create fetches the build root first** (`git fetch
+  --prune --recurse-submodules=on-demand origin` of its environment and code repositories, as `setup`: refs only, no
+  working tree, no local branch, so no deploy's checkout is touched), for every project: a tests-only one is fetched by
+  nothing else, and a deploy project's session then tests the newest trusted commit, not only the last deployed one.
+  While a deploy of the project runs it is not fetched (the deploy does; `fetch_note` says so). A failed fetch refuses
+  (`503 fetch_failed`, nothing created): a session never silently tests an old commit. Without `shop_ref` the shop code
+  is the code repository's `origin/<its branch>` tip (its working tree never moves for a tests-only project). The project
+  and Tests pages show each repository's `origin/<branch>` tip and when it was fetched, with *Fetch now* (manage;
+  `bin/test-session fetch --project=NAME`, audited), and a live session older than that tip says so. The
   session's tree is a clone of that commit and nothing of the caller's is ever written into it; its images are built
   before anything of the caller's exists.
 - *Content the caller chooses* – the specs and their configuration (`tests/playwright/`, `config/playwright/`) of an
