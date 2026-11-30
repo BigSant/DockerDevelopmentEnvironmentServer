@@ -2242,7 +2242,9 @@ class WebUiTest(Worker):
                       '<rect class="seg-fail" x="333.3" y="0" width="333.3" height="10"><title>1 failed</title></rect></svg>', body,
                       "segments: passed green, failed red, the rest dark (SVG attributes, no inline style)")
         self.assertNotIn("style=", body)
-        self.assertIn("<b>2 / 3</b> tests done · 1 failed", body)
+        self.assertIn('<b>2 / 3</b> tests done <span class="chip ok">1 passed</span> <span class="chip bad">1 failed</span> '
+                      '<span class="chip muted">0 skipped</span>', body)
+        self.assertIn("<h3>Failed so far (1)</h3>", body)
         self.assertIn('<main data-refresh="5">', body, "the progress is inside what refreshes in place")
         self.assertNotIn("<img src=x", body)
         self.assertIn("&lt;img src=x onerror=alert(1)&gt;", body)
@@ -2260,6 +2262,13 @@ class WebUiTest(Worker):
         body = self.request("GET", "/testenv/runs/run-0123456789ab")[2]
         self.assertIn("<b>2 / 3</b> tests finished", body, "kept beside the report once it ended")
         self.assertIn('<td data-label="State">incomplete</td>', body, "no summary in the log: never running once ended")
+        self.assertIn("<h3>Failed (1)</h3>", body, "a finished run: not \"so far\"")
+        style = self.request("GET", "/ui.css", login=None)[2]
+        for segment, chip in (("pass", "ok"), ("fail", "bad"), ("skip", "muted"), ("flaky", "warn")):
+            with self.subTest(segment=segment):
+                fill = re.search(rf"\.segbar \.seg-{segment}\{{fill:(var\(--[a-z-]+\))\}}", style)[1]
+                colour = re.search(rf"\.chip\.{chip}\{{color:(var\(--[a-z-]+\))", style)[1]
+                self.assertEqual(fill, colour, "a bar's segment and its label share their colour")
         self.assertNotIn("data-refresh", body)
 
     def test_a_runs_tests_artifacts_log_and_resources_read_through_the_api_and_the_page(self):

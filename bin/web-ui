@@ -2848,7 +2848,7 @@ letter-spacing:.08em;text-transform:uppercase;color:var(--dim)}
 input[type=text],input[type=password],textarea,select{font-size:16px}}
 svg.segbar{width:100%;max-width:520px;height:14px;vertical-align:middle;border:1px solid var(--rule);border-radius:3px}
 .segbar .seg-rest{fill:var(--term-bg)}.segbar .seg-pass{fill:var(--go)}.segbar .seg-fail{fill:var(--stop)}
-.segbar .seg-skip{fill:var(--steel)}.segbar .seg-flaky{fill:var(--amber)}
+.segbar .seg-skip{fill:var(--faint)}.segbar .seg-flaky{fill:var(--amber)}
 .term li.hit{background:var(--amber-tint);outline:1px solid var(--amber-edge)}
 .refresh-note{position:fixed;right:16px;bottom:16px;z-index:5;display:flex;align-items:center;gap:10px;max-width:calc(100vw - 32px);
 padding:10px 12px;background:var(--panel);color:var(--ink);border:1px solid var(--amber-edge);border-radius:4px;font-size:13px}
@@ -5919,6 +5919,17 @@ class Page:
                 f'aria-label="{e(described)} of {whole}"><rect class="seg-rest" x="0" y="0" width="1000" height="10"></rect>'
                 + ''.join(rects) + '</svg>')
 
+    @staticmethod
+    def progress_chips(counts):
+        """The labels beside a bar, in its segments' colours: passed, failed, skipped, and flaky when there are any."""
+        def number(value):
+            return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else 0
+        chips = [badge(f'{number(counts.get("passed"))} passed', 'ok'), badge(f'{number(counts.get("failed"))} failed', 'bad'),
+                 badge(f'{number(counts.get("skipped"))} skipped', 'muted')]
+        if number(counts.get('flaky')):
+            chips.append(badge(f'{number(counts.get("flaky"))} flaky', 'warn'))
+        return ' '.join(chips)
+
     def testenv_progress(self, identifier, progress, can_log):
         """A run's progress from Playwright's list reporter: overall and per phase, failures so far (each to its place in the
         log), the last finished tests. Nothing until the reporter has said how many tests run."""
@@ -5929,7 +5940,7 @@ class Page:
         total, done = number(progress.get('total')), number(progress.get('done'))
         final = progress.get('final') is True
         head = (f'<p>{self.segment_bar(progress, total)} '
-                f'<b>{done} / {total}</b> tests{" finished" if final else " done"} · {number(progress.get("failed"))} failed'
+                f'<b>{done} / {total}</b> tests{" finished" if final else " done"} {self.progress_chips(progress)}'
                 + (f' · about {e(self.testenv_duration(progress.get("eta_s")))} left' if progress.get('eta_s') and not final else '')
                 + '</p>')
         rows = []
@@ -5945,10 +5956,7 @@ class Page:
                         f'<td data-label="Progress">{self.segment_bar(phase, number(phase.get("total")))} '
                         f'{number(phase.get("done"))} / {number(phase.get("total"))}'
                         f' <span class="muted">{number(phase.get("workers"))} worker{"s" if number(phase.get("workers")) != 1 else ""}</span></td>'
-                        f'<td data-label="Results">{badge(str(passed) + " passed", "ok")} '
-                        f'{badge(str(number(phase.get("failed"))) + " failed", "bad" if number(phase.get("failed")) else "muted")} '
-                        f'{badge(str(number(phase.get("skipped"))) + " skipped", "muted")}'
-                        + (f' {badge(str(number(phase.get("flaky"))) + " flaky", "warn")}' if number(phase.get('flaky')) else '')
+                        f'<td data-label="Results">{self.progress_chips(phase)}'
                         + f'</td><td data-label="State">{e(state)}'
                         + (f' · ETA {e(self.testenv_duration(phase.get("eta_s")))}' if phase.get('eta_s') and not final else '')
                         + (''.join(f'<br><span class="muted">now: {e(item)}</span>' for item in running))
@@ -5964,7 +5972,7 @@ class Page:
             return title
         failures = [item for item in progress.get('failures') or [] if isinstance(item, dict)]
         if failures:
-            body += (f'<h3>Failed so far ({len(failures)})</h3><ul>' +
+            body += (f'<h3>Failed{"" if final else " so far"} ({len(failures)})</h3><ul>' +
                      ''.join(f'<li>{badge("failed", "bad")} {place(item)}</li>' for item in failures[-100:]) + '</ul>')
         last = [item for item in progress.get('last') or [] if isinstance(item, dict)]
         if last:
