@@ -2236,7 +2236,12 @@ class WebUiTest(Worker):
         (directory / "log").write_text("$ make e2e-install\n" + log)
         status, _, body = self.request("GET", "/testenv/runs/run-0123456789ab")
         self.assertEqual(status, 200, body)
-        self.assertIn('<progress class="meter" value="2" max="3"></progress>', body)
+        self.assertIn('<svg class="segbar" viewBox="0 0 1000 10" preserveAspectRatio="none" role="img" '
+                      'aria-label="1 passed, 1 failed of 3"><rect class="seg-rest" x="0" y="0" width="1000" height="10"></rect>'
+                      '<rect class="seg-pass" x="0.0" y="0" width="333.3" height="10"><title>1 passed</title></rect>'
+                      '<rect class="seg-fail" x="333.3" y="0" width="333.3" height="10"><title>1 failed</title></rect></svg>', body,
+                      "segments: passed green, failed red, the rest dark (SVG attributes, no inline style)")
+        self.assertNotIn("style=", body)
         self.assertIn("<b>2 / 3</b> tests done · 1 failed", body)
         self.assertIn('<main data-refresh="5">', body, "the progress is inside what refreshes in place")
         self.assertNotIn("<img src=x", body)
@@ -2254,6 +2259,7 @@ class WebUiTest(Worker):
         directory.joinpath("run.json").write_text(directory.joinpath("run.json").read_text().replace('"running"', '"failed"'))
         body = self.request("GET", "/testenv/runs/run-0123456789ab")[2]
         self.assertIn("<b>2 / 3</b> tests finished", body, "kept beside the report once it ended")
+        self.assertIn('<td data-label="State">incomplete</td>', body, "no summary in the log: never running once ended")
         self.assertNotIn("data-refresh", body)
 
     def test_a_runs_tests_artifacts_log_and_resources_read_through_the_api_and_the_page(self):

@@ -1365,9 +1365,35 @@ class ProgressTest(Base):
             handle.write("mium] › tests/last.spec.ts:1:1 › last (1s)\n\n  1 failed\n  3 passed\n")
         with patch.object(self.ts, "PROGRESS_READ", 4096):
             final = self.ts.run_progress("run-0123456789ab", final=True)
-        self.assertEqual((final["phases"][1]["done"], final["phases"][1]["finished"], final["final"]), (7, True, True))
+        phase = final["phases"][1]
+        self.assertEqual((phase["done"], phase["passed"], phase["failed"], phase["finished"], phase["state"], final["final"]),
+                         (4, 3, 1, True, "finished", True), "the summary lines decide once they come")
         self.assertIsNone(final["eta_s"])
         self.assertEqual(final["last"][0]["title"], "[chromium] › tests/last.spec.ts:1:1 › last")
+
+    def test_summary_only_phases_retries_by_index_and_an_unfinished_run(self):
+        lines = ["Running 5 tests using 1 worker", "  5 passed (1.5s)", "Running 44 tests using 1 worker", "  44 passed (25.3s)",
+                 "Running 6 tests using 3 workers",
+                 "  ✘  1 [c] › a.spec.ts:1:1 › A (1s)", "  ✓  2 [c] › b.spec.ts:1:1 › B (1s)", "  ✘  3 [c] › c.spec.ts:1:1 › C (1s)",
+                 "  ✓  7 [c] › a.spec.ts:1:1 › A (retry #1) (1s)", "  ✘  8 [c] › c.spec.ts:1:1 › C (retry #1) (1s)",
+                 "  ✘  4 [c] › e.spec.ts:1:1 › E (1s)", "  ✓  4 [c] › e.spec.ts:1:1 › E (1s)", "  -  6 [c] › d.spec.ts:1:1 › D"]
+        self.log_run("\n".join(lines) + "\n")
+        shown = self.ts.run_progress("run-0123456789ab")
+        first, second, third = shown["phases"]
+        self.assertEqual([(item["total"], item["done"], item["passed"], item["state"]) for item in (first, second)],
+                         [(5, 5, 5, "finished"), (44, 44, 44, "finished")], "a phase with only its summary is finished")
+        self.assertEqual({key: third[key] for key in ("done", "passed", "failed", "flaky", "skipped", "state")},
+                         {"done": 5, "passed": 2, "failed": 1, "flaky": 1, "skipped": 1, "state": "running"},
+                         "each test once: ✘ then ✓ (retry) flaky, ✘ then ✘ failed, a reused index replaces its status")
+        self.assertEqual((shown["total"], shown["done"]), (55, 54), "the overall total is the sum of the phases")
+        self.assertEqual([item["title"] for item in shown["failures"]], ["[c] › c.spec.ts:1:1 › C"])
+        ended = self.ts.run_progress("run-0123456789ab", final=True)
+        self.assertEqual(ended["phases"][2]["state"], "incomplete", "a finished run leaves no phase running")
+        self.assertEqual(ended["phases"][2]["running"], [])
+        self.log_run("\n".join(lines + ["  85 failed", "  657 skipped", "  228 passed (56.9m)"]) + "\n")
+        third = self.ts.run_progress("run-0123456789ab", final=True)["phases"][2]
+        self.assertEqual((third["passed"], third["failed"], third["skipped"], third["done"], third["state"]),
+                         (228, 85, 657, 970, "finished"), "Playwright's own summary is authoritative")
 
     def test_no_reporter_lines_garbage_and_a_shrunken_log(self):
         self.log_run(b"$ make e2e-install\nnpm warn something\n\xff\xfe\x00 binary \x1b]0;title\x07\n" +

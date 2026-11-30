@@ -1719,6 +1719,11 @@ project for stage/live (`409 run_active`).
   with total, done, passed, failed, skipped, flaky (a test that passed on a retry), the tests running now (when the
   reporter prints them, on a terminal), a rough ETA from the average duration so far, the last finished tests and the
   failures so far, each with `at`, its byte offset in the log (the page links it to the lines around it, "manage"). The
+  A test counts once, by its index (a retry, `(retry #N)`, replaces the status of the attempt before: ✘ then ✓ is
+  flaky); a phase's summary lines (`N passed`, `N failed`, `N flaky`, `N skipped`, `N did not run`, `N interrupted`)
+  are authoritative and finish it (a phase that prints only its summary, as a framework's unit phase, too); once the
+  run has ended a phase without its summary is `incomplete`, never `running`. The page's bars are segmented: passed
+  green, flaky amber, failed red, skipped grey, what has not run dark. The
   log is read incrementally: `progress.json` beside it keeps the offset, so each look reads only what is new; partial,
   garbled and coloured lines are handled, and the final progress stays beside the report. Like the run's other text,
   "view" does not see it for a run that used storage states.
