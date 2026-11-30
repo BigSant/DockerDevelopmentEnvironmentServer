@@ -1228,7 +1228,7 @@ def trusted_commit(root, ref=None):
     """(commit, branch) of a trusted ref of the build root: the tip of origin/<deploy branch> when ref is None, else ref's
     commit when a trusted branch contains it. Every branch tip is read with show-ref --verify by its full name
     (refs/remotes/origin/<branch>); a branch the build root lacks trusts nothing; only 40-hex ids reach merge-base.
-    (None, None) when ref is not trusted. Nothing fetched."""
+    (None, None) when ref is not trusted. Nothing fetched here (a session's create fetches first: fetch_build_root)."""
     branches = trusted_branches(root)
     repository = env_repo(root)
     if ref is None:
@@ -1248,6 +1248,58 @@ def trusted_commit(root, ref=None):
         if result.returncode == 0:
             return commit, branch
     return None, None
+
+
+FETCH_TIMEOUT = 120  # one git fetch of a build root's repository
+
+
+def build_repositories(root):
+    """The build root's repositories a session reads: the environment repository and, when separate, the code one."""
+    found = [env_repo(root)]
+    if (root / 'app/public/.git').exists():  # its own repository, as shop_code takes it
+        found.append(root / 'app/public')
+    return found
+
+
+def fetch_build_root(root):
+    """git fetch origin of the build root's repositories (refs only: no working tree, no local branch, never a deploy's
+    checkout; the submodule commits the new ones need too), so a session takes the newest trusted commit, also of a
+    project nothing deploys. Skipped, and said, while a deploy of the project runs (it fetches itself). 503 fetch_failed
+    when one fails: a session never silently tests an old commit. The notes said."""
+    if deploy_running(root):
+        return ['a deploy of the project is running: the build root was not fetched now (its deploy fetches it)']
+    for repository in build_repositories(root):
+        try:
+            result = subprocess.run(['git', *GIT_HARDENING, '-C', str(repository), 'fetch', '-q', '--prune',
+                                     '--recurse-submodules=on-demand', 'origin'], capture_output=True, text=True,
+                                    timeout=FETCH_TIMEOUT, env=git_environment())
+        except subprocess.TimeoutExpired:
+            raise Refusal(503, f'git fetch of {repository.relative_to(PROJECTS)} took over {FETCH_TIMEOUT} s: nothing '
+                               'was created (try again; the network or the repository host is slow)', 'fetch_failed') from None
+        if result.returncode:
+            raise Refusal(503, f'git fetch of {repository.relative_to(PROJECTS)} failed: '
+                               f'{redact(result.stderr.strip())[-300:] or "exit " + str(result.returncode)} – nothing was '
+                               'created (the repository host, the network or the account\'s key)', 'fetch_failed')
+    return []
+
+
+def origin_state(root):
+    """What a new session of the project would take: each repository's origin/<branch> tip and when it was fetched."""
+    def fetched(repository):
+        git_dir = git(repository, 'rev-parse', '--absolute-git-dir', check=False)
+        with contextlib.suppress(OSError):
+            return iso(int(os.stat(Path(git_dir) / 'FETCH_HEAD').st_mtime)) if git_dir else None
+        return None
+    branch = trusted_branches(root)[0]
+    state = {'project': root.name, 'branch': branch, 'commit': exact_commit(env_repo(root), f'refs/remotes/origin/{branch}'),
+             'fetched_at': fetched(env_repo(root)), 'code': None}
+    if len(build_repositories(root)) > 1:
+        code = root / 'app/public'
+        current = git(code, 'symbolic-ref', '-q', 'HEAD', check=False)
+        name = current[len('refs/heads/'):] if current.startswith('refs/heads/') else None
+        state['code'] = {'branch': name, 'commit': exact_commit(code, f'refs/remotes/origin/{name}') if name else None,
+                         'fetched_at': fetched(code)}
+    return state
 
 
 # --- Clones and overlays ---------------------------------------------------------------------------
@@ -1825,7 +1877,7 @@ def public_session(data):
                                             'shop_source',
                                             'shop_dropped', 'step', 'error', 'created_by', 'active_run', 'domain',
                                             'client_run_id', 'memory_mb', 'playwright_memory_mb', 'host_problem',
-                                            'egress', 'egress_source')}
+                                            'egress', 'egress_source', 'fetch_note')}
     shown['host'] = data.get('host') or 'local'
     shown.update(created_at=iso(data.get('created_at')), expires_at=iso(data.get('expires_at')),
                  ready_at=iso(data.get('ready_at')), ended_at=iso(data.get('ended_at')),
@@ -1965,6 +2017,8 @@ def create(options):
     require_setup()
     with on_host(remote):
         require_engine()
+    # The newest of origin first (a tests-only project is fetched by nothing else), then the trusted commit of it.
+    fetch_notes = fetch_build_root(root)
     # The host-side tree: env_ref itself when trusted, else the deploy branch's tip with env_ref's specs on it.
     commit, branch = trusted_commit(root, options.env_ref) if options.env_ref else (None, None)
     trusted_ref = bool(commit)
@@ -2006,7 +2060,8 @@ def create(options):
                 'host': remote.get('host') or 'local', 'remote': remote or None,
                 # Its outbound allowlist, fixed at its creation from its trusted commit (empty: fully closed).
                 'egress': egress['entries'] or None, 'egress_deny': egress['deny'] or None,
-                'egress_source': {key: egress[key] for key in ('path', 'commit', 'listed', 'denied', 'enabled')}}
+                'egress_source': {key: egress[key] for key in ('path', 'commit', 'listed', 'denied', 'enabled')},
+                'fetch_note': '; '.join(fetch_notes) or None}
         write_json(directory / 'session.json', data)
         data['worker'] = identity(detach('create-worker', f'--id={data["id"]}'))
         write_json(directory / 'session.json', data)
@@ -2119,7 +2174,17 @@ def shop_code(root, clone_dir, shop_ref, content, log, git_dirs, trusted):
             origin = git(code, 'config', '--get', 'remote.origin.url', check=False)
             commit, source = fetch_ref(mirror, shop_ref, origin, log)
         else:
-            commit, source = peel(mirror, git(code, 'rev-parse', 'HEAD')), None
+            # Its current branch's origin tip (fetched with the build root), else its HEAD: a tests-only project's
+            # working tree never moves, so HEAD would stay at its registration.
+            current = git(code, 'symbolic-ref', '-q', 'HEAD', check=False)
+            tip = exact_commit(code, f'refs/remotes/origin/{current[len("refs/heads/"):]}') \
+                if current.startswith('refs/heads/') else None
+            wanted = tip or git(code, 'rev-parse', 'HEAD')
+            commit, source = peel(mirror, wanted), None
+            if not commit and COMMIT.fullmatch(wanted or ''):
+                run_logged(log, ['git', *GIT_HARDENING, '--git-dir', str(mirror), 'fetch', '-q', '--', str(code), wanted],
+                           env=git_environment(), timeout=900)
+                commit = peel(mirror, wanted)
         if not commit:
             raise Refusal(400, f'shop_ref {shop_ref} is not a commit, tag or branch of the code repository')
         return commit, export_tree(mirror, {}, commit, '', target, log), source
@@ -3975,7 +4040,8 @@ def prune_runs(budget):
 
 # --- Entry -----------------------------------------------------------------------------------------
 PUBLIC = ('create', 'list', 'show', 'extend', 'destroy', 'run', 'run-show', 'runs', 'artifact', 'snapshot', 'cancel',
-          'cancel-key', 'reconcile', 'run-log', 'settings', 'settings-set', 'check-host', 'egress')
+          'cancel-key', 'reconcile', 'run-log', 'settings', 'settings-set', 'check-host', 'egress', 'origin',
+          'fetch')
 INTERNAL = ('create-worker', 'destroy-worker', 'run-worker')
 
 
@@ -4146,6 +4212,10 @@ def dispatch(options):
         return answer({'run': options.id, **run_log(options.id)})
     if command == 'settings':
         return answer(settings_view())
+    if command in ('origin', 'fetch'):
+        root = build_root(options.project or '')
+        notes = fetch_build_root(root) if command == 'fetch' else []
+        return answer({**origin_state(root), 'notes': notes})
     if command == 'egress':
         # The allowlist a new session of the project would get now: its egress-allow.txt at the deploy branch's tip.
         root = build_root(options.project or '')
