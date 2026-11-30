@@ -2846,6 +2846,8 @@ letter-spacing:.08em;text-transform:uppercase;color:var(--dim)}
 @media (max-width:600px){.ramp,.ramp.backups,.keyhead{grid-template-columns:1fr}.ramp li+li{border-left:none}
 .plate-version{font-size:28px}.keytitle{font-size:22px}h1{font-size:20px}
 input[type=text],input[type=password],textarea,select{font-size:16px}}
+progress.meter{width:100%;max-width:520px;height:14px;vertical-align:middle;accent-color:var(--amber);background:var(--panel)}
+.term li.hit{background:var(--amber-tint);outline:1px solid var(--amber-edge)}
 .refresh-note{position:fixed;right:16px;bottom:16px;z-index:5;display:flex;align-items:center;gap:10px;max-width:calc(100vw - 32px);
 padding:10px 12px;background:var(--panel);color:var(--ink);border:1px solid var(--amber-edge);border-radius:4px;font-size:13px}
 .refresh-note[hidden]{display:none}
@@ -5776,6 +5778,7 @@ class Page:
         if run.get('error'):
             rows.append(('Error', f'<span class="bad">{e(run["error"])}</span>'))
         body += facts(rows)
+        body += self.testenv_progress(identifier, run.get('progress'), log is not None)
         if run.get('status') in ('queued', 'running') and self.may('testenv-cancel'):
             body += '<div class="deck">' + self.form('testenv-cancel', 'Cancel the run',
                                                      f'<input type="hidden" name="run" value="{e(identifier)}">'
@@ -5837,6 +5840,78 @@ class Page:
                  'authorized_keys (bin/add-project --target test=ssh://… checks and records it). Sessions are refused there '
                  'while it is also a deploy target, unless TEST_SHARED_HOSTS names it (Test settings).</p>')
         return self.layout(f'Test server of {name}', body, section='testenv')
+
+    @staticmethod
+    def testenv_duration(seconds):
+        if not isinstance(seconds, (int, float)):
+            return '—'
+        seconds = int(seconds)
+        return f'{seconds // 3600} h {seconds % 3600 // 60} min' if seconds >= 3600 else \
+            f'{seconds // 60} min {seconds % 60} s' if seconds >= 60 else f'{seconds} s'
+
+    def testenv_progress(self, identifier, progress, can_log):
+        """A run's progress from Playwright's list reporter: overall and per phase, failures so far (each to its place in the
+        log), the last finished tests. Nothing until the reporter has said how many tests run."""
+        if not isinstance(progress, dict) or not progress.get('phases'):
+            return ''
+        def number(value):
+            return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+        total, done = number(progress.get('total')), number(progress.get('done'))
+        final = progress.get('final') is True
+        head = (f'<p><progress class="meter" value="{min(done, total)}" max="{max(total, 1)}"></progress> '
+                f'<b>{done} / {total}</b> tests{" finished" if final else " done"} · {number(progress.get("failed"))} failed'
+                + (f' · about {e(self.testenv_duration(progress.get("eta_s")))} left' if progress.get('eta_s') and not final else '')
+                + '</p>')
+        rows = []
+        for index, phase in enumerate(progress.get('phases') or [], 1):
+            if not isinstance(phase, dict):
+                continue
+            running = [str(item)[:300] for item in (phase.get('running') or [])[:12]]
+            passed = number(phase.get('passed'))
+            rows.append(f'<tr class="is-{"bad" if number(phase.get("failed")) else "ok" if phase.get("finished") else "run"}">'
+                        f'<td data-label="Phase">{index}</td>'
+                        f'<td data-label="Progress"><progress class="meter" value="{min(number(phase.get("done")), number(phase.get("total")))}" '
+                        f'max="{max(number(phase.get("total")), 1)}"></progress> {number(phase.get("done"))} / {number(phase.get("total"))}'
+                        f' <span class="muted">{number(phase.get("workers"))} worker{"s" if number(phase.get("workers")) != 1 else ""}</span></td>'
+                        f'<td data-label="Results">{badge(str(passed) + " passed", "ok")} '
+                        f'{badge(str(number(phase.get("failed"))) + " failed", "bad" if number(phase.get("failed")) else "muted")} '
+                        f'{badge(str(number(phase.get("skipped"))) + " skipped", "muted")}'
+                        + (f' {badge(str(number(phase.get("flaky"))) + " flaky", "warn")}' if number(phase.get('flaky')) else '')
+                        + f'</td><td data-label="State">{"finished" if phase.get("finished") else "running"}'
+                        + (f' · ETA {e(self.testenv_duration(phase.get("eta_s")))}' if phase.get('eta_s') and not final else '')
+                        + (''.join(f'<br><span class="muted">now: {e(item)}</span>' for item in running))
+                        + '</td></tr>')
+        body = ('<h2>Progress</h2>' + head + '<div class="scroll"><table class="board"><thead><tr><th scope="col">Phase</th>'
+                '<th scope="col">Progress</th><th scope="col">Results</th><th scope="col">State</th></tr></thead><tbody>'
+                + ''.join(rows) + '</tbody></table></div>')
+        def place(entry):
+            title = e(str(entry.get('title') or '?')[:400])
+            at = entry.get('at')
+            if can_log and isinstance(at, int) and not isinstance(at, bool) and at >= 0:
+                return f'<a href="/testenv/runs/{e(identifier)}/log?at={at}">{title}</a>'
+            return title
+        failures = [item for item in progress.get('failures') or [] if isinstance(item, dict)]
+        if failures:
+            body += (f'<h3>Failed so far ({len(failures)})</h3><ul>' +
+                     ''.join(f'<li>{badge("failed", "bad")} {place(item)}</li>' for item in failures[-100:]) + '</ul>')
+        last = [item for item in progress.get('last') or [] if isinstance(item, dict)]
+        if last:
+            kinds = {'passed': 'ok', 'failed': 'bad', 'flaky': 'warn', 'skipped': 'muted'}
+            body += ('<h3>Last finished</h3><ul>' +
+                     ''.join(f'<li>{badge(str(item.get("status") or "?"), kinds.get(item.get("status"), "muted"))} {place(item)}</li>'
+                             for item in last[:20]) + '</ul>')
+        return body
+
+    def testenv_log_window(self, identifier, window, error):
+        body = f'<p><a href="/testenv/runs/{e(identifier)}">← Run {e(identifier)}</a></p>'
+        if error or not isinstance(window, dict):
+            return self.layout('Run log', body + f'<div class="callout bad"><p>{e(error or "no answer")}</p></div>', section='testenv')
+        lines = str(window.get('log') or '').splitlines() or ['(empty)']
+        hit = window.get('line') if isinstance(window.get('line'), int) else -1
+        body += ('<p class="note">The lines around that test in the run\'s log (credentials redacted).</p><div class="term"><ol>' +
+                 ''.join(f'<li{" class=hit" if index == hit else ""}>{e(line)}</li>' for index, line in enumerate(lines)) +
+                 '</ol></div>')
+        return self.layout(f'Run {identifier}: log', body, section='testenv')
 
     @staticmethod
     def testenv_artifact_link(run, name):
@@ -6768,7 +6843,11 @@ TESTENV_SCHEMAS = {
         'host': {'type': 'string', 'description': 'where it ran: local, or its session\'s remote test host'},
         'workers': {'type': 'integer', 'description': 'Playwright workers (AUTOTEST_WORKERS)'},
         'memory_mb': {'type': 'integer', 'description': 'its Playwright container\'s memory limit'},
-        'egress': {'type': 'object', 'description': 'what its session\'s egress proxy allowed and refused during it'}}},
+        'egress': {'type': 'object', 'description': 'what its session\'s egress proxy allowed and refused during it'},
+        'progress': {'type': 'object', 'description': 'from Playwright\'s list reporter in its log, while it runs and after: '
+                                                      'phases [{total, workers, done, passed, failed, skipped, flaky, finished, '
+                                                      'eta_s, running}], total, done, failed, eta_s, last and failures '
+                                                      '[{status, title, at (its byte offset in the log), phase}], final'}}},
 }
 
 
@@ -7695,6 +7774,16 @@ def handler(accounts):
             match = re.fullmatch(r'/testenv/runs/(' + TESTENV_RUN + r')/artifacts/(' + TESTENV_ARTIFACT + ')', unquote(path))
             if match:
                 return self.api_artifact('user', name, match[1], match[2], bool(manage))
+            match = re.fullmatch(r'/testenv/runs/(' + TESTENV_RUN + ')/log', path)
+            if match:
+                if not self.allowed(page, 'testenv', 'manage'):
+                    return
+                at = query.get('at', [''])[0]
+                if not at.isdigit() or len(at) > 13:
+                    return self.reply(400, page.invalid('at: a byte offset in the log.'))
+                code, data = test_session_helper(['run-log', ('--id', match[1]), ('--offset', at), '--manage'])
+                return self.reply(200 if code == 200 else code, page.testenv_log_window(
+                    match[1], data if code == 200 else None, data.get('error') if code != 200 else None))
             match = re.fullmatch(r'/testenv/runs/(' + TESTENV_RUN + ')', path)
             if match:
                 code, data = test_session_helper(['run-show', ('--id', match[1]), *manage])

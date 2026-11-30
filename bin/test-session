@@ -2761,11 +2761,139 @@ def runs(session=None, limit=200, full=True, project=None, offset=0, more=None):
     return found
 
 
+# --- A run's progress, from Playwright's list reporter in its log -----------------------------------------
+# Generic: any project whose run uses the list reporter (setup's json=1 adds list,html,json). Read incrementally:
+# progress.json beside the log keeps the byte offset and what was counted, so each look reads only what is new.
+PROGRESS_MARKS = {'✓': 'passed', 'ok': 'passed', '✘': 'failed', 'x': 'failed', '-': 'skipped', '°': 'flaky'}
+TERMINAL_CODES = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]')
+PHASE_LINE = re.compile(r'\bRunning (\d{1,7}) tests? using (\d{1,3}) workers?\b')
+# "  ✓  239 [chromium] › tests/a.spec.ts:3:5 › title (6.6s)"; a retry ends its title with "(retry #N)".
+RESULT_LINE = re.compile(r'\s*(✓|✘|°|ok|x|-)\s+(\d{1,7})\s+(.*?(?:›|>).*?)(?:\s+\((\d+(?:\.\d+)?)(ms|s|m)\))?\s*$')
+RUNNING_LINE = re.compile(r'\s+(\d{1,7})\s+(\[[^\]]{1,80}\]\s+›.*?)\s*$')
+SUMMARY_LINE = re.compile(r'\s*(\d{1,7}) (passed|failed|flaky|skipped|did not run|interrupted)\b')
+RETRY = re.compile(r'\s*\(retry #\d+\)\s*$')
+PROGRESS_READ = 2 * 1024 * 1024  # at most this much new log is read per look
+PROGRESS_KEEP = 20  # the last finished tests kept
+PROGRESS_FAILURES = 200
+
+
+def progress_phase(total, workers):
+    return {'total': total, 'workers': workers, 'done': 0, 'passed': 0, 'failed': 0, 'skipped': 0, 'flaky': 0,
+            'seconds': 0.0, 'timed': 0, 'finished': False, 'tests': {}, 'running': {}}
+
+
+def progress_line(state, text, at):
+    """One log line (ANSI removed) into the progress state; at: its byte offset in the log."""
+    phases = state['phases']
+    match = PHASE_LINE.search(text)
+    if match:
+        phases.append(progress_phase(int(match[1]), int(match[2])))
+        return
+    if not phases:
+        return
+    phase = phases[-1]
+    match = RESULT_LINE.fullmatch(text)
+    if match and not phase['finished']:
+        status = PROGRESS_MARKS[match[1]]
+        title = match[3][:400]
+        key = RETRY.sub('', title)
+        before = phase['tests'].get(key)
+        if before is None:
+            phase['done'] += 1
+        else:
+            phase[before] = max(0, phase[before] - 1)
+        if status == 'passed' and before == 'failed':
+            status = 'flaky'  # passed on a retry
+        phase['tests'][key] = status
+        phase[status] += 1
+        phase['running'].pop(match[2], None)
+        if match[4]:
+            seconds = float(match[4]) / (1000 if match[5] == 'ms' else 1) * (60 if match[5] == 'm' else 1)
+            phase['seconds'] += seconds
+            phase['timed'] += 1
+        entry = {'status': status, 'title': key, 'at': at, 'phase': len(phases)}
+        state['last'] = (state['last'] + [entry])[-PROGRESS_KEEP:]
+        failures = [item for item in state['failures'] if not (item['title'] == key and item['phase'] == len(phases))]
+        if status == 'failed':
+            failures.append(entry)
+        state['failures'] = failures[-PROGRESS_FAILURES:]
+        return
+    match = RUNNING_LINE.fullmatch(text)
+    if match and not phase['finished'] and len(phase['running']) < 64:
+        phase['running'][match[1]] = match[2][:400]
+        return
+    match = SUMMARY_LINE.match(text)
+    if match and phase['done']:
+        phase['finished'] = True
+        phase['running'] = {}
+
+
+def run_progress(identifier, final=False):
+    """The run's progress, its log read from where the last look stopped (progress.json): phases with total, done,
+    passed, failed, skipped, flaky, workers and a rough ETA; the last finished tests; the failures so far, each with its
+    place in the log. final: the run has ended (nothing runs any more)."""
+    directory = run_dir(identifier)
+    with locked(directory / '.progress.lock'):
+        state = read_json(directory / 'progress.json') or {}
+        if not isinstance(state.get('phases'), list):
+            state = {'offset': 0, 'phases': [], 'last': [], 'failures': []}
+        try:
+            log = open_directory(directory, ())
+            try:
+                descriptor, size = open_regular(log, 'log')
+            finally:
+                os.close(log)
+        except OSError:
+            descriptor, size = None, 0
+        if descriptor is not None:
+            with os.fdopen(descriptor, 'rb') as handle:
+                if size < state['offset']:
+                    state = {'offset': 0, 'phases': [], 'last': [], 'failures': []}
+                handle.seek(state['offset'])
+                data = handle.read(PROGRESS_READ)
+            end = data.rfind(b'\n') + 1  # whole lines only; a partial one waits for the next look
+            if end == 0 and len(data) >= PROGRESS_READ:
+                end = len(data)  # one line longer than a read: skipped
+            position = state['offset']
+            for raw in data[:end].split(b'\n'):
+                line_at = position
+                position += len(raw) + 1
+                text = raw.decode('utf-8', 'replace')
+                for part in text.split('\r'):
+                    part = TERMINAL_CODES.sub('', part)
+                    if part.strip():
+                        progress_line(state, part, line_at)
+            state['offset'] += end
+        state['final'] = bool(final)
+        write_json(directory / 'progress.json', state)
+    return progress_view(state, final)
+
+
+def progress_view(state, final):
+    """What the API and the page show of a progress state (no per-test map)."""
+    phases = []
+    for phase in state['phases']:
+        remaining = max(0, phase['total'] - phase['done'])
+        average = phase['seconds'] / phase['timed'] if phase['timed'] else None
+        eta = round(remaining * average / max(1, phase['workers'])) \
+            if average is not None and remaining and not final and not phase['finished'] else None
+        phases.append({key: phase[key] for key in ('total', 'workers', 'done', 'passed', 'failed', 'skipped', 'flaky',
+                                                   'finished')} | {'eta_s': eta, 'seconds': round(phase['seconds'], 1),
+                                                                    'running': [] if final else list(phase['running'].values())})
+    total = sum(item['total'] for item in phases)
+    done = sum(item['done'] for item in phases)
+    return {'phases': phases, 'total': total, 'done': done,
+            'failed': sum(item['failed'] for item in phases), 'eta_s': None if final else
+            (sum(item['eta_s'] for item in phases[-1:] if item['eta_s'] is not None) or None),
+            'last': list(reversed(state['last'])), 'failures': state['failures'], 'final': bool(final)}
+
+
 RUN_LOG_LIMIT = 64 * 1024  # the end of a run's log the UI shows
 
 
-def run_log(identifier):
-    """The end of a run's log (at most RUN_LOG_LIMIT bytes, credentials redacted): {log, size, truncated}."""
+def run_log(identifier, at=None):
+    """The end of a run's log (at most RUN_LOG_LIMIT bytes, credentials redacted): {log, size, truncated}; with at (a
+    byte offset, a failure's place) the lines around it instead: {log, size, start, at}."""
     find_run(identifier)
     try:
         directory = open_directory(run_dir(identifier), ())
@@ -2776,6 +2904,24 @@ def run_log(identifier):
     except OSError:
         return {'log': '', 'size': 0, 'truncated': False}
     with os.fdopen(descriptor, 'rb') as handle:
+        if at is not None:
+            # The lines around one place: from the line starting before it (4 KB back) to whole lines after it.
+            start = max(0, min(at, size) - 4096)
+            handle.seek(start)
+            window = handle.read(12288)
+            if start:
+                head, _, window = window.partition(b'\n')
+                start += len(head) + 1
+            if len(window) == 12288 and b'\n' in window:
+                window = window.rsplit(b'\n', 1)[0]
+            lines = window.split(b'\n')
+            line, position = 0, start
+            for index, raw in enumerate(lines):
+                if position > at:
+                    break
+                line, position = index, position + len(raw) + 1
+            text = TERMINAL_CODES.sub('', window.decode('utf-8', 'replace')).replace('\r', '')
+            return {'log': redact(text), 'size': size, 'start': start, 'at': at, 'line': line, 'truncated': True}
         handle.seek(max(0, size - RUN_LOG_LIMIT))
         text = handle.read(RUN_LOG_LIMIT).decode('utf-8', 'replace')
     if size > RUN_LOG_LIMIT:
@@ -3149,6 +3295,8 @@ def run_worker(identifier):
         if code == 130:
             raise Cancelled()
         outcome = outcome_of(code, results, directory, limits, launched=True)
+        with contextlib.suppress(OSError):
+            run_progress(identifier, final=True)  # the last of its log counted: kept beside the report
         if data['target'] == 'test' and session.get('egress'):
             outcome['egress'] = egress_counts(session, data.get('started_at'))
         if killed():
@@ -4196,7 +4344,13 @@ def dispatch(options):
     if command == 'cancel-key':
         return answer(cancel_by_key(options.project, options.client_run_id, options.by))
     if command == 'run-show':
-        return answer({'run': public_run(find_run(options.id), full=options.manage)})
+        data = find_run(options.id)
+        shown = public_run(data, full=options.manage)
+        # Its progress (titles of tests): to whoever sees the run's tests (view sees no text of a run with storage states).
+        if data.get('kind') == 'run' and ('tests' in shown or not data.get('roles')):
+            with contextlib.suppress(OSError):
+                shown['progress'] = run_progress(options.id, final=data.get('status') not in ACTIVE)
+        return answer({'run': shown})
     if command == 'runs':
         if options.project is not None and not NAME.fullmatch(options.project):
             raise Refusal(400, 'project: a project name')
@@ -4209,7 +4363,9 @@ def dispatch(options):
     if command == 'run-log':
         if not options.manage:
             raise Refusal(403, 'a run\'s log needs the permission "manage" of Test environments')
-        return answer({'run': options.id, **run_log(options.id)})
+        if options.offset is not None and not 0 <= options.offset <= 1 << 40:
+            raise Refusal(400, 'offset: a byte offset in the log')
+        return answer({'run': options.id, **run_log(options.id, options.offset)})
     if command == 'settings':
         return answer(settings_view())
     if command in ('origin', 'fetch'):

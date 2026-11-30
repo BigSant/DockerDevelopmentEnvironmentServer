@@ -1704,6 +1704,14 @@ characters, its parentheses balanced) is ANDed in, `grep_invert` ORed into the e
 `tests_commit` before every run, then the patch); `stage`/`live` from `$WORK/test-external/<project>/` (the trusted
 commit; its dependency install kept between runs; `env_ref` only a trusted ref). One run at a time per session, and per
 project for stage/live (`409 run_active`).
+- **Progress.** While a run goes on, `GET /runs/{id}` (and its page) carries `progress`, read from Playwright's list
+  reporter in its log (any project using it; setup's `json=1` adds it): each phase's `Running N tests using W workers`
+  with total, done, passed, failed, skipped, flaky (a test that passed on a retry), the tests running now (when the
+  reporter prints them, on a terminal), a rough ETA from the average duration so far, the last finished tests and the
+  failures so far, each with `at`, its byte offset in the log (the page links it to the lines around it, "manage"). The
+  log is read incrementally: `progress.json` beside it keeps the offset, so each look reads only what is new; partial,
+  garbled and coloured lines are handled, and the final progress stays beside the report. Like the run's other text,
+  "view" does not see it for a run that used storage states.
 - **Workers.** A run says how many Playwright workers it wants: `workers` (1–8) in `POST /runs` and the *Run the suite*
   form; without it the project's `AUTOTEST_WORKERS_DEFAULT` in `env/common.env` at the trusted commit, else 1 (it lives
   in git, like the specs). The run's container gets `AUTOTEST_WORKERS=<n>` as its own environment (setup 5.12.0+, `make

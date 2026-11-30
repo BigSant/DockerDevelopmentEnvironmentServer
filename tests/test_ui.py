@@ -2223,6 +2223,39 @@ class WebUiTest(Worker):
         body = self.request("GET", "/testenv/project/alpha_shop")[2]
         self.assertIn(f"newer commit on origin/master: <code>{tip[:12]}</code>", body)
 
+    def test_a_running_runs_progress_is_on_its_page_and_each_failure_leads_to_its_log(self):
+        self.testenv_fixture()
+        status, _, body = self.request("GET", "/testenv/runs/run-0123456789ab")
+        directory = self.write_run("run-0123456789ab", status="running", summary=None)
+        (directory / "log").write_text("$ make e2e-install\n")
+        body = self.request("GET", "/testenv/runs/run-0123456789ab")[2]
+        self.assertNotIn("<h2>Progress</h2>", body, "no reporter lines yet: the step only")
+        hostile = "<img src=x onerror=alert(1)>"
+        log = ("Running 3 tests using 2 workers\n  ✓  1 [chromium] › a.spec.ts:1:1 › home (2s)\n"
+               f"  ✘  2 [chromium] › b.spec.ts:4:2 › {hostile} (3s)\n")
+        (directory / "log").write_text("$ make e2e-install\n" + log)
+        status, _, body = self.request("GET", "/testenv/runs/run-0123456789ab")
+        self.assertEqual(status, 200, body)
+        self.assertIn('<progress class="meter" value="2" max="3"></progress>', body)
+        self.assertIn("<b>2 / 3</b> tests done · 1 failed", body)
+        self.assertIn('<main data-refresh="5">', body, "the progress is inside what refreshes in place")
+        self.assertNotIn("<img src=x", body)
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt;", body)
+        link = re.search(r'href="(/testenv/runs/run-0123456789ab/log\?at=(\d+))"', body)
+        self.assertTrue(link, "each failure leads to its place in the log")
+        self.assert_board_cells_labelled(body)
+        status, _, window = self.request("GET", link[1])
+        self.assertEqual(status, 200, window)
+        self.assertRegex(window, r'<li class=hit>  ✘  2 \[chromium\] › b\.spec\.ts:4:2 › &lt;img')
+        self.assertEqual(self.request("GET", "/testenv/runs/run-0123456789ab/log?at=x")[0], 400)
+        watcher, _ = self.user_with("watcher", testenv="view")
+        self.assertEqual(self.request("GET", link[1], login=watcher)[0], 403, "the log needs manage")
+        self.assertNotIn("/log?at=", self.request("GET", "/testenv/runs/run-0123456789ab", login=watcher)[2])
+        directory.joinpath("run.json").write_text(directory.joinpath("run.json").read_text().replace('"running"', '"failed"'))
+        body = self.request("GET", "/testenv/runs/run-0123456789ab")[2]
+        self.assertIn("<b>2 / 3</b> tests finished", body, "kept beside the report once it ended")
+        self.assertNotIn("data-refresh", body)
+
     def test_a_project_gets_a_test_target_from_the_forms(self):
         status, _, body = self.request("GET", "/projects/new")
         self.assertIn('name="target_test"', body)

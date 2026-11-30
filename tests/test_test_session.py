@@ -1313,6 +1313,84 @@ class FreshBuildRootTest(Base):
         self.assertEqual(commit, newer, "the fetched tip, not the working tree's registration commit")
         self.assertEqual((content / "public/index.php").read_text(), "<?php 2;")
 
+
+PROGRESS_LOG = ("$ make --no-print-directory e2e json=1\n"
+                "Running 5 tests using 1 worker\n"
+                "  ✓  1 [unit] › unit/a.spec.ts:1:1 › one (10ms)\n"
+                "  ok 2 [unit] › unit/a.spec.ts:2:1 › two (20ms)\n"
+                "\n  2 passed (1.2s)\n"
+                "Running 8 tests using 3 workers\n"
+                "\x1b[32m  ✓  1 [chromium] › tests/FO/x.spec.ts:3:5 › home page (6.6s)\x1b[39m\n"
+                "  ✘  2 [chromium] › tests/FO/y.spec.ts:9:1 › cart (3.1s)\n"
+                "  x  3 [chromium] › tests/FO/z.spec.ts:2:1 › <script>alert(1)</script> (1.0s)\n"
+                "  -  4 [chromium] › tests/skip.spec.ts:1:1 › skipped one\n"
+                "     5 [chromium] › tests/run.spec.ts:1:1 › running now\r\x1b[2K  ✓  5 [chromium] › tests/run.spec.ts:1:1 › running now (2s)\n"
+                "\x00\xff garbled \x1b[1A\n"
+                "  ✓  6 [chromium] › tests/FO/y.spec.ts:9:1 › cart (retry #1) (2.0s)\n"
+                "  °  7 [chromium] › tests/f.spec.ts:1:1 › flaky mark (1.5m)\n"
+                "     8 [chromium] › tests/w.spec.ts:4:2 › still running\n"
+                "  ✓  9 [chro")
+
+
+class ProgressTest(Base):
+    """A run's progress from Playwright's list reporter: read incrementally, generic, never trusting a line."""
+
+    def log_run(self, text, **fields):
+        directory = self.ts.run_dir("run-0123456789ab")
+        self.ts.write_json(directory / "run.json", {"id": "run-0123456789ab", "kind": "run", "status": "running", "target": "test",
+                                                    "project": "alpha", "created_at": 1700000000, **fields})
+        (directory / "log").write_bytes(text.encode("utf-8", "surrogateescape") if isinstance(text, str) else text)
+        return directory
+
+    def test_every_mark_phases_retries_ansi_and_partial_lines(self):
+        directory = self.log_run(PROGRESS_LOG.replace("\xff", ""))
+        shown = self.ts.run_progress("run-0123456789ab")
+        first, second = shown["phases"]
+        self.assertEqual((first["total"], first["done"], first["passed"], first["finished"]), (5, 2, 2, True))
+        self.assertEqual({key: second[key] for key in ("total", "workers", "done", "passed", "failed", "skipped", "flaky")},
+                         {"total": 8, "workers": 3, "done": 6, "passed": 2, "failed": 1, "skipped": 1, "flaky": 2})
+        self.assertEqual(second["running"], ["[chromium] › tests/w.spec.ts:4:2 › still running"], "a TTY's running line")
+        self.assertEqual([item["title"] for item in shown["failures"]], ["[chromium] › tests/FO/z.spec.ts:2:1 › <script>alert(1)</script>"],
+                         "cart failed, then passed on its retry: flaky, not a failure")
+        self.assertEqual((shown["total"], shown["done"]), (13, 8))
+        self.assertIsNotNone(shown["eta_s"])
+        failure = shown["failures"][0]
+        self.assertTrue(PROGRESS_LOG.replace("\xff", "").encode()[failure["at"]:].lstrip().startswith("x  3".encode()),
+                        "its place is the byte offset of its line")
+        offset = self.ts.read_json(directory / "progress.json")["offset"]
+        written = PROGRESS_LOG.replace("\xff", "").encode()
+        self.assertEqual((offset, written[offset:]), (written.rfind(b"\n") + 1, "  ✓  9 [chro".encode()), "the partial line waits")
+        with open(directory / "log", "a") as handle:
+            handle.write("mium] › tests/last.spec.ts:1:1 › last (1s)\n\n  1 failed\n  3 passed\n")
+        with patch.object(self.ts, "PROGRESS_READ", 4096):
+            final = self.ts.run_progress("run-0123456789ab", final=True)
+        self.assertEqual((final["phases"][1]["done"], final["phases"][1]["finished"], final["final"]), (7, True, True))
+        self.assertIsNone(final["eta_s"])
+        self.assertEqual(final["last"][0]["title"], "[chromium] › tests/last.spec.ts:1:1 › last")
+
+    def test_no_reporter_lines_garbage_and_a_shrunken_log(self):
+        self.log_run(b"$ make e2e-install\nnpm warn something\n\xff\xfe\x00 binary \x1b]0;title\x07\n" +
+                     "  ✓  1 not a test line\n".encode())
+        shown = self.ts.run_progress("run-0123456789ab")
+        self.assertEqual((shown["phases"], shown["total"], shown["failures"]), ([], 0, []), "installing: nothing yet")
+        self.log_run("Running 1 test using 1 worker\n  ✓  1 [x] › a.spec.ts:1:1 › a (1s)\n")
+        self.assertEqual(self.ts.run_progress("run-0123456789ab")["done"], 1, "a shorter log than the offset starts over")
+
+    def test_the_api_has_it_for_whoever_sees_the_runs_tests_and_a_window_finds_a_failure(self):
+        self.log_run(PROGRESS_LOG.replace("\xff", ""))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.ts.dispatch(self.ts.parser(internal=True).parse_args(["run-show", "--id=run-0123456789ab", "--manage"]))
+        progress = json.loads(output.getvalue())["run"]["progress"]
+        self.assertEqual(progress["failed"], 1)
+        self.log_run(PROGRESS_LOG.replace("\xff", ""), roles=["admin"])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.ts.dispatch(self.ts.parser(internal=True).parse_args(["run-show", "--id=run-0123456789ab"]))
+        self.assertNotIn("progress", json.loads(output.getvalue())["run"], "view sees no titles of a run with storage states")
+        window = self.ts.run_log("run-0123456789ab", progress["failures"][0]["at"])
+        self.assertIn("<script>alert(1)</script>", window["log"].splitlines()[window["line"]])
+
 class DigestTest(Base):
     """2, 14: the report and its attachments are the container's: read inside the results, bounded."""
 
