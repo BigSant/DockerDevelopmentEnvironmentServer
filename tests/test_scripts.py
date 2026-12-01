@@ -664,8 +664,14 @@ class AddProjectTargetTest(ScriptTest):
                          '  clone) for last; do :; done; mkdir -p "$last/.git"; echo "$3" > "$last/.git/origin";;\n'
                          '  -C) if [ "$4" = set-url ]; then echo "$6" > "$2/.git/origin"; else cat "$2/.git/origin"; fi;;\n'
                          'esac\n')
+        # As ssh does on a first contact with StrictHostKeyChecking=accept-new: the warning on stderr (FAKE_SSH_WARN_STDOUT:
+        # also on stdout, as a wrapper merging the streams would), then the remote script's output from its marker on.
         self.stub("ssh", 'echo "$*" >> "$SSH_LOG"\n'
                          '[ -z "${FAKE_SSH_FAIL:-}" ] || { echo "Permission denied (publickey)." >&2; exit 255; }\n'
+                         'if [ ! -e "$SSH_LOG.known" ]; then : > "$SSH_LOG.known"\n'
+                         '  warning="Warning: Permanently added \'192.0.2.10\' (ED25519) to the list of known hosts."\n'
+                         '  echo "$warning" >&2; [ -z "${FAKE_SSH_WARN_STDOUT:-}" ] || echo "$warning"; fi\n'
+                         'case "$*" in *"echo @@setup-probe;"*) echo @@setup-probe;; esac\n'
                          'printf "${FAKE_SSH_ANSWER:-1012\\n1013\\n27.3.1\\nwritable\\n}"\n')
         self.stub("docker", 'echo "$*" >> "$DOCKER_LOG"\ncase "$1 $2" in "context inspect") [ -n "${FAKE_CONTEXT:-}" ] || exit 1;; esac\n')
         self.stub("ssh-keygen", 'echo "shop.example ssh-ed25519 AAAA"\n')
@@ -746,6 +752,23 @@ class AddProjectTargetTest(ScriptTest):
         removed = self.run_add("--remove-target", "test", "alpha_shop")
         self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
         self.assertFalse((self.root / "srv/projects/alpha_shop/target.test.env").exists(), "no shared target.env is needed")
+
+    def test_the_first_contact_warning_of_ssh_is_never_read_as_the_hosts_answer(self):
+        """A new host: ssh says "Permanently added … to the list of known hosts" on the first contact only. The probe reads
+        the remote script's own output (from its marker), so the first run passes, not only the second."""
+        url = "git@bitbucket.org:example-team/alpha_shop.git"
+        for spec, answer, written in (("test=ssh://tests@192.0.2.10/srv/tests", "1001\n1001\n29.10.1\nwritable\n\n", "target.test.env"),
+                                      ("prod=files:ssh://deploy@192.0.2.11/srv/shop", "rsync\nwritable\n", "target.prod.env")):
+            for stdout in ("", "1"):
+                with self.subTest(spec=spec, warning_on_stdout=bool(stdout)):
+                    (self.root / "ssh.calls.known").unlink(missing_ok=True)
+                    (self.root / "srv/projects/alpha_shop" / written).unlink(missing_ok=True)
+                    made = self.run_add("--target", spec, url, FAKE_SSH_ANSWER=answer, FAKE_SSH_WARN_STDOUT=stdout)
+                    self.assertTrue((self.root / "ssh.calls.known").exists(), "it was the first contact")
+                    self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+                    self.assertNotIn("Unexpected answer", made.stderr)
+                    self.assertTrue((self.root / "srv/projects/alpha_shop" / written).is_file())
+        self.assertIn("LogLevel=ERROR", self.ssh_log.read_text())
 
     def test_a_rerun_moves_an_old_bitbucket_remote_to_the_new_ssh_host(self):
         self.assertEqual(self.run_add("--target", "local", "git@bitbucket.org:example-team/alpha_shop.git").returncode, 0)
