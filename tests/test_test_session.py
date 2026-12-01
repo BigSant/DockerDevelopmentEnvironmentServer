@@ -930,6 +930,39 @@ class WebCommandsTest(Base):
         answer = self.answer_of("run-log", "--id=run-0123456789ab")
         self.assertEqual(answer["status"], 403)
 
+    def test_a_sessions_log_shows_its_steps_and_after_load_output_to_manage_only(self):
+        session, _ = self.ready_session()
+        log = self.ts.SESSIONS / "alpha/log"
+        with open(log, "a") as handle:
+            handle.write("==> running after-load script config/after-load/common/10-search.php\n"
+                         "Search index: 42 products\nfetching https://u:pw@x.example/?token=abc\n"
+                         "after-load script config/after-load/test/20-sitemap.php failed (exit 3); its output is above\n")
+        size = log.stat().st_size
+        whole = self.ts.session_log_range(session["id"], 0, self.ts.LOG_PAGE_MAX)
+        self.assertTrue(whole["eof"])
+        self.assertIn("$ ", whole["log"], "the create's own lines come first")
+        self.assertIn("Search index: 42 products", whole["log"])
+        self.assertIn("20-sitemap.php failed (exit 3)", whole["log"])
+        self.assertIn("https://***@x.example/?token=***", whole["log"])
+        first = self.ts.session_log_range(session["id"], 0, 400)
+        self.assertFalse(first["eof"])
+        self.assertTrue(first["log"].endswith("\n") and first["next_offset"] <= 400, "whole lines")
+        following = self.ts.session_log_range(session["id"], first["next_offset"], self.ts.LOG_PAGE_MAX)
+        self.assertEqual(first["log"] + following["log"], whole["log"], "pages join up")
+        tail = self.ts.session_log_range(session["id"], None, 200)
+        self.assertTrue(tail["log"].endswith("its output is above\n") and tail["eof"])
+        self.assertEqual(tail["next_offset"], size)
+        self.assertTrue(tail["log"].startswith(("==>", "Search", "fetching", "after-load")) or tail["offset"] == 0,
+                        "the last page starts with a whole line")
+        self.assertEqual(self.answer_of("session-log", f"--id={session['id']}")["status"], 403)
+        self.assertIn("Search index", self.answer_of("session-log", f"--id={session['id']}", "--manage")["log"])
+        self.assertEqual(self.answer_of("session-log", f"--id={session['id']}", "--manage", "--limit=0")["status"], 400)
+        self.ts.destroy(session["id"], "t")
+        self.ts.destroy_worker(session["id"])
+        ended = self.ts.session_log_range(session["id"], None, self.ts.LOG_PAGE)
+        self.assertIn("20-sitemap.php failed", ended["log"], "an ended session's log from the history")
+        self.refused(404, self.ts.session_log_range, "ts-000000000000", 0, 10)
+
     def answer_of(self, *arguments):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):

@@ -3053,18 +3053,38 @@ def run_log_range(identifier, offset, limit):
     terminal codes removed, credentials redacted: {log, offset, next_offset, size, eof}. Follow a running run with
     offset=next_offset; eof: nothing more now (more may come while it runs)."""
     find_run(identifier)
+    return log_range(run_dir(identifier), 'log', offset, limit)
+
+
+def session_log_range(identifier, offset=None, limit=LOG_PAGE):
+    """A page of a test session's log as run_log_range gives a run's: what its create did, step by step (clone, build,
+    test-init, test-prepare with the data set, the media set and the after-load scripts' output, e2e-install), why it
+    failed, its teardown. A live session's own log, an ended one's from the history (24 h). Without offset the last
+    page (from a whole line)."""
+    data = find_session(identifier)
+    live = any(item['id'] == identifier for item in sessions())
+    base, name = (session_dir(data['project']), 'log') if live else (history_dir(), f'{identifier}.log')
+    return log_range(base, name, offset, limit)
+
+
+def log_range(base, name, offset, limit):
+    """offset None: the last limit bytes, from the first whole line in them."""
     try:
-        directory = open_directory(run_dir(identifier), ())
+        directory = open_directory(base, ())
         try:
-            descriptor, size = open_regular(directory, 'log')
+            descriptor, size = open_regular(directory, name)
         finally:
             os.close(directory)
     except OSError:
         return {'log': '', 'offset': 0, 'next_offset': 0, 'size': 0, 'eof': True}
-    offset = min(offset, size)
+    tail = offset is None
+    offset = max(0, size - limit) if tail else min(offset, size)
     with os.fdopen(descriptor, 'rb') as handle:
         handle.seek(offset)
         data = handle.read(limit)
+    if tail and offset and b'\n' in data:
+        cut = data.index(b'\n') + 1
+        data, offset = data[cut:], offset + cut
     if offset + len(data) < size and b'\n' in data:
         data = data[:data.rfind(b'\n') + 1]  # whole lines; the rest comes with the next page
     text = TERMINAL_CODES.sub('', data.decode('utf-8', 'replace')).replace('\r', '')
@@ -4627,7 +4647,7 @@ def session_media(project, dataset, content, place, log):
 
 # --- Entry -----------------------------------------------------------------------------------------
 PUBLIC = ('create', 'list', 'show', 'extend', 'destroy', 'run', 'run-show', 'runs', 'artifact', 'snapshot', 'cancel',
-          'cancel-key', 'reconcile', 'run-log', 'settings', 'settings-set', 'check-host', 'egress', 'origin',
+          'cancel-key', 'reconcile', 'run-log', 'session-log', 'settings', 'settings-set', 'check-host', 'egress', 'origin',
           'fetch', 'media', 'media-refresh')
 INTERNAL = ('create-worker', 'destroy-worker', 'run-worker', 'media-worker')
 
@@ -4822,6 +4842,13 @@ def dispatch(options):
                 raise Refusal(400, f'offset: a byte offset, limit: 1–{LOG_PAGE_MAX} bytes')
             return answer({'run': options.id, **run_log_range(options.id, offset, limit)})
         return answer({'run': options.id, **run_log(options.id)})
+    if command == 'session-log':
+        if not options.manage:
+            raise Refusal(403, 'a session\'s log needs the permission "manage" of Test environments')
+        limit = LOG_PAGE if options.limit is None else options.limit
+        if (options.offset is not None and not 0 <= options.offset <= 1 << 40) or not 1 <= limit <= LOG_PAGE_MAX:
+            raise Refusal(400, f'offset: a byte offset, limit: 1–{LOG_PAGE_MAX} bytes')
+        return answer({'session': options.id, **session_log_range(options.id, options.offset, limit)})
     if command == 'settings':
         return answer(settings_view())
     if command in ('origin', 'fetch'):
