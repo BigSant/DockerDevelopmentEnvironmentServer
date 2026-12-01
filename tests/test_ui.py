@@ -2267,6 +2267,43 @@ class WebUiTest(Worker):
         watcher, token = self.user_with("watcher", testenv="view")
         self.assertNotIn('value="testenv-media"', self.request("GET", "/testenv/project/alpha_shop", login=watcher)[2])
 
+    def test_a_sessions_log_reads_through_the_api_and_its_page_with_manage_only(self):
+        self.testenv_fixture()
+        directory = self.tree.root / "test-sessions/alpha_shop"
+        directory.mkdir(parents=True)
+        (directory / "session.json").write_text(json.dumps({
+            "id": "ts-0123456789ab", "project": "alpha_shop", "status": "failed", "db": "dataset:dev",
+            "created_at": int(time.time()), "expires_at": int(time.time()) + 3600, "env_branch": "master",
+            "env_commit": "0" * 40, "step": "test-prepare", "error": "make test-prepare failed (see the session log)"}))
+        (directory / "log").write_text("$ make test-prepare set=dev\nSearch index: 42 products\n"
+                                       "fetch https://u:pw@x.example/?token=abc\n"
+                                       "after-load script config/after-load/test/20-sitemap.php failed (exit 3)\n")
+        reader, _ = self.new_token("reader", [self.agents_group(testenv="view")])
+        form = {"csrf": self.csrf(), "group": "", "title": "Runners", "level:testenv": "manage"}
+        self.assertEqual(self.request("POST", "/groups/save", form)[0], 303)
+        runner, _ = self.new_token("runner", ["runners"])
+        self.assertEqual(self.api_call("/api/v1/test-sessions/ts-0123456789ab/log", reader)[0], 403, "the log needs manage")
+        status, _, body = self.api_call("/api/v1/test-sessions/ts-0123456789ab/log?offset=0&limit=30", runner)
+        self.assertEqual((status, body["log"], body["eof"]), (200, "$ make test-prepare set=dev\n", False))
+        status, _, body = self.api_call(f"/api/v1/test-sessions/ts-0123456789ab/log?offset={body['next_offset']}", runner)
+        self.assertIn("https://***@x.example/?token=***", body["log"])
+        self.assertIn("20-sitemap.php failed (exit 3)", body["log"])
+        self.assertTrue(body["eof"])
+        self.assertEqual(self.api_call("/api/v1/test-sessions/ts-0123456789ab/log?limit=x", runner)[0], 400)
+        self.assertEqual(self.api_call("/api/v1/test-sessions/ts-000000000000/log", runner)[0], 404)
+        self.assertIn("/api/v1/test-sessions/{session}/log", self.api_call("/api/v1/openapi.json", reader)[2]["paths"])
+        project = self.request("GET", "/testenv/project/alpha_shop")[2]
+        self.assertIn('href="/testenv/sessions/ts-0123456789ab/log"', project)
+        status, _, page = self.request("GET", "/testenv/sessions/ts-0123456789ab/log")
+        self.assertEqual(status, 200, page)
+        self.assertIn("20-sitemap.php failed (exit 3)", page)
+        self.assertIn("https://***@x.example/", page)
+        self.assertNotIn("u:pw", page)
+        watcher, _ = self.user_with("watcher", testenv="view")
+        self.assertNotIn("/testenv/sessions/ts-0123456789ab/log", self.request("GET", "/testenv/project/alpha_shop",
+                                                                                login=watcher)[2])
+        self.assertEqual(self.request("GET", "/testenv/sessions/ts-0123456789ab/log", login=watcher)[0], 403)
+
     def test_the_build_roots_origin_tip_is_shown_fetched_and_a_newer_one_said(self):
         self.testenv_fixture()
         build = self.tree.projects / "alpha_shop"
