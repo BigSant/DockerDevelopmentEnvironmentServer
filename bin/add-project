@@ -85,6 +85,20 @@ done
 is_url() { [[ "$1" == *:* || "$1" == */* ]]; }
 # Run from a directory the account can read: a caller's home (0750 on Ubuntu) makes git fail early.
 as_account() { if [ "$(id -u)" = 0 ]; then (cd "$ROOT" 2>/dev/null || cd /; sudo -u "$ACCOUNT" -H "$@"); else "$@"; fi; }
+# ssh_probe USER@HOST SCRIPT — run SCRIPT there as $ACCOUNT with its key (a new host key is recorded on first
+# contact). probe_answer: only the script's own output, from its marker on – never ssh's warnings ("Permanently
+# added … to the list of known hosts"), a banner or a login script's chatter; probe_errors: what went to stderr.
+probe_answer= probe_errors=
+ssh_probe() {
+    local errors output status
+    errors=$(mktemp) || return 1
+    output=$(as_account ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR \
+             "$1" "echo @@setup-probe; $2" 2>"$errors" </dev/null)
+    status=$?
+    probe_errors=$(cat "$errors"); rm -f "$errors"
+    probe_answer=$(printf '%s\n' "$output" | sed -n '/^@@setup-probe$/,$p' | tail -n +2)
+    [ "$status" = 0 ] && printf '%s\n' "$output" | grep -qx '@@setup-probe'
+}
 target_summary() {  # target_summary FILE — the DEPLOY_*/APP_* lines of a target file, indented
     sed -nE 's/^((DEPLOY_[A-Z_]+|APP_[UG]ID)=.*)/    \1/p' "$1" 2>/dev/null || echo "    (not readable without sudo)"
 }
@@ -370,15 +384,14 @@ files_lines() {  # files_lines ENV SPEC — the target.env lines of a files-only
         return
     fi
     # The account's own key; a new host key is recorded on first contact. No Docker there: only rsync and the directory.
-    if ! answer=$(as_account ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new "$ssh" \
-               "command -v rsync >/dev/null 2>&1 && echo rsync || echo no-rsync; if test -d '$path'; then test -w '$path' && echo writable || echo not-writable; elif mkdir -p '$path' 2>/dev/null; then echo created; else echo not-creatable; fi" 2>&1); then
+    if ! ssh_probe "$ssh" "command -v rsync >/dev/null 2>&1 && echo rsync || echo no-rsync; if test -d '$path'; then test -w '$path' && echo writable || echo not-writable; elif mkdir -p '$path' 2>/dev/null; then echo created; else echo not-creatable; fi"; then
         echo "==> Needs attention: $ACCOUNT cannot log in to $ssh without a password." >&2
         echo "    Add this key to ~${user:-<user>}/.ssh/authorized_keys on $host, then run this again:" >&2
         sed 's/^/    /' "$ROOT/.ssh/id_ed25519.pub" >&2 2>/dev/null || echo "    (no $ROOT/.ssh/id_ed25519.pub: run bin/prepare-host)" >&2
-        echo "    ssh said: $(echo "$answer" | tail -n 1)" >&2
+        echo "    ssh said: $(echo "$probe_errors" | tail -n 1)" >&2
         exit 1
     fi
-    mapfile -t answer <<< "$answer"
+    mapfile -t answer <<< "$probe_answer"
     case "${answer[0]:-}" in
         rsync) ;;
         no-rsync) echo "$ssh: rsync is not installed for ${user:-the login} (apt install rsync, or dnf install rsync)" >&2; exit 1 ;;
@@ -433,15 +446,14 @@ target_lines() {  # target_lines ENV SPEC — the target.env lines of one target
         return
     fi
     # The account's own key; a new host key is recorded on first contact and shown below.
-    if ! ids=$(as_account ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new "$ssh" \
-               "id -u; id -g; docker version --format '{{.Server.Version}}' 2>/dev/null || echo no-docker; test -d '$path' && test -w '$path' && echo writable || echo not-writable; for tool in rsync make python3 git; do command -v \$tool >/dev/null || printf '%s ' \$tool; done; echo" 2>&1); then
+    if ! ssh_probe "$ssh" "id -u; id -g; docker version --format '{{.Server.Version}}' 2>/dev/null || echo no-docker; test -d '$path' && test -w '$path' && echo writable || echo not-writable; for tool in rsync make python3 git; do command -v \$tool >/dev/null || printf '%s ' \$tool; done; echo"; then
         echo "==> Needs attention: $ACCOUNT cannot log in to $ssh without a password." >&2
         echo "    Add this key to ~${user:-<user>}/.ssh/authorized_keys on $host, then run this again:" >&2
         sed 's/^/    /' "$ROOT/.ssh/id_ed25519.pub" >&2 2>/dev/null || echo "    (no $ROOT/.ssh/id_ed25519.pub: run bin/prepare-host)" >&2
-        echo "    ssh said: $(echo "$ids" | tail -n 1)" >&2
+        echo "    ssh said: $(echo "$probe_errors" | tail -n 1)" >&2
         exit 1
     fi
-    mapfile -t ids <<< "$ids"
+    mapfile -t ids <<< "$probe_answer"
     [[ "${ids[0]:-}" =~ ^[0-9]+$ && "${ids[1]:-}" =~ ^[0-9]+$ ]] || { echo "Unexpected answer from $ssh: ${ids[*]}" >&2; exit 1; }
     [ "${ids[2]:-}" != no-docker ] || { echo "$ssh: docker does not answer for ${user:-the login} (install Docker, add the user to the docker group)" >&2; exit 1; }
     [ "${ids[3]:-}" = writable ] || { echo "$ssh: $path is missing or not writable for ${user:-the login}; create it" >&2; exit 1; }

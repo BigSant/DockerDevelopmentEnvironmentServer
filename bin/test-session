@@ -965,7 +965,9 @@ def child_environment():
 # HOST: the remote test target of the session this process works for ({'ssh': USER@HOST, 'path': /ABSOLUTE, 'host':
 # HOST}); empty: this host. A worker sets it for its whole life; reconcile and a cancel for one session (on_host).
 HOST = {}
-SSH_OPTIONS = ('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=4')
+# LogLevel=ERROR: ssh's own warnings (a host key added to known_hosts) never mix with what a command answers.
+SSH_OPTIONS = ('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=4',
+               '-o', 'LogLevel=ERROR')
 REMOTE_PATH = re.compile(r'/[A-Za-z0-9._/-]{1,200}')
 REMOTE_SSH = re.compile(r'(?:[a-z_][a-z0-9_.-]{0,31}@)?([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)')
 # make's PATH on the remote (SETUP_SERVER_REMOTE_PATH: the tests' fake make; sudo and the units never pass it).
