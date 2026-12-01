@@ -1933,57 +1933,129 @@ through reconcile.
 ## Dedicated test server
 
 Test sessions run client code, so they belong on a host of their own. The normal way: a **remote test target** of the
-one Server OPS (example-ops) – a plain Docker host that Server OPS drives over SSH. The runner (llm-index) keeps
-talking to example-ops only; which host a project's sessions run on is that project's test target there.
+one Server OPS – a plain Docker host that Server OPS drives over SSH. The runner keeps talking to Server OPS only;
+which host a project's sessions run on is that project's test target there. The examples below use placeholders:
+`ops-host` (the Server OPS host), `test-host.lan` / `192.0.2.10` (the test host), `admin` (its administrator),
+`shop` (a project); put in your own.
 
-**Requirements of the test host.** Ubuntu with systemd; Docker Engine **28.2+** (an isolated network gateway); 8–16 GB
-RAM; **100 GB+** disk; `rsync`, `make`, `python3`, `git`; a login user in the `docker` group; outgoing access to Docker
-Hub (base and PrestaShop images), the npm registry (the specs' dependencies) and the sites its sessions need. It needs
-no Server OPS, no setup checkout of its own (Server OPS copies its own), no Bitbucket access and no deploy key.
+**What the test host needs.** Docker Engine **28.2+** (an isolated network gateway); `rsync`, `make`, `python3`, `git`;
+the login user `tests` in the `docker` group with the Server OPS key; outgoing access to Docker Hub (base and
+PrestaShop images), the npm registry (the specs' dependencies) and the hosts in a project's
+`config/autotest/egress-allow.txt`. It needs no Server OPS, no setup checkout of its own (Server OPS copies its own),
+**no Bitbucket or GitHub access and no deploy key**: only the Server OPS host fetches code; it rsyncs the session's
+tree to the test host. `git` is there only because setup's make steps use it locally on that synced tree.
 
-**Prepare it** (on the test host, as root):
+### 1. The operating system
+
+- **Ubuntu Server LTS without a desktop: 26.04 or 24.04.** Docker's apt repository has both (`resolute`, `noble`);
+  whatever the OS, Docker Engine must be 28.2 or newer. A desktop install works too, but costs RAM the sessions need.
+- **Installer:** tick *Install OpenSSH server*; do **not** tick the `docker` snap (Docker comes from Docker's own
+  repository, step 2).
+- **Disks:** with both an SSD and an HDD, put the system, `/var/lib/docker` and `/srv` on the SSD (images, databases
+  and the session trees are read and written constantly).
+- **Network:** wired, with a fixed address (a DHCP reservation on the router, e.g. `192.0.2.10`).
+
+### 2. Docker Engine from Docker's apt repository
+
+Not Docker Desktop and not the snap: Server OPS and setup talk to the **system daemon** (`/var/run/docker.sock`);
+bind-mount paths must be this host's own paths (Desktop runs containers in a VM, the snap confines which paths it may
+mount); Desktop's VM takes a fixed share of memory and has other network semantics (no isolated gateway); and the
+daemon must run with **nobody logged in** (Desktop runs only inside a user's session).
 
 ```bash
-apt install -y rsync make python3 git           # Docker 28.2+: docs.docker.com/engine/install/ubuntu
-adduser --disabled-password --gecos "" tests && usermod -aG docker tests
-install -d -o tests -g tests -m 0750 /srv/tests
-# The key of example-ops' setup account (bin/prepare-host printed it; /srv/setup-server/.ssh/id_ed25519.pub there):
-install -d -o tests -m 0700 ~tests/.ssh && echo 'ssh-ed25519 AAAA… setup@example-ops' >> ~tests/.ssh/authorized_keys
+sudo apt update && sudo apt install -y ca-certificates curl rsync make python3 git
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo $VERSION_CODENAME) stable" | sudo tee /etc/apt/sources.list.d/docker.list
+sudo apt update && sudo apt install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 ```
 
-**Point a project at it** (on example-ops; or the project page in the UI → *Set the test target*):
+Check: `sudo docker version` shows a **Server** of 28.2 or newer, and `docker context ls` has `default`
+(`unix:///var/run/docker.sock`) active – not `desktop-linux`.
+
+### 3. The `tests` user, `/srv/tests` and the Server OPS key
+
+The key is the public key of the `setup` account on the Server OPS host: `/srv/setup-server/.ssh/id_ed25519.pub`
+there (`bin/prepare-host` printed it when it made it). Copy that one line; it looks like
+`ssh-ed25519 AAAA… setup@ops-host`.
 
 ```bash
-sudo bin/add-project --target test=ssh://tests@test-host/srv/tests beta_docker git@bitbucket.org:<ws>/beta_docker.git git@bitbucket.org:<ws>/beta.git
+sudo adduser --disabled-password --gecos "" tests && sudo usermod -aG docker tests
+sudo install -d -o tests -g tests -m 0750 /srv/tests
+sudo install -d -o tests -g tests -m 0700 /home/tests/.ssh
+echo 'ssh-ed25519 AAAA… setup@ops-host' | sudo tee /home/tests/.ssh/authorized_keys
+sudo chown tests:tests /home/tests/.ssh/authorized_keys && sudo chmod 600 /home/tests/.ssh/authorized_keys
+```
+
+### 4. SSH hardening (optional)
+
+Key-only logins, and a firewall that lets SSH in from the Server OPS host and the administrator's machine only.
+**Add your own machine first** (and check you have a key login): `ufw enable` with no rule for it locks you out.
+
+```bash
+echo 'PasswordAuthentication no' | sudo tee /etc/ssh/sshd_config.d/10-keys-only.conf && sudo systemctl reload ssh
+sudo ufw allow from 192.0.2.5 to any port 22 proto tcp     # the Server OPS host (ops-host)
+sudo ufw allow from 192.0.2.20 to any port 22 proto tcp    # admin's machine – before enabling
+sudo ufw enable && sudo ufw status
+```
+
+### 5. Playwright on a host without a desktop
+
+Playwright runs **headless** in the session's Playwright image: screenshots, video, traces and `toHaveScreenshot`
+need no desktop. Visual baselines must be made in that same image, in a session – not on a developer's machine (other
+fonts and rendering); the image has no Georgia or Arial, so a page falls back to the fonts it has. The interactive
+modes (`--ui`, `codegen`, `--headed`) belong on a developer's machine: read a failure through its `trace.zip` (the
+run's artifacts in the API) with `npx playwright show-trace trace.zip`.
+
+### 6. Sizing
+
+Measured: one session uses about **3.7 GB**; a run's Playwright container `TEST_RUN_MEMORY_MB` (1024 MB) plus
+`TEST_RUN_WORKER_MEMORY_MB` for each worker beyond the first (2 workers peaked at about 1.5 GB). **16 GB RAM and 4
+cores** are enough for one session with 2 workers; **150 GB or more of SSD** (images, the build cache, the session
+trees and databases).
+
+### 7. Point a project at it, check it, smoke-test it
+
+On the Server OPS host (or the project page in the UI → *Set the test target*). Prefer the reserved IP to a name the
+router's DNS gives out:
+
+```bash
+sudo bin/add-project --target test=ssh://tests@192.0.2.10/srv/tests shop git@bitbucket.org:<workspace>/shop_docker.git git@bitbucket.org:<workspace>/shop.git
 ```
 
 It logs in with the account's key (recording the host key), and checks Docker 28.2+, the tools and the directory before
-it writes `target.test.env`. Then *Tests → beta_docker → Check the test server* (or `sudo
-/usr/local/lib/setup-server/bin/test-session check-host --project=beta_docker`) shows each check.
+it writes `target.test.env`. Then *Tests → shop → Check the test server* (or `sudo
+/usr/local/lib/setup-server/bin/test-session check-host --project=shop`) shows each check.
 
 **Settings** (*Tests → Test settings*, or `/etc/setup-server/test-sessions.env`):
 - `TEST_TARGET_DEFAULT=local` (default) or `none` – what a project without a test target gets;
 - `TEST_SHARED_HOSTS=host …` – only if the test host is also a deploy target of a project here (not recommended);
 - `TEST_BUILD_CACHE_GB`, `TEST_RUN_MEMORY_MB` – the remote's build cache and Playwright memory.
-example-ops itself keeps `TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk` only while some project still runs its
-sessions there (`test=local` or unset with `TEST_TARGET_DEFAULT=local`).
+The Server OPS host itself keeps `TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk` only while some project still runs
+its sessions there (`test=local` or unset with `TEST_TARGET_DEFAULT=local`).
 
-**Smoke check** (example-ops, as root; the API and the Tests pages answer the same):
+**Smoke check through the API** (from anywhere that reaches Server OPS, with a token of a group with *Test
+environments: manage*):
 
 ```bash
-sudo /usr/local/lib/setup-server/bin/test-session create --project=beta_docker --db=dataset:dev --by=smoke   # "host": "test-host"
-sudo /usr/local/lib/setup-server/bin/test-session show --id=ts-…            # creating → ready
-echo '{"target": "test", "session": "ts-…"}' | sudo /usr/local/lib/setup-server/bin/test-session run --by=smoke --manage
-sudo /usr/local/lib/setup-server/bin/test-session run-show --id=run-…       # passed | failed, with a summary
-sudo /usr/local/lib/setup-server/bin/test-session destroy --id=ts-… --by=smoke
+H=(-H "Authorization: Bearer $OPS_TOKEN" -H "Content-Type: application/json")
+curl -s "${H[@]}" -d '{"project":"shop","db":"dataset:dev"}' https://ops-host/api/v1/test-sessions   # "host": "192.0.2.10"
+curl -s "${H[@]}" https://ops-host/api/v1/test-sessions/ts-…                                          # creating → ready
+curl -s "${H[@]}" https://ops-host/api/v1/test-sessions/ts-…/log                                      # why, if it failed
+curl -s "${H[@]}" -d '{"target":"test","project":"shop","session":"ts-…"}' https://ops-host/api/v1/runs
+curl -s "${H[@]}" https://ops-host/api/v1/runs/run-…                                                  # passed | failed
+curl -s "${H[@]}" -X DELETE https://ops-host/api/v1/test-sessions/ts-…
 ```
+
+The same as root on the Server OPS host: `sudo /usr/local/lib/setup-server/bin/test-session create --project=shop
+--db=dataset:dev --by=smoke`, then `show`, `run`, `run-show` and `destroy`.
 
 **Moving a project's sessions to the test host.** Let its current session end (finish or cancel the runs that hold it,
 then destroy it, or let it expire), set the test target, and create the next session: it runs there. The runner
-changes nothing (`AUTOTEST_OPS_URL` stays example-ops). Once no project uses this host for sessions, remove
+changes nothing (`AUTOTEST_OPS_URL` stays the Server OPS host). Once no project uses this host for sessions, remove
 `TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk`.
 
-**Not on a remote test target (yet):** `storage_states` (Vault's handoff is on example-ops), the run disk quota while a
+**Not on a remote test target (yet):** `storage_states` (Vault's handoff is on the Server OPS host), the run disk quota while a
 run runs (checked when its results are back), the tests slice there, orphan cleanup there (a teardown removes what its
 session made; reconcile's orphan sweep looks at this host only).
 
