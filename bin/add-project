@@ -50,7 +50,7 @@ Usage: sudo $0 [--check] [--shared-key] [--monorepo] [--target [ENV=][files:]loc
                  account's ids; local:/PATH = this host, project root PATH (created for $ACCOUNT, or writable by it);
                  ssh://USER@HOST/PATH = a server reached as USER (key: $ROOT/.ssh/id_ed25519),
                  project root PATH; files:ssh://USER@HOST/PATH or files:local:/PATH = files only (no Docker there:
-                 a deploy copies only the code, with rsync; no database is managed or backed up here) - PATH must
+                 a deploy copies only the code, with rsync; its DB is backed up over ssh, README) - PATH must
                  exist or be creatable and writable for USER, and rsync installed there.
                  ENV=... registers one environment (target.<env>.env): stage, prod or one
                  of the project's STAGE_ENVIRONMENTS (e.g. demo=...; without its own target an environment

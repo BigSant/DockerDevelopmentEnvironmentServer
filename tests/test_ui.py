@@ -565,6 +565,19 @@ class ServerStatusTest(Worker):
         self.assertEqual((prod["mode"], prod["context"], prod["containers"], prod["secrets"]), ("files", None, [], None),
                          "the docker stub lists alpha-prod containers: a files target looks at none")
         self.assertEqual((prod["backups"]["count"], prod["deploys"]["count"]), (3, 2), "its files here are read as before")
+        self.assertEqual(prod["database"], {"stored": False}, "no DB settings stored (bin/backup-projects --store-database)")
+        self.assertIsNone(projects["beta_docker"]["environments"]["stage"]["database"], "a Docker target's are in its stack")
+        # Stored DB settings: what its backups dump on the target, never the password.
+        store = self.tree.projects / "alpha_shop/app/.generated/setup-server"
+        store.mkdir(parents=True)
+        (store / "database-prod.json").write_text(json.dumps({
+            "DATABASE_HOST": "127.0.0.1", "DATABASE_PORT": "3306", "DATABASE_NAME": "alpha_live", "DATABASE_USER": "alpha",
+            "DATABASE_PASSWORD": "never-shown-0x5e", "stored_at": "2026-12-01T10:00:00Z"}))
+        result = self.status()
+        self.assertNotIn("never-shown-0x5e", result.stdout)
+        prod = {item["name"]: item for item in json.loads(result.stdout)["projects"]}["alpha_shop"]["environments"]["prod"]
+        self.assertEqual(prod["database"], {"stored": True, "host": "127.0.0.1", "port": "3306", "name": "alpha_live",
+                                            "user": "alpha", "stored_at": "2026-12-01T10:00:00Z"})
         self.assertEqual(projects["beta_docker"]["environments"]["stage"]["mode"], "docker")
         self.assertEqual(projects["beta_docker"]["environments"]["stage"]["context"], "setup-beta_docker-stage")
         logs = json.loads(self.status("--container-logs", "alpha_shop", "prod", "alpha-prod-cron").stdout)
@@ -1863,33 +1876,32 @@ class WebUiTest(Worker):
         self.assertIn("<code>target.stage.env</code>", beta)
         self.assertNotIn("Remove an environment", beta)
 
-    def test_a_files_only_environment_shows_its_mode_and_no_docker_or_database(self):
+    def test_a_files_only_environment_shows_its_mode_no_docker_and_its_database_settings(self):
         projects = self.tree.projects
         (projects / "alpha_shop/target.prod.env").write_text(
             "DEPLOY_MODE=files\nDEPLOY_SSH=deploy@client.example\nDEPLOY_PATH=/var/www/alpha\n")
         (projects / "alpha_shop/app/env/common.env").write_text("PROJECT_NAME=alpha\nBACKUP_FILE_PATHS=modules/*/translations/\n")
         for path in (projects / "alpha_shop/app/.generated/backups").glob("worker-*"):
-            path.unlink()  # no DB backup at all: no alarm for a target without a database here
+            path.unlink()  # no DB backup at all: its database is backed up over SSH, so that is an alarm
         board = self.request("GET", "/projects")[2]
         self.assert_board_cells_labelled(board)
         row = board.split('<a href="/project/alpha_shop">')[1].split("</tr>")[0]
         self.assertIn('<span class="chip muted">files only</span>', row)
         self.assertIn("ssh deploy@client.example", row)
-        self.assertNotIn("no DB short backup", row)
+        self.assertIn('<span class="chip bad">no DB settings</span>', row)
+        self.assertIn("no DB short backup", row)
         self.assertNotIn("secrets", row)
-        overview = self.request("GET", "/")[2]
-        self.assertNotIn("alpha_shop prod", overview, "no DB, container or secret store alarm")
         page = self.request("GET", "/project/alpha_shop")[2]
         prod = page.split('<h2 id="env-prod">')[1].split('<h2 id="settings">')[0]
         for text in ("deploy@client.example:/var/www/alpha", '<span class="chip muted">files only</span>',
                      "<tr><th>Containers</th><td><span class=\"muted\">not used (files only)</span></td></tr>",
                      "<tr><th>Secret store</th><td><span class=\"muted\">not used (files only)</span></td></tr>",
-                     "Files backup (BACKUP_FILE_PATHS)", '<select name="files">',
-                     '<input type="hidden" name="db-short" value="daily">'):
+                     "Files backup (BACKUP_FILE_PATHS)", '<select name="files">', '<select name="db-short">',
+                     "DB short backup", "DB full backup", "Backup now on the server",
+                     '<tr><th>DB settings</th><td><span class="chip bad">not stored</span>', "--store-database"):
             with self.subTest(text=text):
                 self.assertIn(text, prod)
-        for text in ("DB short backup", "DB full backup", "DB short, fresh", '<select name="db-short">', "Docker context",
-                     "Backup now on the server", "alpha-prod-secrets", "Container</th>"):
+        for text in ("Docker context", "alpha-prod-secrets", "Container</th>"):
             with self.subTest(absent=text):
                 self.assertNotIn(text, prod)
         settings = page.split('<h2 id="settings">')[1].split('<h2 id="access">')[0]
@@ -1899,9 +1911,33 @@ class WebUiTest(Worker):
         backups = self.request("GET", "/projects/backups")[2]
         self.assert_board_cells_labelled(backups)
         row = backups.split('<a href="/project/alpha_shop#backup-prod">')[1].split("</tr>")[0]
-        self.assertEqual(row.count("n/a (files only)"), 2, "DB short and DB full")
-        self.assertIn('<span class="nobreak">files daily</span>', row)
-        self.assertNotIn("DB short daily", row)
+        self.assertIn('<tr class="is-bad">', backups.split('<a href="/project/alpha_shop#backup-prod">')[0][-200:])
+        self.assertIn('<span class="chip bad">no DB settings</span>', row)
+        self.assertIn('<span class="nobreak">DB short daily</span>', row)
+        token, _ = self.new_token("agent", [self.agents_group(overview="view", projects="view")])
+        rows = {(row["project"], row["environment"]): row for row in self.api_call("/api/v1/backups", token)[2]["environments"]}
+        prod_row = rows[("alpha_shop", "prod")]
+        self.assertEqual((prod_row["mode"], prod_row["state"], prod_row["database_settings"]), ("files", "bad", {"stored": False}))
+        self.assertEqual(prod_row["policy_text"], "DB short daily · DB full weekly · files daily")
+        self.assertIsNone(rows[("beta_docker", "stage")]["database_settings"], "a Docker target's are in its stack")
+        environment = self.api_call("/api/v1/projects/alpha_shop", token)[2]["environments"][0]
+        self.assertIn("no DB settings", environment["problems"])
+        # Stored settings (a deployment step ran bin/backup-projects --store-database): shown without the password.
+        store = projects / "alpha_shop/app/.generated/setup-server"
+        store.mkdir(parents=True)
+        (store / "database-prod.json").write_text(json.dumps({
+            "DATABASE_HOST": "127.0.0.1", "DATABASE_PORT": "3306", "DATABASE_NAME": "alpha_live", "DATABASE_USER": "alpha",
+            "DATABASE_PASSWORD": "never-shown-0x5e", "stored_at": "2026-12-01T10:00:00Z"}))
+        page = self.request("GET", "/project/alpha_shop?fresh=1")[2]
+        prod = page.split('<h2 id="env-prod">')[1].split('<h2 id="settings">')[0]
+        self.assertIn("<tr><th>DB settings</th><td>alpha_live as alpha@127.0.0.1:3306", prod)
+        self.assertNotIn("never-shown-0x5e", page)
+        self.assertNotIn("no DB settings", self.request("GET", "/projects?fresh=1")[2].split('<a href="/project/alpha_shop">')[1].split("</tr>")[0])
+        environment = self.api_call("/api/v1/projects/alpha_shop?fresh=1", token)[2]["environments"][0]
+        self.assertEqual(environment["database_settings"], {"stored": True, "name": "alpha_live", "user": "alpha",
+                                                            "host": "127.0.0.1", "port": "3306",
+                                                            "stored_at": "2026-12-01T10:00:00Z"})
+        self.assertNotIn("no DB settings", environment["problems"])
         # The forms: a type per target; Files only puts files: in front, and the textarea takes files: as typed.
         new = self.request("GET", "/projects/new")[2]
         for name in ("mode_all", "mode_prod", "mode_stage"):

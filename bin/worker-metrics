@@ -13,7 +13,8 @@ Groups (setup_metrics_group_up{group} is 0 when a part of the group could not be
            and the same of the weekly full-<env>-…Z.sql.gz series (setup_worker_full_backup*) and of the nightly
            files-<env>-…Z.tar.gz series of BACKUP_FILE_PATHS (setup_worker_files_backup*); the interval the backup
            policy sets for each series (setup_worker_backup_policy_interval_seconds, 0 when it is off); a files deploy
-           target (DEPLOY_MODE=files) has no database here: no DB series is expected of it
+           target (DEPLOY_MODE=files) has its DB series too (dumped on the target over SSH) and
+           setup_worker_files_target_database_settings: 1 when its DB settings are stored, 0 when not (no DB backup can run)
   deploys  per project and ENV: the last entry of .generated/release/<env>/deployments.json
   runner   the systemd state of setup-server-runner.service (the first Bitbucket runner)
   bitbucket_runner  per further Bitbucket runner ($SETUP_SERVER_ROOT/bitbucket-runner/<name>): the systemd state of
@@ -201,7 +202,9 @@ def backups(metrics, found, now):
     weekly backups raises no alert. So has the files series (files-<env>-…Z.tar.gz): a count of 0 for an ENV with
     BACKUP_FILE_PATHS once its timer is installed. A series the backup policy switches off expects nothing (its
     backups that exist still have their metrics); the policy's interval of each series is a gauge of its own. A files
-    deploy target (DEPLOY_MODE=files) has no database here: its DB series expect nothing and their interval is 0."""
+    deploy target (DEPLOY_MODE=files) has no Docker there, but its DB series are expected as any other's (bin/backup-projects
+    dumps the database on the target over SSH with the settings --store-database keeps); whether those settings are stored
+    is a gauge of its own, and storing them declares the environment before its first deploy."""
     complete = True
     systemd = Path(os.environ.get('SETUP_SERVER_SYSTEMD', '/etc/systemd/system'))
     full_timer = (systemd / 'setup-server-backup-full.timer').is_file()
@@ -217,9 +220,11 @@ def backups(metrics, found, now):
                         if match and match[1] in ('worker', 'full', 'files') and item.is_file(follow_symlinks=False):
                             info = item.stat(follow_symlinks=False)
                             series.setdefault((match[1], match[2]), []).append((info.st_mtime, info.st_size))
-            declared = {env for env in server_environments(directory) if (directory / f'env/{env}.env').is_file()}
-            with_files = {env for env in declared if files_declared(directory, env)} if files_timer else set()
-            with_database = {env for env in declared if not files_target(PROJECTS / name, env)}
+            deployed = {env for env in server_environments(directory) if (directory / f'env/{env}.env').is_file()}
+            with_files = {env for env in deployed if files_declared(directory, env)} if files_timer else set()
+            files_only = {env for env in server_environments(directory) if files_target(PROJECTS / name, env)}
+            stored = {env for env in files_only if database_stored(directory, env)}
+            declared = deployed | stored
         except OSError as error:
             log(f'backups {name}: {error}')
             complete = False
@@ -229,13 +234,16 @@ def backups(metrics, found, now):
             for kind in BACKUP_POLICY:
                 metrics.add('setup_worker_backup_policy_interval_seconds',
                             'How often the backup policy backs the series up (db-short: the DB short registry backups, '
-                            'db-full: the DB full ones, files), in seconds; 0 when it is off (and for the DB series of a '
-                            'files deploy target)',
-                            POLICY_INTERVAL[policies[environment][kind]]
-                            if kind == 'files' or environment in with_database else 0,
+                            'db-full: the DB full ones, files), in seconds; 0 when it is off',
+                            POLICY_INTERVAL[policies[environment][kind]],
                             {'project': name, 'environment': environment, 'series': kind})
-        expected = {'worker': {env for env in with_database if policies[env]['db-short'] != 'off'},
-                    'full': {env for env in with_database if policies[env]['db-full'] != 'off'
+            if environment in files_only:
+                metrics.add('setup_worker_files_target_database_settings',
+                            'Whether the DB settings of a files deploy target are stored (bin/backup-projects '
+                            '--store-database): 1 yes, 0 no – then none of its DB backups can run',
+                            1 if environment in stored else 0, {'project': name, 'environment': environment})
+        expected = {'worker': {env for env in declared if policies[env]['db-short'] != 'off'},
+                    'full': {env for env in declared if policies[env]['db-full'] != 'off'
                              and (full_timer or policies[env]['db-full'] == 'daily')},
                     'files': {env for env in with_files if policies[env]['files'] != 'off'}}
         for prefix, metric, what in (('worker', 'setup_worker_backup', 'nightly and "backup now"'),
@@ -283,7 +291,7 @@ def files_declared(directory, environment):
 
 def files_target(build_root, environment):
     """Whether the ENV deploys only its files (DEPLOY_MODE=files in its own target.<env>.env, else in the shared
-    target.env, as setup reads them): no Docker there, so no database here."""
+    target.env, as setup reads them): no Docker there; its database is dumped on the target over SSH."""
     for path in (build_root / f'target.{environment}.env', build_root / 'target.env'):
         try:
             text = path.read_text(errors='replace')
@@ -291,6 +299,15 @@ def files_target(build_root, environment):
             continue
         return re.search(r'(?m)^\s*DEPLOY_MODE\s*=\s*(["\']?)files\1\s*$', text) is not None
     return False
+
+
+def database_stored(directory, environment):
+    """Whether bin/backup-projects --store-database kept a files deploy target's DB settings (the file is there; this
+    account, their owner, does not read them)."""
+    try:
+        return (directory / f'.generated/setup-server/database-{environment}.json').is_file()
+    except OSError:
+        return False
 
 
 def timestamp(text):

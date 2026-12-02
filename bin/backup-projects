@@ -33,8 +33,19 @@ One database backup per project and ENV runs at a time (a lock in .generated/bac
 so does a second files backup. A fresh backup is not made again when one with the same content (registry or full)
 is younger than 30 minutes. A files backup needs no secret store, only the target the deploy reaches.
 A files deploy target (DEPLOY_MODE=files in target.env / target.<env>.env, bin/add-project --target files:…) has no
-database here: its DB series (db-short, db-full, fresh) are skipped ("skipped: files deploy target (no database
-here)"), with no secret-store check; its files backups are made as for any other environment.
+Docker there, so no stack and no secret store, but its database is backed up all the same: mysqldump runs on the target
+over the files deploy's SSH (DEPLOY_SSH, this account's key and known_hosts) and its gzip comes back as the same series,
+with the same locks, policy and rotation. It dumps only DATABASE_NAME, with DATABASE_HOST (default 127.0.0.1),
+DATABASE_PORT (3306), DATABASE_USER and DATABASE_PASSWORD that a deployment step stored with
+    setup-server-backup --store-database [PROJECT [ENV]] [--check]
+(the Deployment variables of its process; env/common.env and env/<env>.env.example win, as setup reads them; PROJECT
+and ENV default to the step's repository and deployment environment) in the build root, 0600, the setup account's:
+<env repo>/.generated/setup-server/database-<env>.json. The password goes to the client on its standard input as an
+option file (--defaults-extra-file=/dev/stdin): never an argument, environment or file there, never printed. The
+registry series takes setup's own passes (database_backup.registry_passes: the table registry's skip tables as
+structure only), the full ones every table's data. Without stored settings its DB series are skipped ("skipped: files
+deploy target without DB settings …"; --check counts it as a problem); storing them also declares the environment
+before its first deploy. Its files backups are made as for any other environment.
 
 Backup policy: how often the timers back up each series of a project environment, in the root-owned
 $SETUP_SERVER_CONFIG/backup-policy.conf (not in a build root: a pipeline cannot switch its backups off), written by
@@ -50,17 +61,22 @@ off never. The nightly run makes the DB full backup of an environment with db-fu
 """
 
 from datetime import datetime, timezone
+import gzip
+import json
 import os
 from pathlib import Path
 import fcntl
 import pwd
 import re
+import shlex
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
+import zlib
 
 ROOT = Path(os.environ.get('SETUP_SERVER_ROOT', '/srv/setup-server'))
 ACCOUNT = os.environ.get('SETUP_SERVER_USER', 'setup')
@@ -82,6 +98,7 @@ SERIES = re.compile(r'(?=files-.*\.tar\.gz$|(?!files-).*\.sql\.gz$)(worker|full|
 STAMP = '%Y%m%dT%H%M%S'
 USAGE = f"""Usage: {Path(sys.argv[0]).name} [--check] [--full | --files] [--fresh] [--progress] [PROJECT [ENV]]
        {Path(sys.argv[0]).name} --set PROJECT ENV SERIES=FREQUENCY ... [--check]
+       {Path(sys.argv[0]).name} --store-database [PROJECT [ENV]] [--check]
   (none)      every project under {PROJECTS} with env/stage.env, env/prod.env or the env file of an environment its
               env/common.env lists in STAGE_ENVIRONMENTS (the timers), as its backup policy says (--set)
   PROJECT     one project: its name or build root, e.g. "$BUILD_ROOT" in a pipeline ("backup now"); the policy
@@ -101,6 +118,10 @@ USAGE = f"""Usage: {Path(sys.argv[0]).name} [--check] [--full | --files] [--fres
               (DB full backup), files=daily|weekly|off (files backup); SERIES=default drops back to the default
               (db-short=daily db-full=weekly files=daily), series not given keep their value. With --check it shows
               the change and writes nothing
+  --store-database  a files deploy target's DB settings for its backups (the dump runs on the target over ssh):
+              DATABASE_HOST DATABASE_PORT DATABASE_NAME DATABASE_USER DATABASE_PASSWORD from this process (a Bitbucket
+              deployment step's Deployment variables; the env files win), kept in the build root (0600, never shown).
+              PROJECT and ENV default to the step's repository and deployment environment. With --check: what it would store
 The timers follow the policy: daily backs up every run, weekly when the newest backup of the series is older than
 6.5 days, monthly older than 27.5 days, off never; the nightly run makes the DB full backups of db-full=daily.
 The nightly series keeps the newest backup of each of the last {KEEP_DAILY} days that have one and of
@@ -192,9 +213,12 @@ def environment_directory(build_root):
 
 
 def declared(build_root, kind='daily'):
-    """(environment repository, [ENV deployed from here]); for files backups only the ENVs with files to back up."""
+    """(environment repository, [ENV deployed from here]); for files backups only the ENVs with files to back up. A files
+    deploy target's ENV whose DB settings are stored (--store-database) has its database backed up before its first deploy
+    too: storing them declares it."""
     directory = environment_directory(build_root)
-    environments = [env for env in server_environments(directory) if directory and (directory / f'env/{env}.env').is_file()]
+    environments = [env for env in server_environments(directory) if directory and (
+        (directory / f'env/{env}.env').is_file() or (not is_files(kind) and stored_database(build_root.name, directory, env)))]
     if is_files(kind):
         environments = [env for env in environments if file_paths(directory, env)]
     return directory, environments
@@ -423,27 +447,300 @@ def target_values(name, environment):
 
 
 def files_target(name, environment):
-    """Whether the project ENV deploys only its files (DEPLOY_MODE=files): no Docker there, so no database here."""
+    """Whether the project ENV deploys only its files (DEPLOY_MODE=files): no Docker there, so no stack and no secret
+    store; its database is dumped on the target over SSH with the settings --store-database keeps."""
     try:
         return target_values(name, environment).get('DEPLOY_MODE') == 'files'
     except Refused:
         return False  # a target file that cannot be read: the backup itself reports it
 
 
-FILES_SKIP = 'skipped: files deploy target (no database here)'
+# --- A files deploy target's database: dumped on the target over SSH -------------------------------
+# The names setup gives a project's database (its env files, the Bitbucket Deployment variables). A files target has no
+# stack whose secret store would keep them, so a deployment step stores them here (--store-database), in the build root
+# like the stacks' stores: the setup account's, 0600. HOST and PORT default to the target's own MySQL.
+DATABASE_KEYS = ('DATABASE_HOST', 'DATABASE_PORT', 'DATABASE_NAME', 'DATABASE_USER', 'DATABASE_PASSWORD')
+DATABASE_DEFAULTS = {'DATABASE_HOST': '127.0.0.1', 'DATABASE_PORT': '3306'}
+DATABASE_CHECKS = {'DATABASE_HOST': re.compile(r'[A-Za-z0-9._:-]{1,255}'),
+                   'DATABASE_PORT': re.compile(r'[1-9]\d{0,3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d\d|655[0-2]\d|6553[0-5]'),
+                   'DATABASE_NAME': re.compile(r'[A-Za-z0-9_$-]{1,64}'),
+                   'DATABASE_USER': re.compile(r'[^\x00-\x1f\x7f]{1,80}'),
+                   'DATABASE_PASSWORD': re.compile(r'[^\x00-\x1f\x7f]{1,512}')}
+DATABASE_STORE = '.generated/setup-server/database-{}.json'
+# A deployment environment's name and the setup ENV it deploys (setup's project_pipeline.environment_of).
+DEPLOYMENT_ENVIRONMENTS = {'staging': 'stage', 'production': 'prod'}
+
+
+def database_store(name, environment):
+    """The file --store-database writes for the project ENV, or None without an environment repository."""
+    directory = environment_directory(PROJECTS / name)
+    return directory / DATABASE_STORE.format(environment) if directory else None
+
+
+def stored_database(name, directory, environment):
+    """Whether the ENV is a files deploy target with DB settings stored (its file is there; not read)."""
+    if not files_target(name, environment):
+        return False
+    try:
+        return (directory / DATABASE_STORE.format(environment)).is_file()
+    except OSError:
+        return True  # there, but this account may not look: database_settings says why
+
+
+def database_settings(name, environment):
+    """{DATABASE_*: value, 'stored_at': …} --store-database kept for the project ENV, or None when none are stored.
+    Refused when they cannot be read (the setup account's 0600 file: run as root or as that account) or are broken."""
+    path = database_store(name, environment)
+    if path is None:
+        return None
+    try:
+        if path.parent.is_symlink() or path.is_symlink():
+            raise Refused(f'{path} is a symlink; not read')
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+    except PermissionError:
+        raise Refused(f'Cannot read {path}: run as root (sudo) or as {ACCOUNT}') from None
+    except (OSError, ValueError) as error:
+        raise Refused(f'Cannot read {path} ({type(error).__name__}); store the settings again (--store-database)') from None
+    if not isinstance(data, dict):
+        raise Refused(f'{path} holds no settings; store them again (--store-database)')
+    values = {key: str(data.get(key) or '') for key in DATABASE_KEYS}
+    broken = [key for key in DATABASE_KEYS if not DATABASE_CHECKS[key].fullmatch(values[key])]
+    if broken:
+        raise Refused(f'{path}: {" ".join(broken)} missing or not valid; store the settings again (--store-database)')
+    return {**values, 'stored_at': str(data.get('stored_at') or '')}
+
+
+def database_text(settings):
+    """Where the dump reads, without the password: NAME as USER@HOST:PORT."""
+    return (f'{settings["DATABASE_NAME"]} as {settings["DATABASE_USER"]}@{settings["DATABASE_HOST"]}:'
+            f'{settings["DATABASE_PORT"]}')
+
+
+FILES_SKIP = ('skipped: files deploy target without DB settings; store them with backup-projects --store-database in a '
+              'deployment step (README: "A files deploy target")')
 
 
 def with_database(candidates, kind):
-    """The candidates whose DB a DB backup can reach: a files deploy target's environment is said and skipped."""
+    """(the candidates whose DB a DB backup can reach, the files deploy targets said and skipped: no DB settings)."""
     if is_files(kind):
-        return candidates
-    kept = []
+        return candidates, []
+    kept, skipped = [], []
     for name, environment in candidates:
-        if files_target(name, environment):
+        try:
+            missing = files_target(name, environment) and database_settings(name, environment) is None
+        except Refused:
+            missing = False  # stored but unreadable or broken: the backup itself reports it
+        if missing:
             say(f'==> {name} {environment}: {FILES_SKIP}')
+            skipped.append((name, environment))
         else:
             kept.append((name, environment))
-    return kept
+    return kept, skipped
+
+
+def committed_env(directory, environment):
+    """An environment's committed settings over env/common.env, as setup reads them (project_env_files.file_settings):
+    env/<env>.env.example, else env/<env>.env."""
+    example = directory / f'env/{environment}.env.example'
+    return {**read_env(directory / 'env/common.env'),
+            **read_env(example if example.is_file() else directory / f'env/{environment}.env')}
+
+
+# Run on the target with sh. The client options, the password among them, come on standard input; cat hands them to the
+# client through a pipe it reads as its option file (/dev/stdin; a pipe also when ssh gives the command a socket), so
+# they are in no argument list, environment, file or shell history there. PATH also looks where hosting keeps clients.
+TARGET_PATH = 'PATH="$PATH:/usr/local/bin:/usr/local/mysql/bin"; export PATH\n'
+TARGET_QUERY = TARGET_PATH + '''if command -v mariadb >/dev/null 2>&1; then client=mariadb; else client=mysql; fi
+cat | "$client" --defaults-extra-file=/dev/stdin --connect-timeout=15 --batch --skip-column-names "--database=$1" "--execute=$2"
+'''
+# setup's dump client (database_client.DUMP): the same program choice and options, so the dump imports the same way.
+# $1 gzip: compressed there (the data), plain: as it is (a structure pass setup rewrites); then the database and options.
+TARGET_DUMP = TARGET_PATH + '''if command -v mariadb-dump >/dev/null 2>&1; then
+    dump=mariadb-dump options=
+else
+    dump=mysqldump options=--set-gtid-purged=OFF
+    help=$(mysqldump --help 2>/dev/null)
+    case $help in *get-server-public-key*) options="$options --get-server-public-key" ;; esac
+    case $help in *column-statistics*) options="$options --column-statistics=0" ;; esac
+fi
+compress=$1
+shift
+exec 3>&1
+status=$( { { cat | "$dump" --defaults-extra-file=/dev/stdin $options --single-transaction --quick --hex-blob --routines \\
+    --events --triggers --no-tablespaces "$@"; echo $? >&4; } | if [ "$compress" = gzip ]; then gzip -c; else cat; fi >&3; } 4>&1 )
+exit "${status:-1}"
+'''
+# As setup's project_target.SSH_OPTIONS (the files deploy's own ssh): no prompt, host keys from known_hosts.
+SSH_OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=60']
+SSH_HOST = re.compile(r'[A-Za-z0-9._-]+@[A-Za-z0-9.-]+')
+DUMP_END = b'-- Dump completed'
+
+
+def target_command(values, script, *arguments):
+    """The command running a script on the files target: over ssh DEPLOY_SSH as this account (the deploy's key and
+    known_hosts), or here for a target directory of this server (files:local)."""
+    command = ['sh', '-c', script, 'setup-server-backup', *arguments]
+    host = values.get('DEPLOY_SSH') or ''
+    if not host:
+        return command
+    if not SSH_HOST.fullmatch(host):
+        raise Refused('DEPLOY_SSH must look like user@host')
+    return ['ssh', *SSH_OPTIONS, host, shlex.join(command)]
+
+
+def client_options(settings):
+    """The [client] option group of the dump and query clients: values in double quotes, backslash and quote escaped."""
+    quoted = lambda value: '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    return (f'[client]\nhost={quoted(settings["DATABASE_HOST"])}\nport={settings["DATABASE_PORT"]}\n'
+            f'user={quoted(settings["DATABASE_USER"])}\npassword={quoted(settings["DATABASE_PASSWORD"])}\n').encode()
+
+
+def client_errors(raw):
+    """The last lines a client or ssh wrote to stderr (no secret reaches them: the password is never an argument)."""
+    lines = [line.strip() for line in raw.decode('utf-8', 'replace').splitlines() if line.strip()]
+    return ' / '.join(line[:300] for line in lines[-3:]) or 'no message'
+
+
+def setup_docker():
+    """The docker/ directory of the setup checkout make uses: its database modules are read from there."""
+    return Path(os.environ.get('SETUP_DIRECTORY') or ROOT / 'setup') / 'docker'
+
+
+def registry_passes(name, directory, environment, database, query):
+    """setup's own registry passes (database_backup.registry_passes) for the database on a files target: which mysqldump
+    runs with which options (every table but the registry's skip ones, then their structure). setup reads its Project;
+    this hands it the same settings (env/common.env and the environment's committed file, setup's SCHEMA_DIRECTORY
+    default) and a database whose query runs on the target. DATABASE_NAME only: no extra schemas there.
+    Returns (passes, setup's keep_existing, the stand-in project)."""
+    docker = str(setup_docker())
+    if docker not in sys.path:
+        sys.path.insert(0, docker)
+    import database_backup
+    values = committed_env(directory, environment)
+    root = directory.parent.parent if directory.parent.name == 'app' else directory.parent  # setup's project_root
+    schema = '' if values.get('DATABASE_AS_CODE') == 'off' else (
+        values.get('SCHEMA_DIRECTORY') or str((directory / 'database/schema').relative_to(root)))
+    project = SimpleNamespace(name=name, directory=directory, root=root, database=SimpleNamespace(query=query),
+                              settings={**values, 'DATABASE_NAME': database, 'DATABASE_EXTRA_SCHEMAS': '',
+                                        'SCHEMA_DIRECTORY': schema})
+    return database_backup.registry_passes(project, database), database_backup.keep_existing, project
+
+
+def dump_on_target(name, environment, kind, target):
+    """make db-backup of a files deploy target: mysqldump runs on the target, over the deploy's SSH, with the stored
+    settings, and its gzip comes back into target. The registry kinds take setup's passes; the full ones every table's
+    data. Returns why it failed, or None."""
+    try:
+        settings = database_settings(name, environment)
+    except Refused as error:
+        return str(error)
+    if settings is None:
+        return f'no DB settings stored ({database_store(name, environment)}; --store-database)'
+    values = target_values(name, environment)
+    database, options = settings['DATABASE_NAME'], client_options(settings)
+    directory = environment_directory(PROJECTS / name)
+    say(f'    database {database_text(settings)}, dumped on ' +
+        (f'{values["DEPLOY_SSH"]} over ssh' if values.get('DEPLOY_SSH') else 'this server (files:local)'))
+    tables = []
+
+    def query(sql):
+        result = subprocess.run(target_command(values, TARGET_QUERY, database, sql), input=options,
+                                capture_output=True, timeout=300)
+        if result.returncode:
+            raise ValueError(f'the query on the target failed (exit {result.returncode}): {client_errors(result.stderr)}')
+        rows = [tuple(line.split('\t')) for line in result.stdout.decode('utf-8', 'replace').splitlines() if line]
+        tables.extend(rows)
+        return rows
+
+    keep_existing, project = None, None
+    if 'full=1' in KINDS[kind][1]:
+        passes = [(database, [])]
+    else:
+        try:
+            passes, keep_existing, project = registry_passes(name, directory, environment, database, query)
+        except subprocess.TimeoutExpired:
+            return 'the table list from the target: no answer within 300 s'
+        except (ImportError, AttributeError) as error:
+            return f'setup at {setup_docker().parent} has no registry backup ({error}); update it (bin/update-setup)'
+        except (OSError, ValueError) as error:
+            return f'the table registry: {error}'
+    temporary = None
+    try:
+        # As setup's backup: a temporary file beside it (Progress watches it grow), published by link when complete.
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as raw:
+            temporary = Path(raw.name)
+            for schema, extra in passes:
+                failure = dump_pass(values, options, schema, extra, raw, keep_existing)
+                if failure:
+                    return failure
+            raw.flush()
+            os.fsync(raw.fileno())
+        os.link(temporary, target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    say(f'    Database backup: {target}')
+    if project is not None:
+        unregistered(project, tables)
+    return None
+
+
+def dump_pass(values, options, schema, extra, raw, keep_existing):
+    """One mysqldump run on the target into raw: data is gzipped there and checked while it streams in (one whole gzip
+    whose dump ends with mysqldump's last line); a structure pass (--no-data) is rewritten as setup does (keep_existing)
+    and gzipped here. Returns why it failed, or None."""
+    structure = '--no-data' in extra
+    command = target_command(values, TARGET_DUMP, 'plain' if structure else 'gzip', schema, *extra)
+    with tempfile.TemporaryFile() as errors:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
+        complete = False
+        try:
+            try:
+                process.stdin.write(options)
+                process.stdin.close()
+            except BrokenPipeError:
+                pass  # it stopped before reading them: its status and stderr say why
+            if structure:
+                block = process.stdout.read()
+                complete = DUMP_END in block[-512:]
+                if complete:
+                    raw.write(gzip.compress(keep_existing(block), mtime=0))
+            else:
+                unpack, tail, size = zlib.decompressobj(31), b'', 0
+                while chunk := process.stdout.read(1024 * 1024):
+                    raw.write(chunk)
+                    size += len(chunk)
+                    if not unpack.eof:
+                        tail = (tail + unpack.decompress(chunk))[-512:]
+                complete = bool(size) and unpack.eof and DUMP_END in tail
+        except zlib.error:
+            complete = False
+        finally:
+            process.stdout.close()
+            status = process.wait()
+        if status or not complete:
+            errors.seek(0)
+            what = f'exit {status}' if status else 'an incomplete dump'
+            return f'the dump on the target failed ({what}): {client_errors(errors.read())}'
+    return None
+
+
+def unregistered(project, tables):
+    """After a registry backup, as setup's record_unregistered says it: the tables its registry does not classify (their
+    data is in this backup). Its status file is a Docker stack's (data/<env>): a files target has none."""
+    try:
+        from database_registry import load, unknown_tables
+        names = [bytes.fromhex(row[0]).decode('utf-8') for row in tables if row]
+        unknown = sorted(unknown_tables(load(project), names))
+    except (ImportError, ValueError) as error:
+        say(f'Warning: the table registry was not checked after the backup: {error}')
+        return
+    if unknown:
+        shown = ', '.join(unknown[:10]) + (' …' if len(unknown) > 10 else '')
+        say(f'Warning: {len(unknown)} tables are not in the table registry ({shown}); their data is in this backup. '
+            'Classify them in the project\'s database/table-registry.txt.')
 
 
 def secret_store(name, environment):
@@ -525,13 +822,18 @@ def job(name, environment, kind='daily', progress=False, keep_daily=False):
         say(f'==> {name} {environment}: backing up into {target}')
         expected = previous.stat().st_size if previous else 0
         with Progress(backups, expected, progress):
-            # make's own lines go to stderr: with --progress stdout is not shown to anybody.
-            make, *arguments = KINDS[kind][1]
-            result = subprocess.run(['make', '--no-print-directory', '-C', str(directory), make,
-                                     f'ENV={environment}', f'file={target}', *arguments],
-                                    stdout=sys.stderr if progress else None)
-        if result.returncode or not target.is_file() or target.is_symlink():
-            say(f'{name} {environment}: backup failed (make exit {result.returncode}); old backups kept', error=True)
+            if not is_files(kind) and files_target(name, environment):
+                # No Docker there: mysqldump runs on the target, over the files deploy's SSH.
+                failure = dump_on_target(name, environment, kind, target)
+            else:
+                # make's own lines go to stderr: with --progress stdout is not shown to anybody.
+                make, *arguments = KINDS[kind][1]
+                result = subprocess.run(['make', '--no-print-directory', '-C', str(directory), make,
+                                         f'ENV={environment}', f'file={target}', *arguments],
+                                        stdout=sys.stderr if progress else None)
+                failure = f'make exit {result.returncode}' if result.returncode or not target.is_file() else None
+        if failure or not target.is_file() or target.is_symlink():
+            say(f'{name} {environment}: backup failed ({failure or "no backup file"}); old backups kept', error=True)
             return 1
         if progress:
             size = target.stat().st_size
@@ -675,12 +977,20 @@ def check(jobs):
                 _, remove = rotate(series(backups, environment, kind) + [new], kind)
                 say(f'    would delete {len(remove)}' + (f': {" ".join(remove)}' if remove else ''))
                 continue
-            container, state = secret_store(name, environment)
-            if state == 'missing':
-                say(f'    secrets: {store_refusal(name, environment) or "no secret store " + container}', error=True)
-                problems += 1
+            if files_target(name, environment):
+                settings = database_settings(name, environment)
+                if settings is None:
+                    raise Refused(f'no DB settings stored ({database_store(name, environment)}; --store-database)')
+                ssh = target_values(name, environment).get('DEPLOY_SSH')
+                say(f'    database: {database_text(settings)}, dumped on ' + (f'{ssh} over ssh' if ssh else 'this server') +
+                    f' (settings stored {settings["stored_at"] or "?"})')
             else:
-                say(f'    secrets: from {container} ({state})')
+                container, state = secret_store(name, environment)
+                if state == 'missing':
+                    say(f'    secrets: {store_refusal(name, environment) or "no secret store " + container}', error=True)
+                    problems += 1
+                else:
+                    say(f'    secrets: from {container} ({state})')
             legacy = CONFIG / 'projects' / name / f'{environment}.env'
             if os.geteuid() == 0 and legacy.exists():
                 say(f'    note: {legacy} is not used any more; remove it: sudo rm {legacy}')
@@ -848,12 +1158,134 @@ def change_policy(name, environment, given, write):
     return 0
 
 
+# --- A files deploy target's DB settings (--store-database) ------------------------------------------
+def origin_names(build_root, repository):
+    """Whether the build root's environment repository (app/, or the build root of a monorepo) clones the repository
+    workspace/slug: its origin URL in .git/config ends with it (git is not run: it would run the checkout's config)."""
+    pattern = re.compile(r'[:/]' + re.escape(repository) + r'(?:\.git)?/?$', re.I)
+    for checkout in (build_root / 'app', build_root):
+        try:
+            text = (checkout / '.git/config').read_text(errors='replace')
+        except OSError:
+            continue
+        section = None
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith('['):
+                section = re.sub(r'\s+', ' ', line.strip('[]').strip())
+            elif section == 'remote "origin"' and re.match(r'url\s*=', line):
+                return pattern.search(line.split('=', 1)[1].strip()) is not None
+    return False
+
+
+def pipeline_project():
+    """The project of the Bitbucket pipeline step that runs this: the build root named after the repository (the setup
+    template's $BITBUCKET_REPO_SLUG), else the one whose environment repository clones it (BITBUCKET_REPO_FULL_NAME)."""
+    slug, full = os.environ.get('BITBUCKET_REPO_SLUG') or '', os.environ.get('BITBUCKET_REPO_FULL_NAME') or ''
+    if NAME.fullmatch(slug) and (PROJECTS / slug).is_dir() and not (PROJECTS / slug).is_symlink():
+        return slug
+    if full:
+        found = [root.name for root in (sorted(PROJECTS.iterdir()) if PROJECTS.is_dir() else [])
+                 if NAME.fullmatch(root.name) and root.is_dir() and not root.is_symlink() and origin_names(root, full)]
+        if len(found) == 1:
+            return found[0]
+        if found:
+            raise Refused(f'Several build roots clone {full} ({" ".join(found)}): give PROJECT')
+        raise Refused(f'No build root under {PROJECTS} clones {full}: give PROJECT')
+    raise Refused('PROJECT: give it (a name or build root), or run this in a Bitbucket deployment step of the project')
+
+
+def store_database(arguments, checking):
+    """--store-database [PROJECT [ENV]]: keep a files deploy target's DB settings for its backups, from a deployment step.
+
+    The step's process has the Deployment variables; env/common.env and the environment's committed file win over them,
+    as setup reads its settings. Written to the build root (the setup account's, 0600), never shown: the output names
+    the keys, the database, user and host. PROJECT and ENV default to the step's repository and deployment environment
+    (Staging: stage, Production: prod, else its own name); an ENV given must be that one."""
+    deployment = os.environ.get('BITBUCKET_DEPLOYMENT_ENVIRONMENT') or os.environ.get('DEPLOY_ENVIRONMENT') or ''
+    derived = DEPLOYMENT_ENVIRONMENTS.get(deployment.lower(), deployment.lower())
+    project = arguments[0] if arguments else pipeline_project()
+    if '/' in project:
+        path = Path(project)
+        if path.resolve().parent != PROJECTS.resolve():
+            raise Refused(f'{project} is not a build root under {PROJECTS}')
+        project = path.resolve().name
+    environments = project_environments(project)
+    environment = arguments[1] if len(arguments) > 1 else derived
+    if not environment:
+        raise Refused('ENV: give it, or run this in a Bitbucket deployment step (deployment: Staging, Production, …)')
+    if derived and environment != derived:
+        raise Refused(f'ENV {environment} is not the deployment environment of this step ({deployment}: {derived}); '
+                      'nothing stored')
+    if environment not in environments:
+        raise Refused(f'{project} has no environment {environment} (it has: {" ".join(environments)})')
+    if not files_target(project, environment):
+        say(f'==> {project} {environment}: not a files deploy target: the stack\'s secret store keeps its Deployment '
+            'variables; nothing stored here')
+        return 0
+    directory = environment_directory(PROJECTS / project)
+    if directory is None:
+        raise Refused(f'No environment repository in {PROJECTS / project}')
+    files = committed_env(directory, environment)
+    values = {key: files.get(key) or os.environ.get(key) or DATABASE_DEFAULTS.get(key, '') for key in DATABASE_KEYS}
+    missing = [key for key in DATABASE_KEYS if not values[key]]
+    if missing:
+        raise Refused(f'{project} {environment}: {" ".join(missing)} missing or empty; add them as Deployment variables of '
+                      f'{deployment or environment} (Repository settings -> Deployments; DATABASE_NAME and DATABASE_USER may '
+                      f'be in env/{environment}.env.example instead); nothing stored')
+    broken = [key for key in DATABASE_KEYS if not DATABASE_CHECKS[key].fullmatch(values[key])]
+    if broken:
+        raise Refused(f'{project} {environment}: {" ".join(broken)} not valid (DATABASE_HOST a host name or address, '
+                      'DATABASE_PORT 1-65535, DATABASE_NAME letters, digits, _ $ -, no line break in any); nothing stored')
+    path = directory / DATABASE_STORE.format(environment)
+    try:
+        before = database_settings(project, environment) or {}
+    except Refused:
+        before = {}
+    changed = [key for key in DATABASE_KEYS if before and before.get(key) != values[key]]
+    say(f'==> {project} {environment}: DB settings {database_text(values)} (the password not shown): ' +
+        ('new' if not before else f'changed {" ".join(changed)}' if changed else 'unchanged'))
+    if checking:
+        say(f'    would write {path}')
+        return 0
+    if os.geteuid() == 0:
+        raise Refused(f'Run it as {ACCOUNT}, in a deployment step on the runner: root has no Deployment variables and '
+                      f'the file is {ACCOUNT}\'s')
+    for folder in (path.parent.parent, path.parent):
+        if folder.is_symlink():
+            raise Refused(f'{folder} is a symlink; nothing stored')
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        handle, temporary = tempfile.mkstemp(dir=path.parent, prefix='.database-')  # 0600
+    except PermissionError:
+        raise Refused(f'Cannot write in {path.parent}: run it as {ACCOUNT}') from None
+    try:
+        with os.fdopen(handle, 'w') as output:
+            json.dump({**values, 'stored_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}, output)
+            output.write('\n')
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise
+    say(f'    written to {path} (0600)')
+    return 0
+
+
 def main(arguments):
     checking = full = fresh = files = progress = False
     positional = []
     if arguments[:1] == ['--job'] and len(arguments) >= 4 and len(set(arguments[4:])) == len(arguments[4:]) \
             and set(arguments[4:]) <= {'--progress', '--keep-daily'}:
         return job(*arguments[1:4], progress='--progress' in arguments[4:], keep_daily='--keep-daily' in arguments[4:])
+    if '--store-database' in arguments:
+        rest = [argument for argument in arguments if argument not in ('--store-database', '--check')]
+        if arguments.count('--store-database') > 1 or '--set' in arguments or len(rest) > 2 or \
+                any(argument.startswith('-') for argument in rest):
+            say(USAGE, error=True)
+            return 64
+        return store_database(rest, '--check' in arguments)
     if '--set' in arguments:
         rest = [argument for argument in arguments if argument not in ('--set', '--check')]
         if arguments.count('--set') > 1 or any(argument.startswith('-') for argument in rest):
@@ -898,10 +1330,12 @@ def main(arguments):
         say(f'==> No project under {PROJECTS} has an env/<env>.env of stage, prod or STAGE_ENVIRONMENTS' +
             (' with BACKUP_FILE_PATHS' if files else '') + '; nothing to back up')
         return 0
-    candidates = with_database(candidates, kind)
+    candidates, skipped = with_database(candidates, kind)
+    # --check names a files deploy target without DB settings as a problem; the backups skip it and go on.
+    unset = 1 if checking and skipped else 0
     if not candidates:
-        say('==> Nothing to back up: no database here (files deploy targets)')
-        return 0
+        say('==> Nothing to back up: files deploy targets without DB settings')
+        return unset
     # The timers follow each environment's backup policy; "backup now" (PROJECT) and --fresh: a person asked for it.
     if positional or fresh:
         jobs = [(name, environment, kind) for name, environment in candidates]
@@ -909,8 +1343,8 @@ def main(arguments):
         jobs = scheduled(candidates, kind)
     if not jobs:
         say('==> Nothing to back up in this run: the backup policy skips every environment or none is due')
-        return 0
-    return check(jobs) if checking else run(jobs, progress)
+        return unset
+    return (check(jobs) if checking else run(jobs, progress)) or unset
 
 
 if __name__ == '__main__':
