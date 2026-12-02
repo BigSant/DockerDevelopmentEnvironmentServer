@@ -47,6 +47,8 @@ import calendar
 import contextlib
 import fcntl
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -4629,12 +4631,51 @@ def prune_runs(budget):
 # A data set's media (setup's make media-set, media-set-v1): the images of its sample products, its categories' and
 # manufacturers' images, its language packs and the module uploads (DEPLOY_PROTECTED_PATHS, MEDIA_SET_PATHS), copied
 # read-only from the project's LIVE (ENV=prod) through the build root's Deploy settings, as the nightly files backups
-# are. One per project and data set: MEDIA/<project>/<set>.tar.gz with setup's <set>.tar.gz.json beside it, the
-# refresh's state (<set>.state.json) and log (<set>.log). A session of that data set gets it in its shop copy.
+# are. A set named after a server environment (stage, prod, a STAGE_ENVIRONMENTS one) is a backup session's: made from
+# that environment (make media-set ENV=<env> set=<env>; setup's media-set-v2 makes it from MEDIA_SET_PATHS and
+# DEPLOY_PROTECTED_PATHS alone when there is no data set of that name). One per project and set:
+# MEDIA/<project>/<set>.tar.gz with setup's <set>.tar.gz.json beside it, the refresh's state (<set>.state.json) and log
+# (<set>.log). A session of that data set, or from a backup of that environment, gets it in its shop copy.
 MEDIA = WORK / 'media-sets'
 MEDIA_FROM = 'prod'
 MEDIA_TIMEOUT = 3600
 MEDIA_CAPABILITY = 'media-set-v1'
+MEDIA_ENV_CAPABILITY = 'media-set-v2'
+
+
+def media_source(project, name):
+    """The server environment a media set is made from: its own name when that is one of the project's server
+    environments (a backup session's set), else LIVE (a data set's)."""
+    directory = environment_directory(PROJECTS / project)
+    return name if directory is not None and name in server_environments(directory) else MEDIA_FROM
+
+
+def environment_label(environment):
+    return 'LIVE' if environment == 'prod' else environment.upper()
+
+
+def environment_sets(project):
+    """(the media sets a backup session of the project can use: its server environments that TEST_DB_DEFAULT names
+    (backup:<env>) or that have a DB backup here; whether TEST_DB_DEFAULT is a backup)."""
+    root = PROJECTS / project
+    directory = environment_directory(root)
+    if directory is None:
+        return [], False
+    default = BACKUP_DB.fullmatch(env_value(directory / 'env/common.env', 'TEST_DB_DEFAULT') or '')
+    return [environment for environment in server_environments(directory)
+            if (default and default[1] == environment) or newest_db_backup(root, environment)], bool(default)
+
+
+def backup_projects():
+    """bin/backup-projects as a module: its root-owned copy beside this one (the checkout's in tests), with this
+    program's paths. A media set reuses its files-target helpers (first_deploy_env, files_target,
+    files_code_root_refusal) rather than a second copy of them."""
+    path = Path(os.path.realpath(__file__)).with_name('backup-projects')
+    loader = importlib.machinery.SourceFileLoader('setup_server_backup_projects', str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    module.ROOT, module.PROJECTS, module.CONFIG, module.ACCOUNT = ROOT, PROJECTS, CONFIG, ACCOUNT
+    return module
 
 
 def media_files(project, name):
@@ -4652,13 +4693,17 @@ def media_view(project, name):
     files = media_files(project, name)
     archive, meta, state = files['archive'], read_json(files['meta']) or {}, read_json(files['state']) or {}
     present = archive.is_file() and not archive.is_symlink()
-    shown = {'project': project, 'set': name, 'present': present, 'status': 'ready' if present else 'missing'}
+    source = media_source(project, name)
+    # kind: a backup session's set (named after the environment it is made from) or a data set's (made from LIVE).
+    shown = {'project': project, 'set': name, 'present': present, 'status': 'ready' if present else 'missing',
+             'kind': 'environment' if source == name else 'data_set', 'from': source,
+             'from_label': environment_label(source)}
     if present:
         made = archive.stat().st_mtime
         shown.update(created_at=meta.get('created_at') or iso(made), age_s=max(0, int(now() - made)),
                      archive_bytes=archive.stat().st_size,
-                     **{key: meta.get(key) for key in ('from', 'files', 'bytes', 'images', 'categories', 'manufacturers',
-                                                       'languages', 'paths')})
+                     **{key: meta.get(key) for key in ('files', 'bytes', 'images', 'categories', 'manufacturers',
+                                                       'languages', 'paths', 'data_set')})
     refreshing = state.get('status') == 'refreshing' and alive(state.get('worker'))
     if state:
         shown['refresh'] = {'status': 'refreshing' if refreshing else
@@ -4676,13 +4721,15 @@ def media_view(project, name):
 
 
 def media_list(project=None):
-    """Every media set there is, and each project's dev one (missing until made)."""
+    """Every media set there is, each project's environment sets (environment_sets) and its dev one (missing until made;
+    not for a project whose TEST_DB_DEFAULT is a backup, which has its environment's set instead)."""
     names = [project] if project else sorted(
         path.name for path in PROJECTS.iterdir() if NAME.fullmatch(path.name) and not path.is_symlink()
         and ((path / '.git').exists() or (path / 'app/.git').exists())) if PROJECTS.is_dir() else []
     found = []
     for name in names:
-        sets = {'dev'}
+        environments, from_backup = environment_sets(name)
+        sets = {*environments, *(() if from_backup else ('dev',))}
         directory = MEDIA / name
         if directory.is_dir() and not directory.is_symlink():
             sets |= {path.name[:-len('.state.json')] for path in directory.glob('*.state.json')}
@@ -4697,6 +4744,9 @@ def media_refresh(project, name, by, manage):
     files = media_files(project, name)
     build_root(project)
     require_setup(MEDIA_CAPABILITY, '5.14.0', 'media sets')
+    if media_source(project, name) == name:
+        # A backup session's set: made from that environment, without a data set of its name (setup 7.1.0+).
+        require_setup(MEDIA_ENV_CAPABILITY, '7.1.0', f'the media set of an environment ({name})')
     real_directory_below(WORK, f'media-sets/{project}')
     with locked(MEDIA / '.lock'):
         state = read_json(files['state']) or {}
@@ -4724,15 +4774,31 @@ def media_worker(project, name, by):
         directory = environment_directory(root)
         if directory is None:
             raise RuntimeError(f'{root} has no environment repository with env/ (app/)')
-        if not (directory / f'env/{MEDIA_FROM}.env').is_file():
-            raise RuntimeError(f'the project has no env/{MEDIA_FROM}.env here: no LIVE to copy the media set from')
-        say(log, f'media set {name} of {project} from ENV={MEDIA_FROM}, asked by {by}')
+        source = media_source(project, name)
+        label = environment_label(source)
+        backups = backup_projects()
+        refusal = backups.files_code_root_refusal(project, source)
+        if refusal:
+            raise RuntimeError(refusal)
+        held = contextlib.nullcontext({})
+        if not (directory / f'env/{source}.env').is_file():
+            # A files target never deployed from here (delta's STAGE): env/<env>.env written from its example for
+            # the copy, as the files backups do (bin/backup-projects first_deploy_env), and removed after it.
+            if not backups.files_target(project, source):
+                raise RuntimeError(f'the project has no env/{source}.env here: {label} is not deployed from here, no '
+                                   f'{label} to copy the media set from')
+            say(log, f'env/{source}.env is written from its example for this copy ({label} is a files target not '
+                     'deployed from here yet, as its files backups) and removed after it')
+            held = backups.first_deploy_env(project, directory, source)
+        say(log, f'media set {name} of {project} from ENV={source} ({label}), asked by {by}')
         temporary = files['archive'].with_name(f'.{name}.new.tar.gz')
         for leftover in (temporary, temporary.with_name(temporary.name + '.json')):
             with contextlib.suppress(FileNotFoundError):
                 leftover.unlink()
-        code = run_logged(log, ['make', '--no-print-directory', 'media-set', f'ENV={MEDIA_FROM}', f'set={name}',
-                                f'file={temporary}'], cwd=directory, env=child_environment(), timeout=MEDIA_TIMEOUT)
+        with held as variables:
+            code = run_logged(log, ['make', '--no-print-directory', 'media-set', f'ENV={source}', f'set={name}',
+                                    f'file={temporary}'], cwd=directory, env={**child_environment(), **variables},
+                              timeout=MEDIA_TIMEOUT)
         if code or not temporary.is_file() or temporary.is_symlink():
             raise RuntimeError('make media-set timed out' if code == 124 else f'make media-set failed (exit {code}); '
                                'the media set before it is kept (see its log)')
@@ -4792,14 +4858,16 @@ def session_backup(project, data, content, place, log):
 
 
 def session_media(project, dataset, content, place, log):
-    """The project's media set of this data set copied into the session's content (it reaches a remote test target with
-    the rest): the make argument and what the session records; nothing when there is none."""
+    """The project's media set of this data set (of a backup session: its environment's) copied into the session's
+    content (it reaches a remote test target with the rest): the make argument and what the session records (which set,
+    whether there is one)."""
     files = media_files(project, dataset)
     archive = files['archive']
     if not archive.is_file() or archive.is_symlink():
+        source = media_source(project, dataset)
         say(log, f'no media set {dataset} for {project}: the shop copy has no images or uploads of its own '
-                 '(refresh it on the project\'s Tests page)')
-        return (), None
+                 f'(Refresh from {environment_label(source)} on the project\'s Tests page)')
+        return (), {'set': dataset, 'present': False}
     target = real_directory_below(content, 'media') / 'media.tar.gz'
     with contextlib.suppress(FileNotFoundError):
         target.unlink()
@@ -4809,9 +4877,11 @@ def session_media(project, dataset, content, place, log):
         shutil.copyfile(archive, target)
     meta = read_json(files['meta']) or {}
     made = archive.stat().st_mtime
-    say(log, f'media set {dataset}: {meta.get("files", "?")} files, {archive.stat().st_size} bytes, made {iso(made)}')
-    return (f'media={place / "media/media.tar.gz"}',), {'created_at': iso(made), 'files': meta.get('files'),
-                                                        'bytes': meta.get('bytes'), 'from': meta.get('from')}
+    say(log, f'media set {dataset} (from {meta.get("from", "?")}): {meta.get("files", "?")} files, '
+             f'{archive.stat().st_size} bytes, made {iso(made)}')
+    return (f'media={place / "media/media.tar.gz"}',), {'set': dataset, 'present': True, 'created_at': iso(made),
+                                                        'files': meta.get('files'), 'bytes': meta.get('bytes'),
+                                                        'from': meta.get('from')}
 
 
 # --- Entry -----------------------------------------------------------------------------------------

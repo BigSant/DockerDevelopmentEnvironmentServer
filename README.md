@@ -1649,7 +1649,9 @@ names the file and when it was made; no backup of that environment is `409 no_ba
 with `sudo bin/backup-import --project NAME --env stage FILE.sql.gz` (`--check` first; `--time YYYYMMDDTHHMMSS`
 when the file's time is not the dump's): a complete gzip whose start is SQL, stored as the build root's account as
 `fresh-<env>-<time>Z.sql.gz` (0600), never over an existing file; rotated with the other fresh backups (2 kept).
-A backup session's media set is the one named after its environment (`stage`, `prod`), when there is one.
+A backup session's media set is the one named after its environment (`stage`, `prod`), when there is one (see
+"Media sets" below: it is made from that environment); its log and `media` (`set`, `present`) say which set it used or
+that there is none.
 
 **Media sets: a data set's images and uploads.** A data set (`database/data/<set>` in the environment repository,
 made by setup's `make db-dataset` from a LIVE copy and committed) holds rows, not files: its products, categories and
@@ -1667,6 +1669,22 @@ timer: **refresh it** from the project's Tests page (*Media set dev* – its age
 LIVE*; testenv: manage) or `POST /api/v1/media-sets/refresh`, after the data set changes or when it is old (over 30 days
 is shown red). A refresh runs in the background (at most an hour; one at a time per set); a failure keeps the set before
 it and says why. Every session of that data set made afterwards gets it in its shop copy.
+
+**Media sets of an environment: a backup session's images.** A project whose test database is a server backup
+(`TEST_DB_DEFAULT=backup:stage`, `db: backup:<env>`) has no data set to choose images by. Its media set is the one
+named after the environment (`stage`, `prod` or a `STAGE_ENVIRONMENTS` one), made **from that environment**: `make
+media-set ENV=<env> set=<env>`, which without a data set of that name takes `MEDIA_SET_PATHS` (e.g. `"img/p/ img/c/
+img/m/ img/su/ img/st/ img/cms/ img/l/ img/os/"` with `MEDIA_SET_MB=3072` in the project's `env/common.env`) and
+`DEPLOY_PROTECTED_PATHS` alone, with the same exclusions and cap (setup 7.1.0+, `media-set-v2`; an older setup is
+refused with `503`, "too old … bin/update-setup"). A data set's name (`dev`, …) keeps making its set from LIVE. The
+Tests page and `GET /api/v1/media-sets` list a project's environment sets (`kind: environment`, `from: <env>`): the one
+its `TEST_DB_DEFAULT` names and every server environment with a DB backup here (a project whose default is a backup has
+no `dev` row until one is made); refresh one with *Refresh from STAGE* (the label after the environment; prod is LIVE)
+or `POST /api/v1/media-sets/refresh {"project": "delta", "set": "stage"}`. A **files target** (`DEPLOY_MODE=files`)
+is read over its `DEPLOY_SSH` from its code root, as its files backups; one never deployed from here (no
+`env/<env>.env`) gets the file written from `env/<env>.env.example` for the copy and removed after it, exactly as a
+files backup before the first deploy does (bin/backup-projects' own code, under setup's deploy lock); without the
+example it fails saying so. A files target needs setup 7.0.0+ (its `DEPLOY_PATH` is the code root).
 
 **Test targets: where a project's sessions run.** Server OPS decides, not the caller: each project's test target
 (`bin/add-project --target test=…`, the project page in the UI) – `local` (this host, as before) or
@@ -1797,10 +1815,11 @@ Playwright `TEST_RUN_CPUS` (2): at most 7 CPUs together. Then `make build`, the 
 runs the project's after-load scripts in ENV=test's php-fpm (setup 5.13.0+: the trusted commit's
 `config/after-load/common/*.php`, then `config/after-load/test/*.php`, in name order, cwd the shop – search index,
 sitemap and the like); their output is in the session's log, and a failing one fails the create with its name and exit
-code. Before `make test-prepare` the project's media set of the session's data set, when there is one, is copied
-into the session (`content/media/`, so it reaches a remote test target too) and passed as `media=`: setup extracts
-it into ENV=test's shop copy (the session's `media` says when it was made, its files and size; without one the log
-says so and the shop has no images of its own). The shop code of a branch is counted from
+code. Before `make test-prepare` the project's media set of the session's data set (of a backup session: the one
+named after its environment), when there is one, is copied into the session (`content/media/`, so it reaches a remote
+test target too) and passed as `media=`: setup extracts it into ENV=test's shop copy (the session's `media` says which
+`set`, `present`, when it was made, from where, its files and size; without one `present` is false, the log says so
+and the shop has no images of its own). The shop code of a branch is counted from
 the Git listing before anything is read (at most `TEST_CONTENT_FILES` 400 000 files, `TEST_CONTENT_MB` 4096; twice that
 free on the disk), the specs likewise (`TEST_SPECS_FILES` 5000, `TEST_SPECS_MB` 50); what was left out (symlinks,
 special files) is the session's `shop_dropped`. Only `db: "dataset:<name>"`; `backup:prod` is refused (`400`). One live
@@ -1989,8 +2008,8 @@ schemas):
 | `DELETE /test-sessions/{id}` | testenv: manage | `202 {"session": Session}` (status `destroying`; later `destroyed`) |
 | `POST /test-sessions/{id}/snapshot` | testenv: manage | `200 {"run": Run}` with `snapshot`; body `{"path": "/", "role": "guest"}` |
 | `POST /snapshots` | testenv: manage | the same of a real site; body `{"project", "environment": "stage"\|"live", "path"}` |
-| `GET /media-sets[?project=NAME]` | testenv: view | `{"media_sets": [MediaSet…]}`: `set`, `status` (`missing`, `ready`, `refreshing`, `failed`), `created_at`, `age_s`, `bytes`, `files`, `from`, `images`, `categories`, `manufacturers`, `languages`, `refresh {status, started_at, finished_at, by, error}` |
-| `POST /media-sets/refresh` | testenv: manage | `202 {"media_set": MediaSet, "started": true}` (`false`: one is running); body `{"project", "set": "dev"}` |
+| `GET /media-sets[?project=NAME]` | testenv: view | `{"media_sets": [MediaSet…]}`: `set`, `kind` (`data_set`: made from LIVE; `environment`: named after a server environment and made from it - the one `TEST_DB_DEFAULT` names and those with a DB backup), `from` (the environment it is made from), `from_label` (`LIVE`, `STAGE`, …), `status` (`missing`, `ready`, `refreshing`, `failed`), `created_at`, `age_s`, `bytes`, `files`, `data_set` (false: the named paths alone), `images`, `categories`, `manufacturers`, `languages`, `paths`, `refresh {status, started_at, finished_at, by, error}` |
+| `POST /media-sets/refresh` | testenv: manage | `202 {"media_set": MediaSet, "started": true}` (`false`: one is running); body `{"project", "set": "dev"}` (a data set's, from LIVE) or `{"project", "set": "stage"}` (an environment's, from it; setup 7.1.0+ `media-set-v2`, else `503`) |
 | `GET /runs[?session=ID]` | testenv: view | `{"runs": [Run…]}` (newest 200; summaries: no `tests`, `artifacts`, `snapshot`, `errors`) |
 | `POST /runs` | testenv: manage | `202 {"run": Run, "created": true}`; `200 … "created": false` for a known `client_run_id` |
 | `POST /runs/cancel` | testenv: manage | `200 {"cancelled": true, "run": Run\|null}`; body `{"project", "client_run_id"}`; idempotent |
