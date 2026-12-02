@@ -13,7 +13,8 @@
 # --target local is this host, the build root itself and the account's ids; ssh://USER@HOST/PATH a remote server (a Docker
 # context setup-<name> of the account), ENV=... one environment only (target.<env>.env). files:ssh://USER@HOST/PATH and
 # files:local:/PATH are files-only targets (DEPLOY_MODE=files, DEPLOY_SSH, DEPLOY_PATH): no Docker there, setup rsyncs
-# only the code; no Docker context, no APP_UID/APP_GID (the files belong to the SSH user). A rerun keeps
+# only the code, straight into PATH, the shop's code root (setup 7.0.0+; nothing else of setup's is made there); no
+# Docker context, no APP_UID/APP_GID (the files belong to the SSH user). A rerun keeps
 # the clones and the registered target unless --target is given. --remove-target ENV --name NAME deletes one
 # environment's own target.<env>.env (and its Docker context), which then deploys to the shared target.env;
 # it needs no URL and refuses to leave the environment without a target.
@@ -50,8 +51,9 @@ Usage: sudo $0 [--check] [--shared-key] [--monorepo] [--target [ENV=][files:]loc
                  account's ids; local:/PATH = this host, project root PATH (created for $ACCOUNT, or writable by it);
                  ssh://USER@HOST/PATH = a server reached as USER (key: $ROOT/.ssh/id_ed25519),
                  project root PATH; files:ssh://USER@HOST/PATH or files:local:/PATH = files only (no Docker there:
-                 a deploy copies only the code, with rsync; its DB is backed up over ssh, README) - PATH must
-                 exist or be creatable and writable for USER, and rsync installed there.
+                 a deploy copies only the code, with rsync, straight into PATH, the shop's code root - the directory
+                 its web server serves; its DB is backed up over ssh, README) - PATH must exist or be creatable and
+                 writable for USER, and rsync installed there.
                  ENV=... registers one environment (target.<env>.env): stage, prod or one
                  of the project's STAGE_ENVIRONMENTS (e.g. demo=...; without its own target an environment
                  deploys to target.env).
@@ -351,11 +353,27 @@ local_path() {  # local_path ENV SPEC — the project root of a local target, ch
     fi
     echo "$path"
 }
+code_root_check() {  # code_root_check SPEC PATH [USER] — a files target's PATH is the shop's code root itself (setup 7.0.0+
+    # deploys straight into it): refused as setup refuses it – / and the system or shared directories, a home directory
+    # itself (the SSH user's too), a PATH ending in /app (inside a shop or a setup project root)
+    local spec=$1 path=${2%/} user=${3:-} problem=
+    case "$path" in
+        ''|/bin|/boot|/dev|/etc|/home|/lib|/lib64|/media|/mnt|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var|/var/www|/var/lib|/var/tmp|/usr/local|/usr/share)
+            problem="${path:-/} is a system or shared directory" ;;
+        */app) problem="$path ends in /app: give the shop's own directory, not one inside it or a project root" ;;
+        /home/*/*) ;;
+        /home/*) problem="$path is a home directory itself" ;;
+    esac
+    [ -n "$problem" ] || [ -z "$user" ] || [ "$path" != "/home/$user" ] || problem="$path is the home directory of $user"
+    [ "$(tr -cd / <<< "$path" | wc -c)" -ge 2 ] || [ -n "$problem" ] || problem="$path is too close to /"
+    [ -z "$problem" ] || { echo "--target files:$spec: PATH is the shop's code root (the directory its web server serves; a deploy copies the code straight into it) and $problem" >&2; exit 64; }
+}
 files_lines() {  # files_lines ENV SPEC — the target.env lines of a files-only target (SPEC without files:)
     local environment=$1 spec=$2 user host path ssh answer
     if [[ "$spec" == local:* ]]; then
         # This host, another directory: the deploys copy the code into it as $ACCOUNT, with rsync.
         path=$(local_path "$environment" "$spec") || exit
+        code_root_check "$spec" "$path"
         [ "$(canonical "$path")" != "$(canonical "$build_root")" ] \
             || { echo "--target files:$spec: the build root itself; give a directory of its own outside $ROOT" >&2; exit 64; }
         command -v rsync >/dev/null 2>&1 || { echo "--target files:$spec: rsync is not installed on this host (apt install rsync)" >&2; exit 1; }
@@ -376,7 +394,7 @@ files_lines() {  # files_lines ENV SPEC — the target.env lines of a files-only
     [[ "$spec" =~ ^ssh://([a-z_][a-z0-9_.-]*@)?([A-Za-z0-9.-]+)(/[A-Za-z0-9._/-]+)$ ]] \
         || { echo "--target files:$spec: expected files:local:/PATH or files:ssh://USER@HOST/ABSOLUTE/PATH" >&2; exit 64; }
     user=${BASH_REMATCH[1]%@} host=${BASH_REMATCH[2]} path=${BASH_REMATCH[3]%/}
-    [ "${path##*/}" != app ] || { echo "--target files:$spec: PATH is the project root, which holds app/; give ${path%/app}" >&2; exit 64; }
+    code_root_check "$spec" "$path" "$user"
     ssh=${user:+$user@}$host
     if [ "$check" = 1 ]; then
         echo "==> would check over SSH as ${user:-the login} on $host: $path exists (or is created) and is writable, rsync is installed" >&2

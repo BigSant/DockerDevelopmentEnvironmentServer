@@ -888,6 +888,26 @@ class AddProjectTargetTest(ScriptTest):
             self.assertIn("can reach and write", refused.stderr)
             self.assertFalse((self.root / "srv/projects/other_shop").exists(), "nothing is cloned for a refused target")
 
+    def test_a_files_targets_path_is_the_shops_code_root_and_an_unsafe_one_is_refused(self):
+        """setup 7.0.0+ copies a files target's code straight into PATH: a system or shared directory, a home directory
+        itself or a PATH ending in /app is refused before anything is cloned or checked over SSH."""
+        url = "git@bitbucket.org:example-team/alpha_shop.git"
+        for spec, problem in (("stage=files:ssh://deploy@192.0.2.10/var/www", "is a system or shared directory"),
+                              ("stage=files:ssh://deploy@192.0.2.10/home/hosting", "is a home directory itself"),
+                              ("stage=files:ssh://deploy@192.0.2.10/home/deploy/shop/app", "ends in /app"),
+                              ("stage=files:ssh://deploy@192.0.2.10/shop", "too close to /")):
+            with self.subTest(spec=spec):
+                refused = self.run_add("--target", spec, url)
+                self.assertEqual(refused.returncode, 64, refused.stdout + refused.stderr)
+                self.assertIn("PATH is the shop's code root", refused.stderr)
+                self.assertIn(problem, refused.stderr)
+                self.assertFalse((self.root / "srv/projects/alpha_shop").exists(), "nothing is cloned")
+        made = self.run_add("--target", "stage=files:ssh://deploy@192.0.2.10/home/deploy/domains/stage-host.example/public_html/delta",
+                            url, FAKE_SSH_ANSWER="rsync\nwritable\n")
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        self.assertIn("DEPLOY_PATH=/home/deploy/domains/stage-host.example/public_html/delta\n",
+                      (self.root / "srv/projects/alpha_shop/target.stage.env").read_text())
+
     def test_stage_and_prod_get_a_directory_of_their_own_and_a_rerun_keeps_both(self):
         # One host, two project roots: a stage deploy never touches the files prod's containers mount.
         places = self.root / "runtime/alpha"
@@ -941,7 +961,7 @@ class AddProjectTargetTest(ScriptTest):
         self.assertFalse((self.root / "srv").exists() or place.exists(), "--check changes nothing")
         for spec, message in (("files:local", "expected files:local:/PATH or files:ssh://USER@HOST/ABSOLUTE/PATH"),
                               ("files:ftp://x/y", "expected files:local:/PATH or files:ssh://"),
-                              ("files:ssh://deploy@client.example/var/www/shop/app", "give /var/www/shop"),
+                              ("files:ssh://deploy@client.example/var/www/shop/app", "/var/www/shop/app ends in /app"),
                               (f"files:local:{self.root}/srv/projects/other", "belongs to setup-server"),
                               (f"files:local:{build_root}", "the build root itself"),
                               ("ftp://x/y", "(files:local:/PATH or files:ssh://… for files only)")):

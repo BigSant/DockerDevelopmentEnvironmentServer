@@ -599,6 +599,23 @@ class BackupProjectsTest(BackupFixture):
                       refused.stdout + refused.stderr)
         self.assertFalse((shop / "env/stage.env").exists())
 
+    def test_a_files_targets_files_need_setup_7_whose_code_root_is_deploy_path(self):
+        """setup before 7.0.0 used DEPLOY_PATH/app/<env>/public for a files target; from 7.0.0 DEPLOY_PATH is the code root.
+        With an older setup a files target's files backup is refused (and --check says why); a Docker one is not."""
+        shop = self.files_target_fixture()
+        setup = Path(os.environ["SETUP_DIRECTORY"])
+        (setup / "VERSION").write_text("6.0.0\n")
+        check = self.run_script("backup-projects", "--check", "--files", "shop", "stage")
+        self.assertEqual(check.returncode, 1, check.stdout + check.stderr)
+        self.assertIn("setup 6.0.0 would use DEPLOY_PATH/app/stage/public instead; update setup to 7.0.0", check.stderr)
+        refused = self.run_script("backup-projects", "--files", "shop", "stage")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertNotIn("files-backup", self.make_log.read_text() if self.make_log.exists() else "")
+        (setup / "VERSION").write_text("7.0.0\n")
+        done = self.run_script("backup-projects", "--files", "shop", "stage")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("files-backup ENV=stage", self.make_log.read_text())
+
     def test_a_files_backup_without_the_example_is_refused_with_why(self):
         """Without env/stage.env.example nothing can be written: refused before anything runs, saying what is missing
         (and, when origin has the example on a newer commit, that the build root is not moved for a backup)."""

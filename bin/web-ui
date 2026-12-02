@@ -4107,8 +4107,9 @@ class Page:
                  f'<li>Name where it deploys: <b>a target</b> for every environment, or one per environment ({e(TARGET_HINT)}). '
                  'A remote server must be prepared first: <a href="/instructions">Instructions</a>.</li>'
                  '<li>Its type: <b>Docker stack</b> – the project\'s containers run there; <b>Files only</b> – a server without '
-                 'Docker: a deploy copies only the code there (rsync over SSH); its database is backed up over SSH once its DB settings '
-                 'are stored (README: "A files deploy target").</li></ol>')
+                 'Docker: a deploy copies only the code, straight into PATH, the shop\'s code root (the directory its web server '
+                 'serves; nothing else is created there); its database is backed up over SSH once its DB settings are stored '
+                 '(README: "A files deploy target").</li></ol>')
         fields = (text('env_repo', 'Env repo URL', 'git@ssh.bitbucket.org:workspace/shop_docker.git') +
                   text('code_repo', 'Code repo URL (optional)', 'git@ssh.bitbucket.org:workspace/shop.git') +
                   text('name', 'Name (optional)', 'default – the repo name') +
@@ -4128,8 +4129,9 @@ class Page:
         body = steps + '<div class="deck">' + self.form(
             'add-project', 'Add a project', fields,
             note='A new project needs a target: local – this server, the build root; local:/PATH – this server, another '
-                 'directory; ssh://USER@HOST/PATH – another server. Files only: no Docker there, PATH must exist or be creatable '
-                 'and writable for USER, and rsync installed (files:ssh://… or files:local:/PATH in the other lines). An '
+                 'directory; ssh://USER@HOST/PATH – another server. Files only: no Docker there, PATH is the shop\'s code root '
+                 '(the code goes straight into it), it must exist or be creatable and writable for USER, and rsync installed '
+                 '(files:ssh://… or files:local:/PATH in the other lines). An '
                  'environment\'s own target wins over the shared one. For an existing project the fields left empty keep its targets.',
             command='bin/add-project') + '</div>'
         body += '<p><a href="/projects">← Projects</a></p>'
@@ -4183,7 +4185,8 @@ class Page:
                                '</select></label>' + target_field,
                                note='Writes the environment\'s own target.ENV.env; the clones stay as they are. The next deploy goes '
                                     'there, and what runs on the old target stays until it is stopped. Files only: a deploy copies '
-                                    'only the code there (no Docker; its database is backed up over SSH); a Docker context of the old target goes.' + monorepo,
+                                    'only the code, straight into PATH, the shop\'s code root (no Docker; its database is backed up over '
+                                    'SSH); a Docker context of the old target goes.' + monorepo,
                                command=rerun)
         forms += self.form('project-target', 'Add an environment',
                            hidden + self.text_field('environment', 'Environment', 'demo – lowercase letters and digits, 2–16') +

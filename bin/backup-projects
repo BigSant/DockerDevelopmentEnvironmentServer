@@ -317,6 +317,27 @@ def file_paths(directory, environment):
     return list(dict.fromkeys([*profile, *(values.get('BACKUP_FILE_PATHS') or '').split()]))
 
 
+def setup_version():
+    """(major, minor, patch) of the setup checkout make uses (its VERSION file), or None."""
+    try:
+        text = (Path(os.environ.get('SETUP_DIRECTORY') or ROOT / 'setup') / 'VERSION').read_text().strip()
+    except OSError:
+        return None
+    match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)', text)
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def files_code_root_refusal(name, environment):
+    """A files target's DEPLOY_PATH is the shop's code root from setup 7.0.0 on; an older setup reads and writes
+    DEPLOY_PATH/app/<env>/public, which on such a target is no code tree (or, written, a shop copy inside it)."""
+    version = setup_version()
+    if files_target(name, environment) and version is not None and version < (7, 0, 0):
+        return (f'{name} {environment} is a files target, whose DEPLOY_PATH is the shop\'s code root: setup '
+                f'{".".join(map(str, version))} would use DEPLOY_PATH/app/{environment}/public instead; update setup to '
+                '7.0.0 or newer (bin/update-setup)')
+    return None
+
+
 def setup_knows_files():
     """Whether the setup checkout make uses has `make files-backup` (older setup releases do not)."""
     makefile = Path(os.environ.get('SETUP_DIRECTORY') or ROOT / 'setup') / 'docker/project.mk'
@@ -886,6 +907,10 @@ def job(name, environment, kind='daily', progress=False, keep_daily=False):
     if is_files(kind) and not setup_knows_files():
         say(f'{name} {environment}: setup has no make files-backup; update it (bin/update-setup)', error=True)
         return 1
+    refusal = files_code_root_refusal(name, environment) if is_files(kind) else None
+    if refusal:
+        say(refusal, error=True)
+        return 1
     requested = time.time()
     with locked(backups, environment, kind):
         previous, modified = newest_backup(backups, environment, kind)
@@ -1060,6 +1085,10 @@ def check(jobs):
                         'yet; as make pipeline-deploy writes it) and removed after it')
                 if not setup_knows_files():
                     say('    setup has no make files-backup; update it (bin/update-setup)', error=True)
+                    problems += 1
+                refusal = files_code_root_refusal(name, environment)
+                if refusal:
+                    say(f'    {refusal}', error=True)
                     problems += 1
                 _, remove = rotate(series(backups, environment, kind) + [new], kind)
                 say(f'    would delete {len(remove)}' + (f': {" ".join(remove)}' if remove else ''))

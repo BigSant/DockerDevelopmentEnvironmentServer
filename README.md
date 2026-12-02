@@ -239,7 +239,14 @@ and change nothing. Run them with `--check` first.
      on the first connection (it is shown).
    - **`files:ssh://USER@SERVER/PATH`** – a server **without Docker** (a client's server): this worker still builds the release
      in its Docker build container (and may test it there), but a deploy copies only the code there (rsync over SSH, the
-     account's key, as for `ssh://`); nothing runs in containers there. The script logs in as `USER`, checks that `PATH`
+     account's key, as for `ssh://`); nothing runs in containers there. **`PATH` is the shop's code root** – the directory
+     its web server serves (e.g. `/home/USER/domains/example.com/public_html/shop`): setup 7.0.0+ copies the code straight
+     into it and creates nothing else there (no `app/<env>/public`; the deploy history stays here). Refused: `/`, system and
+     shared directories (`/home`, `/var/www`, `/srv`, …), a home directory itself, a `PATH` ending in `/app`. A first deploy
+     into a directory that already holds a shop lists the files it replaces and deletes nothing; `DEPLOY_PROTECTED_PATHS`
+     must name everything there outside Git that a deploy must not overwrite (uploads, `.env`, `.user.ini`, sitemaps, …).
+     A files target deployed with setup before 7.0.0 has its code in `PATH/app/<env>/public`: register that directory as its
+     `PATH` before the next deploy (nothing moves). The script logs in as `USER`, checks that `PATH`
      exists (or creates it) and is writable and that `rsync` is installed there – no Docker check, no Docker context, no
      `APP_UID`/`APP_GID` (the files belong to `USER`). It writes:
 
@@ -706,7 +713,9 @@ sudo setup-server-backup --files shop prod        # a backup of one environment 
   afterwards, and the first deploy writes its file as always. The nightly timer still skips such an environment. Without
   the example it is refused ("has no env/<env>.env: it is not deployed to <env> from here", and that the project must add
   `env/<env>.env.example`); when only a newer origin commit has the example, it says so – the build root is never
-  checked out or pulled for a backup. The nightly run of other projects does not change. A PrestaShop project without `BACKUP_FILE_PATHS`
+  checked out or pulled for a backup.
+  A files target's files are read from its `DEPLOY_PATH` itself, the shop's code root: this needs setup 7.0.0+ (an older
+  setup would read `DEPLOY_PATH/app/<env>/public`, so its files backup is refused, saying so). The nightly run of other projects does not change. A PrestaShop project without `BACKUP_FILE_PATHS`
   needs setup 4.0.0+: an older setup does not back up such a project (`BACKUP_FILE_PATHS is empty`).
 - **How** – setup's `make files-backup ENV=<env> file=…` (setup 3.1.0+; older – "setup has no make files-backup"; from 2.x – a new MAJOR,
   `sudo bin/update-setup v3.1.0`), account `setup`, the same way as the deploy (`DEPLOY_SSH` with its key or a local directory). rsync
