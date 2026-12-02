@@ -1054,11 +1054,15 @@ def plan_install_metrics(form, status):
 
 def backup_refusal(name, environment, state, files):
     """Why a backup of one project environment cannot run here, or None: without env/<env>.env (never deployed from
-    here) a files backup cannot (setup's make files-backup reads it), nor a DB backup unless a files target's DB settings
-    are stored. Older status data (no env_file) is not judged."""
+    here) a DB backup cannot unless a files target's DB settings are stored, nor a files backup unless the environment
+    repository has env/<env>.env.example (setup's make files-backup reads env/<env>.env: bin/backup-projects writes it
+    from the example for the backup). Older status data (no env_file) is not judged."""
     if not isinstance(state, dict) or state.get('env_file') is not False:
         return None
     if not files and (state.get('database') or {}).get('stored'):
+        return None
+    if files and state.get('env_example'):
+        # Before the first deploy: bin/backup-projects writes env/<env>.env from its example for the backup.
         return None
     reason = f'{name} has no env/{environment}.env: it is not deployed to {environment} from here'
     if state.get('env_example') is False:
@@ -1080,7 +1084,7 @@ def plan_backup_local(form, status):
     if name and environment and status is not None:
         entry = next((item for item in status.get('projects', []) if item.get('name') == name), None)
         environments = (entry or {}).get('environments')
-        if isinstance(environments, dict) and environment not in environments:
+        if isinstance(environments, dict) and environment not in environments and not files:
             # The status leaves out an environment with nothing of its own here (no env file, deploy or backup).
             raise Invalid(f'{name} has no env/{environment}.env: it is not deployed to {environment} from here.')
         refusal = backup_refusal(name, environment, (environments or {}).get(environment), files)
@@ -4528,7 +4532,9 @@ class Page:
                 'backup-local', 'Files backup now',
                 f'<input type="hidden" name="project" value="{e(name)}"><input type="hidden" name="environment" value="{e(environment)}">'
                 '<input type="hidden" name="files" value="yes">',
-                note='The same as the nightly files timer does. The target is only read.',
+                note='The same as the nightly files timer does. The target is only read.' + (
+                    f' Not deployed from here yet: env/{e(environment)}.env is written from its example for the backup, '
+                    'as a deploy would write it, and removed after it.' if state.get('env_file') is False else ''),
                 command=f'setup-server-backup --files {name} {environment}') + '</div>'
         return self.layout(f'Files: {name} {environment}', body, section='files')
 
