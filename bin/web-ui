@@ -1052,6 +1052,21 @@ def plan_install_metrics(form, status):
     return Plan('install-metrics', 'Worker metrics', *command('install-metrics', arguments))
 
 
+def backup_refusal(name, environment, state, files):
+    """Why a backup of one project environment cannot run here, or None: without env/<env>.env (never deployed from
+    here) a files backup cannot (setup's make files-backup reads it), nor a DB backup unless a files target's DB settings
+    are stored. Older status data (no env_file) is not judged."""
+    if not isinstance(state, dict) or state.get('env_file') is not False:
+        return None
+    if not files and (state.get('database') or {}).get('stored'):
+        return None
+    reason = f'{name} has no env/{environment}.env: it is not deployed to {environment} from here'
+    if state.get('env_example') is False:
+        reason += (f'; its environment repository has no env/{environment}.env.example either: the project must add it '
+                   'before its first deploy')
+    return reason + '.'
+
+
 def plan_backup_local(form, status):
     name = value(form, 'project', NAME, 'Project')
     environment = form.get('environment', '')
@@ -1062,6 +1077,15 @@ def plan_backup_local(form, status):
     full, files = flag(form, 'full'), flag(form, 'files')
     if full and files:
         raise Invalid('A files backup is not a DB backup: do not tick "full" with it.')
+    if name and environment and status is not None:
+        entry = next((item for item in status.get('projects', []) if item.get('name') == name), None)
+        environments = (entry or {}).get('environments')
+        if isinstance(environments, dict) and environment not in environments:
+            # The status leaves out an environment with nothing of its own here (no env file, deploy or backup).
+            raise Invalid(f'{name} has no env/{environment}.env: it is not deployed to {environment} from here.')
+        refusal = backup_refusal(name, environment, (environments or {}).get(environment), files)
+        if refusal:
+            raise Invalid(refusal)
     arguments = (['--full'] if full else ['--files'] if files else []) + ([name] if name else []) + \
         ([environment] if environment else [])
     what = ' '.join(part for part in (name or 'all projects', environment) if part)
@@ -4262,6 +4286,11 @@ class Page:
                 body += '<p class="note">The application manages a development environment\'s backups; the server\'s DB backup roles do not apply here.</p>'
                 continue
             body += self.backup_list(state)
+            refusal = backup_refusal(name, environment, state, False)
+            if refusal:
+                body += (f'<div class="callout warn"><p>No DB backup now: {e(refusal)}</p></div>'
+                         f'<div class="deck" id="backup-{e(environment)}">' + self.policy_form(name, environment, state) + '</div>')
+                continue
             body += f'<div class="deck" id="backup-{e(environment)}">' + self.policy_form(name, environment, state) + self.form(
                 'backup-local', 'Backup now on the server',
                 f'<input type="hidden" name="project" value="{e(name)}"><input type="hidden" name="environment" value="{e(environment)}">'
@@ -4491,7 +4520,10 @@ class Page:
                 f'<td>{e(size(item["size"]))}</td></tr>' for item in archives) + '</table>')
         else:
             body += '<div class="empty">No files backups yet.</div>'
-        if state.get('file_paths'):
+        refusal = backup_refusal(name, environment, state, True)
+        if refusal:
+            body += f'<div class="callout warn"><p>No files backup: {e(refusal)}</p></div>'
+        elif state.get('file_paths'):
             body += '<div class="deck">' + self.form(
                 'backup-local', 'Files backup now',
                 f'<input type="hidden" name="project" value="{e(name)}"><input type="hidden" name="environment" value="{e(environment)}">'
@@ -8097,7 +8129,7 @@ def handler(accounts):
                 return self.reply(403, page.invalid('Your groups do not give the permission "manage" for this action.'))
             try:
                 plan = builder(form, status()[0] if form.get('action') in ('pipeline', 'project-target', 'backup-policy', 'add-backup-key', 'key-bulk', 'tool-access', 'remove-runner',
-                                                                           'tool-bulk', 'tool-password', 'tool-person') else None)
+                                                                           'tool-bulk', 'tool-password', 'tool-person', 'backup-local') else None)
             except Invalid as error:
                 return self.reply(400, page.invalid(str(error)))
             if plan.kind == 'pipeline':

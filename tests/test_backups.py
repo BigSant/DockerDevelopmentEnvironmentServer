@@ -533,6 +533,24 @@ class BackupProjectsTest(BackupFixture):
         self.assertIn("not a files deploy target", docker.stdout)
         self.assertFalse((shop / ".generated/setup-server/database-prod.json").exists())
 
+    def test_a_files_backup_of_an_environment_never_deployed_from_here_is_refused_with_why(self):
+        """A files target whose DB settings are stored has its database backed up before its first deploy, but its files
+        need setup's make files-backup ENV=stage, which reads env/stage.env: refused before anything runs, saying so."""
+        shop = self.files_target_fixture()
+        self.assertEqual(self.store().returncode, 0)
+        (shop / "env/stage.env").unlink()
+        refused = self.run_script("backup-projects", "--files", "shop", "stage")
+        self.assertEqual(refused.returncode, 65, refused.stdout + refused.stderr)
+        self.assertIn("shop has no env/stage.env: it is not deployed to stage from here", refused.stderr)
+        self.assertNotIn("env.example", refused.stderr, "the project has the example: nothing more to say")
+        (shop / "env/stage.env.example").unlink()
+        refused = self.run_script("backup-projects", "--files", "shop", "stage")
+        self.assertIn("its environment repository has no env/stage.env.example either: the project must add it before its "
+                      "first deploy", refused.stderr)
+        self.assertFalse(list((shop / ".generated/backups").glob("files-*")) if (shop / ".generated/backups").is_dir() else [])
+        check = self.run_script("backup-projects", "--check", "shop", "stage")
+        self.assertNotIn("not deployed", check.stdout + check.stderr, "its database is still backed up (stored settings)")
+
     def test_a_files_targets_database_is_dumped_on_the_target_with_setups_registry_passes(self):
         shop = self.files_target_fixture()
         backups = shop / ".generated/backups"

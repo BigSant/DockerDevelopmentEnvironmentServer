@@ -3434,6 +3434,42 @@ class WebUiTest(Worker):
         self.preview("install-backups", files_at="02:40")
         self.assertEqual(self.sudo_calls("install-backups")[-1], f"-n {self.library}/bin/install-backups --check --files-at 02:40")
 
+    def test_a_backup_of_an_environment_never_deployed_from_here_is_not_offered_and_refused_in_the_preview(self):
+        """alpha_shop's stage is a files target never deployed from here (no env/stage.env, and the environment
+        repository has no env/stage.env.example) whose DB settings are stored: its database is backed up (dumped on the
+        target), but its files are not offered and their preview is refused with why, before anything runs. A stage
+        without stored DB settings is refused for a DB backup too."""
+        app = self.tree.projects / "alpha_shop/app"
+        (app / "env/common.env").write_text('PROJECT_NAME=alpha\nPROFILE=prestashop\n')
+        (self.tree.projects / "alpha_shop/target.stage.env").write_text(
+            "DEPLOY_MODE=files\nDEPLOY_SSH=deploy@client.example\nDEPLOY_PATH=/var/www/alpha\n")
+        stored = app / ".generated/setup-server/database-stage.json"
+        stored.parent.mkdir(parents=True)
+        stored.write_text(json.dumps({"DATABASE_HOST": "127.0.0.1", "DATABASE_PORT": "3306", "DATABASE_NAME": "alpha",
+                                      "DATABASE_USER": "alpha", "DATABASE_PASSWORD": "never-shown"}))
+        why = ("alpha_shop has no env/stage.env: it is not deployed to stage from here; its environment repository has no "
+               "env/stage.env.example either: the project must add it before its first deploy.")
+        body = self.request("GET", "/project/alpha_shop?fresh=1")[2]
+        self.assertIn("setup-server-backup [--full] alpha_shop stage", body, "its database is backed up (stored settings)")
+        status, _, body = self.request("GET", "/files/alpha_shop/stage")
+        self.assertEqual(status, 200, body)
+        self.assertIn(f"No files backup: {why}", body)
+        self.assertNotIn("setup-server-backup --files alpha_shop stage", body)
+        status, _, page = self.preview("backup-local", project="alpha_shop", environment="stage", files="yes")
+        self.assertIn(why, page)
+        self.assertFalse(self.sudo_calls("backup-projects"), "nothing ran, not even --check")
+        self.preview("backup-local", project="alpha_shop", environment="stage")
+        self.assertEqual(self.sudo_calls("backup-projects")[-1], f"-n {self.library}/bin/backup-projects --check alpha_shop stage")
+        stored.unlink()
+        (app / "env/stage.env.example").write_text("DOMAIN=stage.alpha.example\n")
+        self.request("GET", "/project/alpha_shop?fresh=1")  # the status is read again (cached for a few seconds)
+        status, _, page = self.preview("backup-local", project="alpha_shop", environment="stage", full="yes")
+        self.assertIn("alpha_shop has no env/stage.env: it is not deployed to stage from here.", page)
+        self.assertNotIn("env.example either", page, "the example exists: only the first deploy is missing")
+        self.preview("backup-local", project="alpha_shop", environment="prod", files="yes")
+        self.assertEqual(self.sudo_calls("backup-projects")[-1],
+                         f"-n {self.library}/bin/backup-projects --check --files alpha_shop prod")
+
     def test_backup_forms_pass_the_weekly_time_the_fresh_permission_and_full(self):
         self.preview("install-backups", at="02:15", full_at="Sat 05:00")
         self.assertEqual(self.sudo_calls("install-backups"),
@@ -3666,6 +3702,12 @@ class WebUiTest(Worker):
                          "--grant alpha_shop:demo=docker --grant alpha_shop:prod=full --grant beta_docker:stage=docker")
         self.preview("add-backup-key", key_name="tomas", merge="yes", grants="shop-two:demo=phpfpm")
         self.assertIn("--grant shop-two:demo=phpfpm", self.sudo_calls("add-backup-key")[-1])
+        # Listed but never deployed from here (no env/demo.env): no backup to make yet, and the preview says why.
+        status, _, body = self.preview("backup-local", project="alpha_shop", environment="demo")
+        self.assertEqual(status, 400, body)
+        self.assertIn("alpha_shop has no env/demo.env: it is not deployed to demo from here", body)
+        (alpha / "env/demo.env").write_text("DOMAIN=demo.alpha.example\n")
+        self.request("GET", "/project/alpha_shop?fresh=1")
         self.assertEqual(self.preview("backup-local", project="alpha_shop", environment="demo")[0], 200)
 
     def test_a_deploy_starts_the_custom_pipeline_with_its_variables_and_the_projects_token(self):

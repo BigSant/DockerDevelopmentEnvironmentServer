@@ -644,7 +644,12 @@ def project(build_root, errors):
         # them declares it before its first deploy, as the backups read it.
         database = database_settings(directory, environment) if mode == 'files' else None
         declared = declared or bool(database and database['stored'])
-        state = {'declared': declared, 'compose_project': f"{entry['project_name']}-{environment}", 'mode': mode,
+        state = {'declared': declared,
+                 # env/<env>.env (written by a deploy from here) and its example in the environment repository: a files
+                 # backup (setup's make files-backup) needs the first, a first deploy the second.
+                 'env_file': (directory / f'env/{environment}.env').is_file(),
+                 'env_example': (directory / f'env/{environment}.env.example').is_file(),
+                 'compose_project': f"{entry['project_name']}-{environment}", 'mode': mode,
                  'context': None if mode == 'files' else values.get('DEPLOY_CONTEXT') or 'default',
                  'deploys': None, 'backups': None,
                  'full_backups': None, 'fresh_backups': None, 'files_backups': None, 'backup_files': [],

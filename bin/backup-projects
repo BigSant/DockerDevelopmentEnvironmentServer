@@ -224,6 +224,15 @@ def declared(build_root, kind='daily'):
     return directory, environments
 
 
+def not_deployed(project, directory, environment):
+    """Why an environment without env/<env>.env gets no backup here (and what the project lacks for its first deploy)."""
+    reason = f'{project} has no env/{environment}.env: it is not deployed to {environment} from here'
+    if directory is not None and not (directory / f'env/{environment}.env.example').is_file():
+        reason += (f'; its environment repository has no env/{environment}.env.example either: the project must add it '
+                   'before its first deploy')
+    return reason
+
+
 def is_files(kind):
     """The files kinds (files, fresh-files): one series, files-<env>-…Z.tar.gz."""
     return KINDS[kind][0] == 'files'
@@ -866,8 +875,10 @@ def plan(arguments, kind='daily'):
         if rest:
             if rest[0] not in server_environments(directory):
                 raise Refused('ENV must be stage, prod or one of the project\'s STAGE_ENVIRONMENTS')
-            if rest[0] not in environments:
-                raise Refused(f'{project} has no env/{rest[0]}.env: it is not deployed to {rest[0]} from here')
+            # A files backup is setup's make files-backup ENV=<env>, which reads env/<env>.env: a files target's stored DB
+            # settings declare its database (dumped here), not the environment setup needs for its files.
+            if rest[0] not in environments or (is_files(kind) and not (directory / f'env/{rest[0]}.env').is_file()):
+                raise Refused(not_deployed(project, directory, rest[0]))
             environments = rest[:1]
         if not environments:
             raise Refused(f'{project} has no env/<stage|prod|…>.env: nothing deployed from here yet')
