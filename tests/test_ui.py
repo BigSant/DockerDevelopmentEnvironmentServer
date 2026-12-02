@@ -3639,12 +3639,13 @@ class WebUiTest(Worker):
         self.assertEqual(sent, {"target": {"type": "pipeline_ref_target", "ref_type": "branch", "ref_name": "main",
                                            "selector": {"type": "custom", "pattern": "deploy-production"}},
                                 "variables": [{"key": "REF", "value": "v1.2.0"}, {"key": "IMAGES", "value": "yes"},
-                                              {"key": "ROLLBACK", "value": "no"}, {"key": "BACKUP", "value": "yes"}]})
+                                              {"key": "BACKUP", "value": "yes"}]})
         self.assertIn("https://bitbucket.org/example-team/alpha_shop/pipelines/results/42", page)
         self.assertRegex(self.log.read_text(), r"pipeline alpha_shop: POST /repositories/example-team/alpha_shop/pipelines/ "
-                                               r"deploy-production branch=main REF=v1\.2\.0 IMAGES=yes ROLLBACK=no BACKUP=yes "
+                                               r"deploy-production branch=main REF=v1\.2\.0 IMAGES=yes BACKUP=yes "
                                                r"\(token BITBUCKET_ACCESS_TOKEN_ALPHA_SHOP\) -> HTTP 201 #42")
-        self.assertNotIn("CACHE", json.dumps(sent), "without the box the pipeline's CACHE=auto decides")
+        self.assertNotIn("CACHE", json.dumps(sent), "without the box the project's cache script decides")
+        self.assertNotIn("ROLLBACK", json.dumps(sent), "sent only when asked for")
         status, _, body = self.preview("pipeline", project="alpha_shop", pipeline="deploy-production",
                                        ref="v1.2.0", cache="yes")
         self.assertEqual(status, 200, body)
@@ -3654,6 +3655,69 @@ class WebUiTest(Worker):
         written = self.everything_written() + body + page
         self.assertNotIn(PROJECT_TOKEN, written)
         self.assertNotIn(GENERAL_TOKEN, written)
+
+    def write_pipelines(self, text):
+        (self.tree.projects / "alpha_shop/app/bitbucket-pipelines.yml").write_text(text)
+
+    SETUP_6_PIPELINES = (
+        "definitions:\n  steps:\n    - step: &deploy\n        name: Deploy\n        script:\n          - make pipeline-deploy\n"
+        "pipelines:\n  custom:\n    deploy-stage:\n      - variables: &variables\n        - name: REF\n"
+        "        - name: IMAGES\n        - name: CRON\n        - name: BACKUP\n        - name: CACHE\n"
+        "        - name: MEDIA_VERSION\n      - step:\n          <<: *deploy\n    deploy-production:\n"
+        "      - variables: *variables\n    rollback-stage:\n      - variables: &rollback-variables\n"
+        "        - name: REF\n        - name: IMAGES\n    rollback-production:\n      - variables: *rollback-variables\n")
+
+    def test_setup_6_pipelines_get_rollback_forms_and_project_variables(self):
+        self.write_pipelines(self.SETUP_6_PIPELINES)
+        project = self.request("GET", "/project/alpha_shop?fresh=1")[2]
+        self.assertIn('name="pipeline" value="rollback-stage"', project)
+        self.assertIn('name="pipeline" value="rollback-production"', project)
+        self.assertNotIn('name="rollback"', project, "no ROLLBACK box: the rollback is a pipeline")
+        self.assertIn("CACHE=yes – for the project", project)
+        self.assertIn("Declared: CACHE, MEDIA_VERSION.", project)
+        status, _, body = self.preview("pipeline", project="alpha_shop", pipeline="rollback-production", ref="abc1234",
+                                       images="yes")
+        self.assertEqual(status, 200, body)
+        self.assertIn("Roll back PROD", body)
+        self.confirm(body)
+        sent = [request for request in self.api.requests if request[0] == "POST"][-1][3]
+        self.assertEqual(sent["target"]["selector"]["pattern"], "rollback-production")
+        self.assertEqual(sent["variables"], [{"key": "REF", "value": "abc1234"}, {"key": "IMAGES", "value": "yes"}])
+        status, _, body = self.preview("pipeline", project="alpha_shop", pipeline="deploy-stage", cache="yes",
+                                       variables="MEDIA_VERSION=yes\n")
+        self.assertEqual(status, 200, body)
+        self.confirm(body)
+        sent = [request for request in self.api.requests if request[0] == "POST"][-1][3]
+        self.assertEqual(sent["variables"][-2:], [{"key": "CACHE", "value": "yes"}, {"key": "MEDIA_VERSION", "value": "yes"}])
+        for variables, why in (("OTHER=1", "not declared"), ("REF=v1", "setup's own"), ("DEPLOY_ENV=x", "reserved prefix"),
+                               ("lower=1", "not a name"), ("MEDIA_VERSION=" + "x" * 1025, "too long")):
+            with self.subTest(why=why):
+                self.assertEqual(self.preview("pipeline", project="alpha_shop", pipeline="deploy-stage",
+                                              variables=variables)[0], 400)
+        status, _, body = self.preview("pipeline", project="alpha_shop", pipeline="deploy-stage", rollback="yes")
+        self.assertEqual(status, 400)
+        self.assertIn("use &quot;Roll back&quot;", body)
+
+    def test_setup_5_pipelines_keep_rollback_on_the_deploy(self):
+        self.write_pipelines("pipelines:\n  custom:\n    deploy-stage:\n      - variables: &variables\n        - name: REF\n"
+                             "        - name: IMAGES\n        - name: ROLLBACK\n        - name: BACKUP\n"
+                             "    deploy-production:\n      - variables: *variables\n")
+        project = self.request("GET", "/project/alpha_shop?fresh=1")[2]
+        self.assertNotIn('value="rollback-stage"', project)
+        self.assertIn('name="rollback"', project)
+        self.assertNotIn('name="cache"', project, "the project declares no CACHE")
+        self.assertEqual(self.preview("pipeline", project="alpha_shop", pipeline="rollback-stage")[0], 400)
+        status, _, body = self.preview("pipeline", project="alpha_shop", pipeline="deploy-stage", rollback="yes")
+        self.assertEqual(status, 200, body)
+        self.confirm(body)
+        sent = [request for request in self.api.requests if request[0] == "POST"][-1][3]
+        self.assertIn({"key": "ROLLBACK", "value": "yes"}, sent["variables"])
+
+    def test_without_a_pipelines_file_both_ways_are_offered(self):
+        project = self.request("GET", "/project/alpha_shop?fresh=1")[2]
+        self.assertIn('value="rollback-stage"', project)
+        self.assertIn('name="rollback"', project)
+        self.assertIn("Only for setup 6 pipelines", project)
 
     def test_backup_now_uses_the_general_token_and_a_redirect_is_not_followed(self):
         status, _, body = self.preview("pipeline", project="shop-two", pipeline="backup-now", branch="master")
