@@ -1442,7 +1442,12 @@ class WebUiTest(Worker):
         self.assertEqual((status, body), (200, {"sessions": []}))
         self.assertEqual(self.api_call("/api/v1/test-sessions", watcher, method="POST")[0], 403)
         post = lambda path, body, method="POST": self.json_call(method, path, viewer, body)
-        self.assertEqual(post("/api/v1/test-sessions", {"project": "alpha_shop", "db": "backup:prod"})[0], 400)
+        status, _, answer = post("/api/v1/test-sessions", {"project": "alpha_shop", "db": "backup:demo"})
+        self.assertEqual((status, answer.get("reason")), (409, "no_backup"), "a backup session needs a backup here")
+        status, _, answer = post("/api/v1/test-sessions", {"project": "alpha_shop", "db": "backup:prod"})
+        self.assertEqual((status, answer.get("reason")), (503, "host_unconfigured"),
+                         "the fixture's prod backup is found: the create goes on to the host's gates")
+        self.assertEqual(post("/api/v1/test-sessions", {"project": "alpha_shop", "db": "backup:../x"})[0], 400)
         self.assertEqual(post("/api/v1/test-sessions", {"project": "nope", "db": "dataset:dev"})[0], 404)
         self.assertEqual(post("/api/v1/test-sessions", {"project": "alpha_shop", "db": "dataset:dev", "ttl_minutes": "x"})[0], 400)
         for body in ({"project": "--help", "db": "dataset:dev"}, {"project": "alpha_shop", "db": "dataset:dev", "env_ref": "--manage"}):
