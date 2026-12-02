@@ -1899,8 +1899,27 @@ class SessionApiTest(Base):
         self.session(status="destroyed")
         self.refused(409, self.ts.extend, data["id"], 10)
 
+    def test_a_backup_session_takes_the_newest_backup_of_its_environment(self):
+        backups = self.project / "app/.generated/backups"
+        backups.mkdir(parents=True, exist_ok=True)
+        for name in ("worker-stage-20261201T010000Z.sql.gz", "fresh-stage-20261202T120000Z.sql.gz",
+                     "worker-prod-20261203T010000Z.sql.gz", "files-stage-20261204T010000Z.tar.gz", "notes.txt"):
+            (backups / name).write_bytes(b"x")
+        found = self.ts.newest_db_backup(self.project, "stage")
+        self.assertEqual(found["file"], "fresh-stage-20261202T120000Z.sql.gz")
+        self.assertEqual(found["created_at"], "2026-12-02T12:00:00Z")
+        self.assertIsNone(self.ts.newest_db_backup(self.project, "demo"))
+
+    def test_without_db_the_project_default_is_used(self):
+        common = self.project / "app/env/common.env"
+        common.write_text(common.read_text() + "TEST_DB_DEFAULT=backup:stage\n")
+        options = self.options(db=None)
+        self.refused(409, self.ts.create, options, reason="no_backup")
+        self.assertEqual(options.db, "backup:stage")
+
     def test_a_session_is_refused_with_its_reason(self):
-        self.assertIn("not supported yet", self.refused(400, self.ts.create, self.options(db="backup:prod"))["error"])
+        self.refused(409, self.ts.create, self.options(db="backup:prod"), reason="no_backup")
+        self.refused(400, self.ts.create, self.options(db="backup:../x"))
         self.refused(400, self.ts.create, self.options(db="dev"))
         self.refused(404, self.ts.create, self.options(project="nope"))
         self.refused(400, self.ts.create, self.options(ttl=361))

@@ -29,7 +29,7 @@ limits, which a timeout, a cancel or reconcile removes. Results: $ROOT/test-runs
 artifacts of the tests that did not pass); kept TEST_RUN_KEEP_DAYS (7) and within TEST_RUNS_TOTAL_MB.
 
 Usage (as the UI calls it, --OPTION=VALUE; every value is checked again here):
-  test-session create --project=P --db=dataset:NAME [--env-ref=REF] [--shop-ref=REF] [--ttl=MINUTES]
+  test-session create --project=P [--db=dataset:NAME|backup:ENV] [--env-ref=REF] [--shop-ref=REF] [--ttl=MINUTES]
                       [--client-run-id=K] --by=CALLER
   test-session list | show --id=ID | extend --id=ID --minutes=M | destroy --id=ID --by=CALLER
   test-session run --by=CALLER [--manage] < REQUEST.json     (README "Test environments")
@@ -43,6 +43,7 @@ Usage (as the UI calls it, --OPTION=VALUE; every value is checked again here):
 """
 
 import argparse
+import calendar
 import contextlib
 import fcntl
 import hashlib
@@ -98,6 +99,12 @@ RUN_ID = re.compile(r'(?:run|snap)-[0-9a-f]{12}')
 REF = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,99}')
 COMMIT = re.compile(r'[0-9a-f]{40}')
 DATASET = re.compile(r'dataset:([a-z0-9][a-z0-9_-]{0,63})')
+# db=backup:<env>: the project's newest DB backup of that environment (bin/backup-projects or bin/backup-import), loaded
+# by setup's make test-prepare backup=FILE (test-from-backup-v1; TEST_ANONYMIZE in the project's env/common.env decides
+# whether setup anonymises it). Every DB series qualifies: setup drops the registry's skip tables' data either way.
+BACKUP_DB = re.compile(r'backup:([a-z][a-z0-9]{1,15})')
+BACKUP_FILE = re.compile(r'(worker|full|fresh|fresh-full)-([a-z][a-z0-9]{1,15})-(\d{8}T\d{6})Z\.sql\.gz')
+BACKUP_CAPABILITY = 'test-from-backup-v1'
 CALLER = re.compile(r'[A-Za-z0-9._@:-]{1,80}')
 CLIENT_RUN_ID = re.compile(r'[A-Za-z0-9._:-]{1,100}')
 ROLE = re.compile(r'[a-z][a-z0-9_-]{0,31}')
@@ -1904,7 +1911,7 @@ def archive_session(project):
 
 
 def public_session(data):
-    shown = {key: data.get(key) for key in ('id', 'project', 'status', 'db', 'env_ref', 'env_commit', 'env_branch',
+    shown = {key: data.get(key) for key in ('id', 'project', 'status', 'db', 'db_backup', 'env_ref', 'env_commit', 'env_branch',
                                             'tests_commit', 'tests_source', 'shop_ref', 'shop_ref_used', 'shop_commit',
                                             'shop_source',
                                             'shop_dropped', 'step', 'error', 'created_by', 'active_run', 'domain',
@@ -2026,11 +2033,17 @@ def session_budget(limits):
 def create(options):
     limits = settings()
     root = build_root(options.project)
-    match = DATASET.fullmatch(options.db or '')
-    if (options.db or '').startswith('backup:'):
-        raise Refusal(400, 'db: backup:… is not supported yet (it needs anonymisation first); use dataset:<name>')
-    if not match:
-        raise Refusal(400, 'db: dataset:<name>')
+    if not options.db:
+        # The project's default (TEST_DB_DEFAULT in its env/common.env), so a caller need not know the source.
+        options.db = env_value(env_repo(root) / 'env/common.env', 'TEST_DB_DEFAULT') or ''
+    if not (DATASET.fullmatch(options.db or '') or BACKUP_DB.fullmatch(options.db or '')):
+        raise Refusal(400, 'db: dataset:<name> or backup:<env> (or TEST_DB_DEFAULT in the project\'s env/common.env)')
+    backup = None
+    if BACKUP_DB.fullmatch(options.db):
+        backup = newest_db_backup(root, BACKUP_DB.fullmatch(options.db)[1])
+        if backup is None:
+            raise Refusal(409, f'{options.project} has no DB backup of {options.db[7:]} here (bin/backup-projects, or '
+                               'bin/backup-import for a project without that target)', 'no_backup')
     for key in ('env_ref', 'shop_ref'):
         if getattr(options, key) and not REF.fullmatch(getattr(options, key)):
             raise Refusal(400, f'{key}: a branch, tag or commit')
@@ -2050,6 +2063,8 @@ def create(options):
     require_setup(MEDIA_CAPABILITY, '5.14.0')
     # A run's specs may read the shop's code (/e2e/shop, AUTOTEST_SHOP_SOURCE): setup mounts it.
     require_setup('e2e-shop-source-v1', '5.15.0')
+    if backup:
+        require_setup(BACKUP_CAPABILITY, '6.0.0', 'test sessions from a backup')
     with on_host(remote):
         require_engine()
     # The newest of origin first (a tests-only project is fetched by nothing else), then the trusted commit of it.
@@ -2085,6 +2100,7 @@ def create(options):
         directory.mkdir(parents=True, mode=0o750)
         moment = now()
         data = {'id': 'ts-' + secrets.token_hex(6), 'project': options.project, 'status': 'creating', 'db': options.db,
+                'db_backup': backup,
                 'env_ref': options.env_ref or branch, 'env_commit': commit, 'env_branch': branch,
                 # Known now when env_ref is trusted (the specs are that commit's); else once creating has fetched them.
                 'tests_commit': commit if (trusted_ref or not options.env_ref) else None,
@@ -2281,7 +2297,9 @@ def create_worker(identifier):
     limits = settings()
     root = build_root(project)
     tree, content = directory / 'repo', directory / 'content'
-    dataset = DATASET.fullmatch(data['db'])[1]
+    found = DATASET.fullmatch(data['db'])
+    # A backup session's media set is named after its environment (a data set's after the set).
+    dataset = found[1] if found else BACKUP_DB.fullmatch(data['db'])[1]
     step = 'clone'
 
     def advance(name, **fields):
@@ -2332,7 +2350,8 @@ def create_worker(identifier):
         check_budget(app, limits)
         media, media_shown = session_media(project, dataset, content, place, log)
         advance('test-prepare', media=media_shown)
-        for step, target, arguments in (('test-prepare', 'test-prepare', (f'set={dataset}', *media)),
+        source = session_backup(project, data, content, place, log) if data.get('db_backup') else (f'set={dataset}',)
+        for step, target, arguments in (('test-prepare', 'test-prepare', (*source, *media)),
                                         ('e2e-install', 'e2e-install', (f'container={identifier}',))):
             advance(step)
             if make(log, app, target, *arguments):
@@ -4622,6 +4641,43 @@ def media_worker(project, name, by):
     with locked(MEDIA / '.lock'):
         write_json(files['state'], {**(read_json(files['state']) or {}), 'status': 'failed' if error else 'ready',
                                     'finished_at': now(), 'error': error, 'worker': None})
+
+
+def newest_db_backup(root, environment):
+    """{file, created_at, bytes} of the newest DB backup of one environment in the build root's .generated/backups (any
+    series: worker, fresh, full, fresh-full), or None."""
+    directory = env_repo(root) / '.generated/backups'
+    found = []
+    with contextlib.suppress(OSError):
+        for path in directory.iterdir():
+            match = BACKUP_FILE.fullmatch(path.name)
+            if match and match[2] == environment and path.is_file() and not path.is_symlink():
+                found.append((match[3], path))
+    if not found:
+        return None
+    stamp, path = max(found)
+    moment = calendar.timegm(time.strptime(stamp, '%Y%m%dT%H%M%S'))
+    return {'file': path.name, 'env': environment, 'created_at': iso(moment), 'bytes': path.stat().st_size}
+
+
+def session_backup(project, data, content, place, log):
+    """The session's DB backup copied into its content (it reaches a remote test target with the rest): the make
+    argument of make test-prepare."""
+    backup = data['db_backup']
+    if not BACKUP_FILE.fullmatch(backup.get('file') or ''):
+        raise RuntimeError('the session names no valid DB backup')
+    source = env_repo(build_root(project)) / '.generated/backups' / backup['file']
+    if not source.is_file() or source.is_symlink():
+        raise RuntimeError(f'the DB backup {backup["file"]} is gone (rotated since the session was created)')
+    target = real_directory_below(content, 'database') / backup['file']
+    with contextlib.suppress(FileNotFoundError):
+        target.unlink()
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copyfile(source, target)
+    say(log, f'DB backup {backup["file"]} ({backup.get("env")}, made {backup.get("created_at")}, {backup.get("bytes")} bytes)')
+    return (f'backup={place / "database" / backup["file"]}',)
 
 
 def session_media(project, dataset, content, place, log):

@@ -1495,6 +1495,8 @@ class TestenvPlan:
 
 
 TESTENV_DATASET = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
+# A session's database: a data set, the newest DB backup of an environment, or empty for the project's TEST_DB_DEFAULT.
+TESTENV_DB = re.compile(r'dataset:[a-z0-9][a-z0-9_-]{0,63}|backup:[a-z][a-z0-9]{1,15}')
 TESTENV_PATTERN_LIMIT = 1000
 
 
@@ -1504,8 +1506,11 @@ def testenv_project_back(project):
 
 def plan_testenv_create(form, status):
     project = value(form, 'project', NAME, 'Project', required=True)
-    dataset = value(form, 'dataset', TESTENV_DATASET, 'Data set') or 'dev'
-    body = {'project': project, 'db': f'dataset:{dataset}'}
+    database = value(form, 'db', TESTENV_DB, 'Database')
+    dataset = value(form, 'dataset', TESTENV_DATASET, 'Data set')
+    body = {'project': project}
+    if database or dataset:
+        body['db'] = database or f'dataset:{dataset}'
     for key, label in (('env_ref', 'Environment ref'), ('shop_ref', 'Shop ref')):
         given = git_ref(form, key, label)
         if given:
@@ -5720,7 +5725,10 @@ class Page:
                   if isinstance(self.origin, dict) and self.origin.get('commit') and self.testenv_live(session)
                   and session.get('env_branch') == self.origin.get('branch')
                   and session.get('env_commit') != self.origin.get('commit') else []),
-                ('Data set', e(session.get('db') or '?')),
+                ('Database', e(session.get('db') or '?') + (
+                    f' <span class="muted">{e(session["db_backup"].get("file", ""))}, made '
+                    f'{e(session["db_backup"].get("created_at", ""))}</span>'
+                    if isinstance(session.get('db_backup'), dict) else '')),
                 ('Expires', f'{self.testenv_time(session.get("expires_at"))} <span class="muted">(at most '
                             f'{self.testenv_time(session.get("max_expires_at"))})</span>'),
                 ('URL', e(session.get('url') or '—') + (f' <span class="muted">{e(session.get("reachable"))}</span>'
@@ -5854,7 +5862,8 @@ class Page:
         hidden = f'<input type="hidden" name="project" value="{e(name)}">'
         if not live:
             forms += self.form('testenv-create', 'Create a session',
-                               hidden + self.text_field('dataset', 'Data set', 'dev') +
+                               hidden + self.text_field('db', 'Database (optional)',
+                                                        'backup:stage, backup:prod or dataset:dev; empty = the project\'s TEST_DB_DEFAULT') +
                                self.text_field('env_ref', 'Environment ref (optional)', 'the deploy branch') +
                                self.text_field('shop_ref', 'Shop ref (optional)', 'the code repository\'s current branch') +
                                self.text_field('ttl', 'TTL in minutes (optional)', '120'),
@@ -6856,7 +6865,7 @@ TESTENV_ANSWER_LIMIT = 16 * 1024 * 1024
 TESTENV_ROUTES = (
     ('GET', '/test-sessions', 'view', 'Every test session (an isolated ENV=test of a project in its own clone on this server).',
      (200, 503)),
-    ('POST', '/test-sessions', 'manage', 'Create a test session: {project, db: "dataset:<name>", env_ref?, shop_ref?, '
+    ('POST', '/test-sessions', 'manage', 'Create a test session: {project, db?: "dataset:<name>" | "backup:<env>" (default: the project\'s TEST_DB_DEFAULT), env_ref?, shop_ref?, '
                                           'ttl_minutes?, client_run_id?} → 202 {session} (status creating; poll it). The host-side '
                                           'tree is always a trusted commit (env_ref when trusted, else the deploy branch); an '
                                           'untrusted env_ref gives only its tests/playwright and config/playwright. 409 with '
@@ -7142,7 +7151,8 @@ TESTENV_SCHEMAS = {
         'status': {'type': 'string', 'enum': ['creating', 'ready', 'failed', 'destroying', 'destroyed', 'expired'],
                    'description': 'expired: reconcile tore it down at expires_at; destroyed: DELETE; failed: creating '
                                   'stopped at step (error says why), a new POST replaces it'},
-        'db': {'type': 'string', 'description': 'as given: dataset:<name>'},
+        'db': {'type': 'string', 'description': 'as given: dataset:<name> or backup:<env>'},
+        'db_backup': {'type': ['object', 'null'], 'description': 'backup:<env>: the DB backup used (file, env, created_at, bytes)'},
         'env_ref': {'type': 'string', 'description': 'as given, else the deploy branch'},
         'env_commit': {'type': 'string', 'description': 'the trusted commit whose Makefile, env and compose files run'},
         'env_branch': {'type': 'string', 'description': 'the trusted branch that contains env_commit'},
