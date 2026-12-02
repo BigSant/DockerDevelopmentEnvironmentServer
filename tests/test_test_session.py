@@ -1761,11 +1761,13 @@ class MediaSetTest(Base):
     its age and size, copied into a session of that data set and passed to its make test-prepare."""
 
     FAKE_MAKE = """#!/bin/sh
-for argument; do case "$argument" in file=*) file="${argument#file=}";; set=*) name="${argument#set=}";; esac; done
+for argument; do case "$argument" in file=*) file="${argument#file=}";; set=*) name="${argument#set=}";; ENV=*) from="${argument#ENV=}";; esac; done
 echo "make $* in $PWD"
+[ -f env/stage.env ] && echo "env/stage.env: $(tr '\n' '|' < env/stage.env)"
+echo "lock=${SETUP_TEST_LOCK:-}"
 [ -f "$(dirname "$0")/make.fail" ] && { echo "rsync: connection refused"; exit 2; }
 printf 'media' > "$file"
-printf '{"set": "%s", "from": "prod", "files": 3, "bytes": 1234, "images": 2, "languages": ["lt-LT"]}' "$name" > "$file.json"
+printf '{"set": "%s", "from": "%s", "files": 3, "bytes": 1234, "images": 2, "languages": ["lt-LT"]}' "$name" "$from" > "$file.json"
 """
 
     def make_script(self):
@@ -1815,7 +1817,7 @@ printf '{"set": "%s", "from": "prod", "files": 3, "bytes": 1234, "images": 2, "l
         _, calls = self.ready_session()
         prepare = next(arguments for target, arguments, _, _ in calls if target == "test-prepare")
         self.assertEqual(prepare, ("set=dev",), "no media set: test-prepare as before")
-        self.assertIsNone(self.ts.find_session(self.ts.sessions()[0]["id"]).get("media"))
+        self.assertEqual(self.ts.find_session(self.ts.sessions()[0]["id"]).get("media"), {"set": "dev", "present": False})
         self.make_script()
         self.ts.media_refresh("alpha", "dev", "user:ann", True)
         self.ts.media_worker("alpha", "dev", "user:ann")
@@ -1827,7 +1829,120 @@ printf '{"set": "%s", "from": "prod", "files": 3, "bytes": 1234, "images": 2, "l
         self.assertEqual(prepare, ("set=dev", f"media={content / 'media/media.tar.gz'}"))
         self.assertIn("media/media.tar.gz", files)
         self.assertEqual((session["media"]["files"], session["media"]["bytes"], session["media"]["from"]), (3, 1234, "prod"))
+        self.assertEqual((session["media"]["set"], session["media"]["present"]), ("dev", True))
         self.assertEqual(self.ts.public_session(session)["media"]["files"], 3)
+
+    # delta: no data set, its test DB is always the newest STAGE backup, its STAGE a files target never deployed here.
+    def backup_project(self):
+        common = self.project / "app/env/common.env"
+        common.write_text(common.read_text() + "TEST_DB_DEFAULT=backup:stage\n")
+        backups = self.project / "app/.generated/backups"
+        backups.mkdir(parents=True, exist_ok=True)
+        (backups / "worker-stage-20261201T010000Z.sql.gz").write_bytes(b"x")
+
+    def test_an_environments_set_is_made_from_that_environment_and_listed_after_it(self):
+        self.make_script()
+        self.backup_project()
+        (self.project / "app/env/stage.env").write_text("DEPLOY_PATH=/srv/stage\n")
+        self.assertEqual([(item["set"], item["kind"], item["from"], item["from_label"], item["status"])
+                          for item in self.ts.media_list("alpha")], [("stage", "environment", "stage", "STAGE", "missing")],
+                         "the environment TEST_DB_DEFAULT names; no dev row for a project whose default is a backup")
+        (self.project / "app/.generated/backups/fresh-prod-20261201T010000Z.sql.gz").write_bytes(b"x")
+        self.assertEqual([item["set"] for item in self.ts.media_list("alpha")], ["prod", "stage"],
+                         "and every environment with a DB backup here")
+        _, started = self.ts.media_refresh("alpha", "stage", "user:ann", True)
+        self.assertTrue(started)
+        self.ts.media_worker("alpha", "stage", "user:ann")
+        shown = self.ts.media_view("alpha", "stage")
+        self.assertEqual((shown["status"], shown["from"], shown["kind"], shown["refresh"]["status"]),
+                         ("ready", "stage", "environment", "ready"), shown.get("refresh"))
+        log = (self.ts.MEDIA / "alpha/stage.log").read_text()
+        self.assertIn(f"media-set ENV=stage set=stage file={self.ts.MEDIA / 'alpha/.stage.new.tar.gz'}", log)
+        self.assertIn("from ENV=stage (STAGE)", log)
+        # A data set's name keeps its set from LIVE.
+        self.assertEqual((self.ts.media_source("alpha", "dev"), self.ts.media_view("alpha", "dev")["kind"]), ("prod", "data_set"))
+
+    def test_an_environments_set_needs_setup_with_media_set_v2(self):
+        asked = []
+
+        def require(capability="test-session-v7", version="5.13.0", what="test sessions"):
+            asked.append(capability)
+            if capability == "media-set-v2":
+                raise self.ts.Refusal(503, f"setup is too old for {what} (no {capability}, {version}+): bin/update-setup")
+        with patch.object(self.ts, "require_setup", require):
+            self.ts.media_refresh("alpha", "dev", "user:ann", True)
+            self.assertNotIn("media-set-v2", asked, "a data set's set as before")
+            self.refused(503, self.ts.media_refresh, "alpha", "stage", "user:ann", True)
+        self.assertFalse((self.ts.MEDIA / "alpha/stage.state.json").exists(), "nothing started")
+
+    def test_a_files_target_never_deployed_here_gets_its_env_file_from_the_example_for_the_copy(self):
+        import test_backups
+        self.make_script()
+        self.backup_project()
+        (self.project / "target.stage.env").write_text("DEPLOY_MODE=files\nDEPLOY_SSH=shop@203.0.113.7\nDEPLOY_PATH=/home/shop/www\n")
+        docker = self.ts.ROOT / "setup/docker"
+        docker.mkdir(parents=True)
+        (docker / "project_attempts.py").write_text(test_backups.BackupProjectsTest.SETUP_ATTEMPTS)
+        (docker / "project_pipeline.py").write_text(test_backups.BackupProjectsTest.SETUP_PIPELINE)
+        self.ts.media_refresh("alpha", "stage", "user:ann", True)
+        self.ts.media_worker("alpha", "stage", "user:ann")
+        shown = self.ts.media_view("alpha", "stage")
+        self.assertEqual((shown["status"], shown["refresh"]["status"]), ("ready", "ready"), shown.get("refresh"))
+        log = (self.ts.MEDIA / "alpha/stage.log").read_text()
+        self.assertIn("env/stage.env is written from its example for this copy", log)
+        self.assertIn("env/stage.env: DOMAIN=stage.alpha.example www.stage.alpha.example|# Added by make pipeline-deploy|"
+                      "DEPLOY_MODE=files|", log, "make sees the file a deploy would write")
+        self.assertIn(f"lock={self.project / 'app/.generated/release/stage/deploy.lock'}", log, "under setup's deploy lock")
+        self.assertFalse((self.project / "app/env/stage.env").exists(), "removed after it: stage is still not deployed here")
+        # setup before 7.0.0 would read a files target's DEPLOY_PATH/app/stage/public: refused, the set before it kept.
+        (self.ts.ROOT / "setup/VERSION").write_text("6.0.0\n")
+        self.ts.media_refresh("alpha", "stage", "user:bob", True)
+        self.ts.media_worker("alpha", "stage", "user:bob")
+        shown = self.ts.media_view("alpha", "stage")
+        self.assertEqual((shown["status"], shown["refresh"]["status"]), ("ready", "failed"))
+        self.assertIn("update setup to 7.0.0", shown["refresh"]["error"])
+        # A Docker environment never deployed here has nothing to copy.
+        (self.ts.ROOT / "setup/VERSION").write_text("7.1.0\n")
+        (self.project / "target.stage.env").unlink()
+        self.ts.media_refresh("alpha", "stage", "user:bob", True)
+        self.ts.media_worker("alpha", "stage", "user:bob")
+        self.assertIn("no env/stage.env here: STAGE is not deployed from here",
+                      self.ts.media_view("alpha", "stage")["refresh"]["error"])
+
+    def test_a_backup_session_gets_its_environments_set_and_says_which(self):
+        self.backup_project()
+
+        def create():
+            made = self.ts.create(self.options(db=None))[0]
+            calls = []
+
+            def fake_make(log, directory, target, *arguments, **keywords):
+                budget(directory, target)
+                calls.append((target, arguments))
+                if target == "test-init":
+                    with open(directory / "env/test.env", "a") as handle:
+                        handle.write("DOMAIN=alpha.test.local\n")
+                return 0
+            with patch.object(self.ts, "make", fake_make):
+                self.ts.create_worker(made["id"])
+            return self.ts.find_session(made["id"]), dict(calls)
+        session, calls = create()
+        self.assertEqual(session["media"], {"set": "stage", "present": False})
+        self.assertEqual(calls["test-prepare"], (f"backup={self.ts.SESSIONS / 'alpha/content/database'}"
+                                                 "/worker-stage-20261201T010000Z.sql.gz",))
+        self.assertIn("no media set stage for alpha", self.ts.session_log_range(session["id"], None, 65536)["log"])
+        self.ts.destroy(session["id"], "t")
+        self.ts.destroy_worker(session["id"])
+        media = self.ts.MEDIA / "alpha"
+        media.mkdir(parents=True, exist_ok=True)
+        (media / "stage.tar.gz").write_bytes(b"media")
+        (media / "stage.tar.gz.json").write_text(json.dumps({"set": "stage", "from": "stage", "files": 7, "bytes": 99,
+                                                              "data_set": False, "paths": ["/img/p/"]}))
+        session, calls = create()
+        self.assertEqual((session["media"]["set"], session["media"]["present"], session["media"]["from"],
+                          session["media"]["files"]), ("stage", True, "stage", 7))
+        self.assertEqual(calls["test-prepare"][1], f"media={self.ts.SESSIONS / 'alpha/content/media/media.tar.gz'}")
+        self.assertIn("media set stage (from stage): 7 files", self.ts.session_log_range(session["id"], None, 65536)["log"])
 
 
 class DigestTest(Base):

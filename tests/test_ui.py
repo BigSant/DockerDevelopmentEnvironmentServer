@@ -2300,7 +2300,9 @@ class WebUiTest(Worker):
         status, _, listed = self.api_call("/api/v1/media-sets?project=alpha_shop", token)
         self.assertEqual(status, 200, listed)
         found = listed["media_sets"]
-        self.assertEqual([(item["set"], item["status"], item["files"]) for item in found], [("dev", "ready", 42)])
+        self.assertEqual([(item["set"], item["kind"], item["status"], item.get("files")) for item in found],
+                         [("dev", "data_set", "ready", 42), ("prod", "environment", "missing", None)],
+                         "and the set of each environment with a DB backup here (a backup session's)")
         status, _, body = self.preview("testenv-media", project="alpha_shop", set="dev")
         self.assertEqual(status, 200, body)
         self.assertIn("/api/v1/media-sets/refresh", body)
@@ -2311,6 +2313,38 @@ class WebUiTest(Worker):
         self.assertIn("media-refresh project=alpha_shop set=dev started=True status=200", self.log.read_text())
         watcher, token = self.user_with("watcher", testenv="view")
         self.assertNotIn('value="testenv-media"', self.request("GET", "/testenv/project/alpha_shop", login=watcher)[2])
+
+    def test_an_environments_media_set_is_listed_and_refreshed_from_that_environment(self):
+        """delta: TEST_DB_DEFAULT=backup:stage and no data set: the Tests page has the stage set's row with Refresh
+        from STAGE (no dev row), a paths-only set shows its paths, and its refresh needs setup's media-set-v2."""
+        self.testenv_fixture()
+        common = self.tree.projects / "alpha_shop/app/env/common.env"
+        common.write_text(common.read_text() + "TEST_DB_DEFAULT=backup:stage\n")
+        body = self.request("GET", "/testenv/project/alpha_shop")[2]
+        self.assertIn("Media set stage", body)
+        self.assertNotIn("Media set dev", body)
+        self.assertIn("a session from a STAGE backup has no images or uploads", body)
+        self.assertIn("Refresh from STAGE", body)
+        media = self.tree.root / "media-sets/alpha_shop"
+        media.mkdir(parents=True)
+        (media / "stage.tar.gz").write_bytes(b"x" * 2048)
+        (media / "stage.tar.gz.json").write_text(json.dumps({"from": "stage", "files": 41000, "bytes": 2 * 1048576,
+                                                              "data_set": False, "paths": ["/img/p/", "/img/c/"]}))
+        body = self.request("GET", "/testenv/project/alpha_shop")[2]
+        self.assertIn("2.0 MB in 41000 files", body)
+        self.assertIn("paths /img/p/ /img/c/", body)
+        token, _ = self.new_token("viewer", [self.agents_group(testenv="view")])
+        status, _, listed = self.api_call("/api/v1/media-sets?project=alpha_shop", token)
+        self.assertEqual(status, 200, listed)
+        self.assertEqual([(item["set"], item["kind"], item["from"], item["status"], item.get("data_set"))
+                          for item in listed["media_sets"]], [("prod", "environment", "prod", "missing", None),
+                                                              ("stage", "environment", "stage", "ready", False)])
+        status, _, body = self.preview("testenv-media", project="alpha_shop", set="stage")
+        self.assertEqual(status, 200, body)
+        pending = re.search(r'name="pending" value="([^"]+)"', body)[1]
+        self.request("POST", "/run", {"csrf": self.csrf(), "pending": pending})
+        self.assertIn("media-refresh project=alpha_shop set=stage started=- status=503", self.log.read_text(),
+                      "setup without media-set-v2 cannot make an environment's set")
 
     def test_a_sessions_log_reads_through_the_api_and_its_page_with_manage_only(self):
         self.testenv_fixture()

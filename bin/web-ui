@@ -5873,18 +5873,31 @@ class Page:
         for item in found.get('media_sets') or []:
             if not isinstance(item, dict) or item.get('project') != name or not NAME.fullmatch(str(item.get('set') or '')):
                 continue
+            # A backup session's set is made from its environment (Refresh from STAGE), a data set's from LIVE.
+            label = str(item.get('from_label') or 'LIVE')
+            label = label if re.fullmatch(r'[A-Z][A-Z0-9]{0,15}', label) else 'LIVE'
+            environment = item.get('kind') == 'environment'
+            count = lambda value: str(value) if isinstance(value, int) else '?'
             if item.get('present'):
                 made = str(item.get('created_at') or '').replace('T', ' ').replace('Z', ' UTC')
                 age = item.get('age_s') if isinstance(item.get('age_s'), int) else None
                 stale = ' class="bad"' if age is not None and age > 30 * 86400 else ''
                 when = ago(time.time() - age) if age is not None else '?'
-                count = lambda value: str(value) if isinstance(value, int) else '?'
+                if item.get('data_set') is False:
+                    # No data set of that name: MEDIA_SET_PATHS and DEPLOY_PROTECTED_PATHS alone (setup media-set-v2).
+                    paths = [path for path in item.get('paths') or [] if isinstance(path, str)]
+                    holds = f'paths {e(" ".join(paths) or "-")}'
+                else:
+                    holds = (f'{count(item.get("images"))} product images, {count(item.get("categories"))} categories, '
+                             f'{count(item.get("manufacturers"))} manufacturers, '
+                             f'{e(" ".join(item.get("languages") or []) or "no language pack")}')
                 cell = (f'<span{stale}>made {e(when)}</span> '
                         f'<span class="muted">({e(made)}, from {e(item.get("from") or "?")})</span> · '
                         f'{e(size(item["bytes"])) if isinstance(item.get("bytes"), int) else "?"} in {count(item.get("files"))} '
-                        f'files <span class="muted">({count(item.get("images"))} product images, '
-                        f'{count(item.get("categories"))} categories, {count(item.get("manufacturers"))} manufacturers, '
-                        f'{e(" ".join(item.get("languages") or []) or "no language pack")})</span>')
+                        f'files <span class="muted">({holds})</span>')
+            elif environment:
+                cell = (f'<span class="muted">none yet – a session from a {e(label)} backup has no images or uploads in '
+                        'its shop</span>')
             else:
                 cell = '<span class="muted">none yet – a session\'s shop has no images or uploads</span>'
             refresh = item.get('refresh') if isinstance(item.get('refresh'), dict) else {}
@@ -5893,7 +5906,7 @@ class Page:
             elif refresh.get('status') == 'failed':
                 cell += f'<br><span class="bad">last refresh failed: {e(refresh.get("error") or "?")}</span>'
             button = '' if refresh.get('status') == 'refreshing' else \
-                self.button('testenv-media', {'project': name, 'set': item['set']}, 'Refresh from LIVE')
+                self.button('testenv-media', {'project': name, 'set': item['set']}, f'Refresh from {label}')
             rows.append((f'Media set {e(item["set"])}', cell + button))
         return facts(rows) if rows else ''
 
@@ -6995,13 +7008,17 @@ TESTENV_ROUTES = (
      (200, 400, 404, 409, 413, 500, 503)),
     ('GET', '/media-sets', 'view', 'Each project\'s media sets (?project=<name> for one): a data set\'s images, language '
                                    'packs and module uploads copied from the project\'s LIVE, which a session of that data '
-                                   'set gets in its shop copy → {media_sets: [{project, set, status: missing|ready|'
-                                   'refreshing|failed, created_at, age_s, files, bytes, archive_bytes, from, images, '
+                                   'set gets in its shop copy; and the sets named after a server environment (stage, prod, '
+                                   'a STAGE_ENVIRONMENTS one: the one TEST_DB_DEFAULT names, those with a DB backup here), '
+                                   'copied from that environment, which a session from its backup gets → {media_sets: '
+                                   '[{project, set, kind: environment|data_set, from, from_label, status: missing|ready|'
+                                   'refreshing|failed, created_at, age_s, files, bytes, archive_bytes, data_set, images, '
                                    'categories, manufacturers, languages, paths, refresh: {status, started_at, finished_at, '
                                    'by, error}}]}.', (200, 400, 503)),
-    ('POST', '/media-sets/refresh', 'manage', 'Make a media set again from LIVE in the background: {project, set?} (set: the '
-                                              'data set, default dev) → 202 {media_set, started} (started false: a refresh '
-                                              'is already running; poll GET /media-sets).',
+    ('POST', '/media-sets/refresh', 'manage', 'Make a media set again in the background, from LIVE (a data set\'s) or from '
+                                              'the environment it is named after (set: stage, prod, …; setup 7.1.0+, '
+                                              'media-set-v2): {project, set?} (default dev) → 202 {media_set, started} '
+                                              '(started false: a refresh is already running; poll GET /media-sets).',
      (200, 202, 400, 403, 404, 413, 503)),
     ('GET', '/runs', 'view', 'The newest runs (?session=<id> for one session\'s).', (200, 400, 503)),
     ('POST', '/runs', 'manage', 'Start a Playwright run (tag rule: test runs every test; stage runs @stage and @live, '
