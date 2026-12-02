@@ -2365,6 +2365,11 @@ def create_worker(identifier):
             if make(log, app, target, *arguments):
                 raise RuntimeError(f'make {target} failed (see the session log)')
         check_networks(f'{session_name(data)}-test')
+        # A container that cannot start (nginx-proxy: "could not build server_names_hash") restarts forever while
+        # make's up --wait passed: the session is not made ready with a stack that is not steady.
+        unsteady_stack = stack_steady(log, f'{session_name(data)}-test')
+        if unsteady_stack:
+            raise RuntimeError(f'the session\'s stack is not steady: {unsteady_stack} - see the session log')
         if data.get('egress'):
             start_egress(data, log)
         domain = env_value(app / 'env/test.env', 'DOMAIN')
@@ -3569,43 +3574,91 @@ def run_worker(identifier):
         finish_run(identifier)
 
 
-def stack_state(log, project_name):
-    """Each container of the session's Compose project as Docker sees it now (state, restarts, OOM kill, exit code) in
-    the run's log, and the shop proxy's last log lines; returns a note when nginx-proxy is not running steadily (not
-    running, restarted or OOM-killed), else ''. Best effort: what cannot be read is said."""
+def stack_containers(project_name):
+    """[{name, status, restarts, oom, exit, started}] of the session's Compose project as Docker sees it now; None when it
+    cannot be read."""
     try:
         listed = subprocess.run(['docker', 'ps', '-aq', '--filter', f'label=com.docker.compose.project={project_name}'],
                                 capture_output=True, text=True, timeout=60, env=child_environment())
         ids = listed.stdout.split()
         if not ids:
-            say(log, f'the session\'s containers: none found for {project_name}')
-            return ''
+            return []
         inspected = subprocess.run(['docker', 'inspect', '--format', '{{.Name}}\t{{.State.Status}}\t{{.RestartCount}}\t'
                                     '{{.State.OOMKilled}}\t{{.State.ExitCode}}\t{{.State.StartedAt}}', *ids],
                                    capture_output=True, text=True, timeout=60, env=child_environment())
-    except (OSError, subprocess.TimeoutExpired) as error:
-        say(log, f'the session\'s containers could not be read: {error}')
-        return ''
-    note, proxy = '', None
-    say(log, 'the session\'s containers when the run ended:')
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    found = []
     for line in inspected.stdout.splitlines():
         fields = line.split('\t')
-        if len(fields) != 6:
-            continue
-        name, status, restarts, oom, code, started = fields
-        name = name.lstrip('/')
-        say(log, f'  {name}: {status}, restarts {restarts}, OOM-killed {oom.lower()}, exit {code}, started {started}')
-        if name.endswith('-nginx-proxy'):
-            proxy = name
-            if status != 'running' or restarts not in ('0', '') or oom.lower() == 'true':
-                note = (f'nginx-proxy, which carries the shop\'s host, was {status}, restarted {restarts} times'
-                        + (', OOM-killed' if oom.lower() == 'true' else '') + ' - see the run log')
+        if len(fields) == 6:
+            name, status, restarts, oom, code, started = fields
+            found.append({'name': name.lstrip('/'), 'status': status, 'restarts': restarts, 'oom': oom.lower() == 'true',
+                          'exit': code, 'started': started})
+    return found
+
+
+def proxy_lines(log, containers):
+    """nginx-proxy's last 20 log lines into the log (redacted)."""
+    proxy = next((item['name'] for item in containers if item['name'].endswith('-nginx-proxy')), None)
     if proxy:
         logs = subprocess.run(['docker', 'logs', '--tail', '20', proxy], capture_output=True, text=True, timeout=60,
                               env=child_environment())
         for line in (logs.stdout + logs.stderr).splitlines()[-20:]:
             say(log, f'  {proxy} | {redact(line)[:400]}')
+
+
+def unsteady(item):
+    return item['status'] != 'running' or item['restarts'] not in ('0', '') or item['oom']
+
+
+def stack_state(log, project_name):
+    """Each container of the session's Compose project as Docker sees it now (state, restarts, OOM kill, exit code) in
+    the run's log, and the shop proxy's last log lines; returns a note when nginx-proxy is not running steadily (not
+    running, restarted or OOM-killed), else ''. Best effort: what cannot be read is said."""
+    containers = stack_containers(project_name)
+    if containers is None:
+        say(log, 'the session\'s containers could not be read')
+        return ''
+    if not containers:
+        say(log, f'the session\'s containers: none found for {project_name}')
+        return ''
+    note = ''
+    say(log, 'the session\'s containers when the run ended:')
+    for item in containers:
+        say(log, f"  {item['name']}: {item['status']}, restarts {item['restarts']}, OOM-killed {str(item['oom']).lower()}, "
+                 f"exit {item['exit']}, started {item['started']}")
+        if item['name'].endswith('-nginx-proxy') and unsteady(item):
+            note = (f"nginx-proxy, which carries the shop's host, was {item['status']}, restarted {item['restarts']} times"
+                    + (', OOM-killed' if item['oom'] else '') + ' - see the run log')
+    proxy_lines(log, containers)
     return note
+
+
+STEADY_RECHECK = 5  # seconds between the two looks at a new session's stack
+
+
+def stack_steady(log, project_name):
+    """Before a session is ready: every container of its stack running, none restarted or OOM-killed, the same a few
+    seconds later (a crash loop is "running" between its restarts; a proxy that cannot start takes the shop's host off
+    the network). The reason it is not, with every container's state and nginx-proxy's last lines in the log; '' when it
+    is steady or cannot be read (the run's own checks follow)."""
+    first = stack_containers(project_name)
+    if not first:
+        return ''
+    time.sleep(STEADY_RECHECK)
+    second = stack_containers(project_name) or first
+    before = {item['name']: item['restarts'] for item in first}
+    bad = [item for item in second if unsteady(item) or before.get(item['name'], item['restarts']) != item['restarts']]
+    if not bad:
+        return ''
+    say(log, 'the session\'s stack is not steady:')
+    for item in second:
+        say(log, f"  {item['name']}: {item['status']}, restarts {item['restarts']}, OOM-killed {str(item['oom']).lower()}, "
+                 f"exit {item['exit']}")
+    proxy_lines(log, second)
+    return ', '.join(f"{item['name']} {item['status']} (restarts {item['restarts']}"
+                     + (', OOM-killed' if item['oom'] else '') + f", exit {item['exit']})" for item in bad[:4])
 
 
 RESOURCE_EVERY = 10  # seconds between two samples of a run's containers (docker stats)

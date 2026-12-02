@@ -826,6 +826,36 @@ class WorkerTest(Base):
         self.assertEqual(self.ts.public_run(self.ts.find_run(again["id"]))["error"], "Playwright wrote no report (exit 2)",
                          "a proxy that runs steadily is not blamed")
 
+    def test_a_session_whose_stack_is_not_steady_is_never_made_ready(self):
+        """delta: nginx-proxy could not start ("could not build server_names_hash") and restarted every minute, yet
+        make's up --wait passed and the session became ready. A container restarting, restarted or OOM-killed now fails
+        the create, with every container's state and the proxy's last lines in the session log."""
+        fakebin = self.root / "fakebin"
+        (fakebin / "stack.ids").write_text("c1\nc2\n")
+        (fakebin / "stack.inspect").write_text(
+            "/alpha-x-test-php-fpm\trunning\t0\tfalse\t0\t2026-12-02T10:00:00Z\n"
+            "/alpha-x-test-nginx-proxy\trestarting\t33\tfalse\t1\t2026-12-02T10:05:00Z\n")
+        (fakebin / "proxy.log").write_text("nginx: [emerg] could not build server_names_hash, you should increase "
+                                           "server_names_hash_bucket_size: 64\n")
+        with patch.object(self.ts, "STEADY_RECHECK", 0):
+            session, _ = self.ready_session()
+        self.assertEqual((session["status"], session["step"]), ("failed", "e2e-install"))
+        self.assertIn("the session's stack is not steady: alpha-x-test-nginx-proxy restarting (restarts 33, exit 1)",
+                      session["error"])
+        log = (self.ts.SESSIONS / ".history" / f"{session['id']}.log")
+        log = log if log.exists() else self.ts.SESSIONS / "alpha/log"
+        text = log.read_text()
+        self.assertIn("alpha-x-test-php-fpm: running, restarts 0", text)
+        self.assertIn("could not build server_names_hash", text)
+
+    def test_a_steady_stack_is_made_ready(self):
+        fakebin = self.root / "fakebin"
+        (fakebin / "stack.ids").write_text("c1\n")
+        (fakebin / "stack.inspect").write_text("/alpha-x-test-nginx-proxy\trunning\t0\tfalse\t0\t2026-12-02T10:05:00Z\n")
+        with patch.object(self.ts, "STEADY_RECHECK", 0):
+            session, _ = self.ready_session()
+        self.assertEqual(session["status"], "ready")
+
     def test_a_snapshot_returns_the_page_or_nothing_when_it_left_the_site(self):
         session, _ = self.ready_session()
 

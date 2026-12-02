@@ -1878,6 +1878,10 @@ project for stage/live (`409 run_active`).
   log is read incrementally: `progress.json` beside it keeps the offset, so each look reads only what is new; partial,
   garbled and coloured lines are handled, and the final progress stays beside the report. Like the run's other text,
   "view" does not see it for a run that used storage states.
+- **A session is ready only with a steady stack.** After `make e2e-install` and the network check, every container of
+  the session must be running, none restarted or OOM-killed, and the same again a few seconds later (a crash loop looks
+  "running" between its restarts, and `up --wait` passes it): else the create fails, its error names the containers and
+  the session log has each one's state and nginx-proxy's last lines.
 - **A run that ends in error** (no report, a refusal of setup's runner) gets the session's stack in its log: every
   container's state, restarts, OOM kill and exit code when it ended, and nginx-proxy's last 20 lines. When nginx-proxy –
   whose network alias is the shop's host – was not running steadily, the run's `error` says so: then the shop's host does
