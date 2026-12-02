@@ -3550,6 +3550,12 @@ def run_worker(identifier):
             outcome['egress'] = egress_counts(session, data.get('started_at'))
         if killed():
             outcome = out_of_memory(outcome, int(data.get('memory_mb') or playwright_memory(app, data, limits)))
+        if data['target'] == 'test' and outcome.get('status') == 'error' and session.get('base_name'):
+            # What the session's stack looked like then (a container restarting or killed is no longer on its
+            # network: the shop's host does not resolve), in the log; the shop's proxy in the error when it is not up.
+            proxy = stack_state(log, f'{session_name(session)}-test')
+            if proxy:
+                outcome['error'] = f"{outcome.get('error') or 'error'} ({proxy})"
         update_run(identifier, ('running',), step=None, finished_at=now(), worker=None, **outcome)
     except Cancelled:
         pass
@@ -3561,6 +3567,45 @@ def run_worker(identifier):
                    executed=launched)
     finally:
         finish_run(identifier)
+
+
+def stack_state(log, project_name):
+    """Each container of the session's Compose project as Docker sees it now (state, restarts, OOM kill, exit code) in
+    the run's log, and the shop proxy's last log lines; returns a note when nginx-proxy is not running steadily (not
+    running, restarted or OOM-killed), else ''. Best effort: what cannot be read is said."""
+    try:
+        listed = subprocess.run(['docker', 'ps', '-aq', '--filter', f'label=com.docker.compose.project={project_name}'],
+                                capture_output=True, text=True, timeout=60, env=child_environment())
+        ids = listed.stdout.split()
+        if not ids:
+            say(log, f'the session\'s containers: none found for {project_name}')
+            return ''
+        inspected = subprocess.run(['docker', 'inspect', '--format', '{{.Name}}\t{{.State.Status}}\t{{.RestartCount}}\t'
+                                    '{{.State.OOMKilled}}\t{{.State.ExitCode}}\t{{.State.StartedAt}}', *ids],
+                                   capture_output=True, text=True, timeout=60, env=child_environment())
+    except (OSError, subprocess.TimeoutExpired) as error:
+        say(log, f'the session\'s containers could not be read: {error}')
+        return ''
+    note, proxy = '', None
+    say(log, 'the session\'s containers when the run ended:')
+    for line in inspected.stdout.splitlines():
+        fields = line.split('\t')
+        if len(fields) != 6:
+            continue
+        name, status, restarts, oom, code, started = fields
+        name = name.lstrip('/')
+        say(log, f'  {name}: {status}, restarts {restarts}, OOM-killed {oom.lower()}, exit {code}, started {started}')
+        if name.endswith('-nginx-proxy'):
+            proxy = name
+            if status != 'running' or restarts not in ('0', '') or oom.lower() == 'true':
+                note = (f'nginx-proxy, which carries the shop\'s host, was {status}, restarted {restarts} times'
+                        + (', OOM-killed' if oom.lower() == 'true' else '') + ' - see the run log')
+    if proxy:
+        logs = subprocess.run(['docker', 'logs', '--tail', '20', proxy], capture_output=True, text=True, timeout=60,
+                              env=child_environment())
+        for line in (logs.stdout + logs.stderr).splitlines()[-20:]:
+            say(log, f'  {proxy} | {redact(line)[:400]}')
+    return note
 
 
 RESOURCE_EVERY = 10  # seconds between two samples of a run's containers (docker stats)
