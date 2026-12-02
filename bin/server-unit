@@ -14,7 +14,8 @@ usage() {
     cat <<EOF
 Usage: sudo $0 [--check] ACTION UNIT
   ACTION and UNIT, one of:
-    start|stop|restart  runner                 the Bitbucket runner (setup-server-runner.service)
+    start|stop|restart  runner                 the first Bitbucket runner (setup-server-runner.service)
+    start|stop|restart  runner@NAME            a further Bitbucket runner (setup-server-runner@NAME.service)
     start|stop|restart  github-runner@SCOPE    a registered GitHub runner ($ROOT/github-runner/SCOPE)
     start|stop|restart  metrics                the worker /metrics (setup-server-metrics.service)
     start               backup                 the nightly backup now (setup-server-backup.service; waits for it)
@@ -56,13 +57,19 @@ case "$name" in
     backup-full) unit=setup-server-backup-full.service; allowed="start" ;;
     backup-files) unit=setup-server-backup-files.service; allowed="start" ;;
     ui) unit=setup-server-ui.service; allowed="restart" ;;
+    runner@*)
+        runner=${name#runner@}
+        [[ "$runner" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || refuse "Not a Bitbucket runner name: $runner"
+        [ -d "$ROOT/bitbucket-runner/$runner" ] && [ ! -L "$ROOT/bitbucket-runner/$runner" ] \
+            || refuse "No Bitbucket runner $runner in $ROOT/bitbucket-runner (bin/install-runner --list)"
+        unit="setup-server-runner@$runner.service"; allowed="start stop restart" ;;
     github-runner@*)
         scope=${name#github-runner@}
         [[ "$scope" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || refuse "Not a GitHub runner scope: $scope"
         [ -f "$ROOT/github-runner/$scope/.runner" ] && [ ! -L "$ROOT/github-runner/$scope" ] \
             || refuse "No GitHub runner registered as $scope in $ROOT/github-runner (bin/install-runner --provider github)"
         unit="setup-server-github-runner@$scope.service"; allowed="start stop restart" ;;
-    *) refuse "Unknown unit $name (runner, github-runner@SCOPE, metrics, backup, backup-full, backup-files, ui)" ;;
+    *) refuse "Unknown unit $name (runner, runner@NAME, github-runner@SCOPE, metrics, backup, backup-full, backup-files, ui)" ;;
 esac
 case " $allowed " in
     *" $action "*) ;;

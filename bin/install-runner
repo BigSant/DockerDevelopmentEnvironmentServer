@@ -13,6 +13,10 @@
 # start.sh (6.x) also takes them from environment variables (ACCOUNT_UUID, RUNNER_UUID, OAUTH_CLIENT_ID,
 # OAUTH_CLIENT_SECRET, ...) and has no config file, but it passes them to java as -D options all the same,
 # so the environment form would hide nothing; the command line form is kept.
+# Several Bitbucket runners run side by side, each one step at a time: the first (name "default") keeps the
+# service setup-server-runner, $ROOT/runner and $CONFIG/runner.env of earlier installs; every further one is
+# setup-server-runner@<name> with $ROOT/bitbucket-runner/<name> and $CONFIG/runner-<name>.env. The same runnerUuid
+# replaces its runner; a new runnerUuid adds one (a name of its own: --name, else r-<the uuid's first 8 digits>).
 set -euo pipefail
 
 ROOT=${SETUP_SERVER_ROOT:-/srv/setup-server}
@@ -20,6 +24,7 @@ ACCOUNT=${SETUP_SERVER_USER:-setup}
 CONFIG=${SETUP_SERVER_CONFIG:-/etc/setup-server}
 UNIT=${SETUP_SERVER_UNIT:-/etc/systemd/system/setup-server-runner.service}
 SYSTEMD=${SETUP_SERVER_SYSTEMD:-/etc/systemd/system}
+BITBUCKET_UNIT=setup-server-runner
 
 check=0
 tarball=
@@ -29,19 +34,26 @@ runner_name=
 instance=
 remove=0
 scope=
+list=0
 usage() {
     cat <<EOF
-Usage: sudo $0 [--provider bitbucket] [--tarball URL|FILE] [--check] < dialog.txt
+Usage: sudo $0 [--provider bitbucket] [--name NAME] [--tarball URL|FILE] [--check] < dialog.txt
        sudo $0 --provider github [--name NAME] [--instance N] [--tarball URL|FILE --sha256 HASH] [--check] < dialog.txt
        sudo $0 --provider github --remove --scope SCOPE [--check] [< removal.txt]
-       sudo $0 --remove [--check]
-  --provider  bitbucket (default): the Bitbucket Pipelines Linux Shell runner, service setup-server-runner;
+       sudo $0 --remove [--name NAME] [--check]
+       sudo $0 --list
+  --provider  bitbucket (default): a Bitbucket Pipelines Linux Shell runner; several run side by side (each
+              runs one step at a time): the first is service setup-server-runner (name default), every further
+              one setup-server-runner@<name>;
               github: a GitHub Actions runner of one organization or repository, service
               setup-server-github-runner@<scope> (one per organization or repository)
   --tarball   the runner archive; Bitbucket: by default the Atlassian download link in the pasted text;
               GitHub: by default the pinned release from github.com/actions/runner
   --sha256    GitHub: the archive's SHA-256 when it is not the pinned release (it is always verified)
-  --name      GitHub: the runner's name in GitHub (default: this host's name)
+  --name      GitHub: the runner's name in GitHub (default: this host's name). Bitbucket: the runner's name on
+              this server (lower-case letters, digits, -; default: the runner whose runnerUuid the dialog names,
+              else "default" while none is installed, else r-<the runnerUuid's first 8 digits>)
+  --list      the Bitbucket runners on this server: name, service, state, runnerUuid and workspace or repository
   --instance  GitHub: a further runner (2-9) of the same organization or repository, so its jobs run in
               parallel: scope <scope>.<N>, its own directory and service; it needs a --name of its own
   --check     validate the pasted text and show what would be installed; change nothing
@@ -64,22 +76,65 @@ while [ $# -gt 0 ]; do
         --name) runner_name=${2:?--name needs a name}; shift ;;
         --instance) instance=${2:?--instance needs a number}; shift ;;
         --check) check=1 ;;
+        --list) list=1 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 64 ;;
     esac
     shift
 done
 case "$provider" in
-    bitbucket) [ -z "$sha256$runner_name$instance" ] || { echo "--sha256, --name and --instance are for --provider github" >&2; exit 64; } ;;
+    bitbucket)
+        [ -z "$sha256$instance" ] || { echo "--sha256 and --instance are for --provider github" >&2; exit 64; }
+        [ -z "$runner_name" ] || [[ "$runner_name" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] \
+            || { echo "--name: a Bitbucket runner's name is lower-case letters, digits and -, at most 31" >&2; exit 64; } ;;
     github) ;;
     *) usage >&2; exit 64 ;;
 esac
 if [ "$remove" = 1 ]; then
-    [ -z "$tarball$sha256$runner_name$instance" ] || { echo "--remove takes no --tarball, --sha256, --name or --instance" >&2; exit 64; }
+    [ -z "$tarball$sha256$instance" ] || { echo "--remove takes no --tarball, --sha256 or --instance" >&2; exit 64; }
+    [ "$provider" = bitbucket ] || [ -z "$runner_name" ] || { echo "--remove --provider github takes --scope, not --name" >&2; exit 64; }
     [ "$provider" = github ] || [ -z "$scope" ] || { echo "--scope is for --provider github" >&2; exit 64; }
 elif [ -n "$scope" ]; then
     echo "--scope is for --remove" >&2
     exit 64
+fi
+# --- Bitbucket runners: where each one lives ------------------------------------------------------
+bitbucket_paths() {  # bitbucket_paths NAME — sets unit_name, unit_file, directory, env_file of that runner
+    if [ "$1" = default ]; then
+        unit_file=$UNIT unit_name=$(basename "$UNIT") directory="$ROOT/runner" env_file="$CONFIG/runner.env"
+    else
+        unit_file="$SYSTEMD/$BITBUCKET_UNIT@.service" unit_name="$BITBUCKET_UNIT@$1.service"
+        directory="$ROOT/bitbucket-runner/$1" env_file="$CONFIG/runner-$1.env"
+    fi
+}
+bitbucket_names() {  # every installed Bitbucket runner's name, default first
+    local item
+    { [ -e "$UNIT" ] || [ -d "$ROOT/runner" ]; } && echo default
+    for item in "$ROOT"/bitbucket-runner/*; do
+        [ -d "$item" ] && [ ! -L "$item" ] || continue
+        item=$(basename "$item")
+        [[ "$item" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] && [ "$item" != default ] && echo "$item"
+    done
+    return 0
+}
+bitbucket_field() {  # bitbucket_field FLAG NAME — a value of that runner's start.sh arguments (root reads them)
+    local env_file unit_file unit_name directory
+    bitbucket_paths "$2"
+    [ -r "$env_file" ] || return 0
+    sed -n 's/^RUNNER_ARGS="\(.*\)"$/\1/p' "$env_file" | grep -oE -- "$1 [^ ]+" | head -n1 | cut -d' ' -f2 || true
+}
+if [ "$list" = 1 ]; then
+    [ "$provider" = bitbucket ] && [ "$remove" = 0 ] || { echo "--list is for the Bitbucket runners" >&2; exit 64; }
+    found=0
+    for name in $(bitbucket_names); do
+        bitbucket_paths "$name"
+        repository=$(bitbucket_field --repositoryUuid "$name")
+        printf '%s\t%s\t%s\trunner %s\t%s\n' "$name" "$unit_name" "$(systemctl is-active "$unit_name" 2>/dev/null || true)" \
+            "$(bitbucket_field --runnerUuid "$name" || true)" "${repository:+repository $repository}${repository:-workspace}"
+        found=1
+    done
+    [ "$found" = 1 ] || echo "No Bitbucket runner is installed"
+    exit 0
 fi
 if [ "$check" = 0 ] && [ "$(id -u)" != 0 ]; then
     echo "Run with sudo (or use --check)" >&2
@@ -175,11 +230,15 @@ remove_runner() {
             echo "==> no removal token: GitHub keeps listing ${name:-the runner} (Offline) until it is removed there${page:+: $page}"
         fi
     else
-        directory="$ROOT/runner" unit=$(basename "$UNIT")
-        { [ -e "$UNIT" ] || [ -d "$directory" ]; } || { echo "No Bitbucket runner is installed" >&2; exit 65; }
+        local env_file unit_file unit_name present
+        bitbucket_paths "${runner_name:-default}"
+        unit=$unit_name
+        if [ "$unit_file" = "$UNIT" ]; then present=$([ -e "$UNIT" ] || [ -d "$directory" ] && echo yes || true)
+        else present=$([ -d "$directory" ] && echo yes || true); fi
+        [ -n "$present" ] || { echo "No Bitbucket runner ${runner_name:-default} is installed (bin/install-runner --list)" >&2; exit 65; }
         [ ! -L "$directory" ] || { echo "$directory is a symlink; remove it by hand" >&2; exit 65; }
-        echo "==> Bitbucket runner (service $unit, $directory, $CONFIG/runner.env); Bitbucket lists it until removed there"
-        echo "==> a pipeline step running on it now stops"
+        echo "==> Bitbucket runner ${runner_name:-default} (service $unit, $directory, $env_file); Bitbucket lists it until removed there"
+        echo "==> a pipeline step running on it now stops; the other Bitbucket runners keep running"
     fi
     if [ "$check" = 1 ]; then
         echo "==> would stop and disable $unit${token:+, unregister it in GitHub} and delete $directory"
@@ -198,7 +257,9 @@ remove_runner() {
     fi
     rm -rf --one-file-system -- "$directory"
     if [ "$provider" = bitbucket ]; then
-        rm -f -- "$UNIT" "$CONFIG/runner.env"
+        # The template unit stays for the other named runners; the default runner's own unit goes.
+        if [ "$unit_file" = "$UNIT" ]; then rm -f -- "$UNIT"; fi
+        rm -f -- "$env_file"
         systemctl daemon-reload
     fi
     echo "==> removed $unit and $directory"
@@ -421,52 +482,84 @@ for required in --accountUuid --runnerUuid --OAuthClientId --OAuthClientSecret; 
     [[ "$joined" == *" $required "* ]] || { echo "The command lacks $required" >&2; exit 65; }
 done
 [[ "$joined" == *" --runtime linux-shell "* ]] || { echo "Only the Linux Shell runner (--runtime linux-shell) is supported" >&2; exit 65; }
-work="$ROOT/runner/temp"
+
+# --- Which runner: the one with this runnerUuid (replaced), else a new one beside the others -------
+uuid=$(printf '%s' "$joined" | grep -oE -- '--runnerUuid [^ ]+' | head -n1 | cut -d' ' -f2)
+owner=
+for name in $(bitbucket_names); do
+    [ "$(bitbucket_field --runnerUuid "$name")" = "$uuid" ] && owner=$name && break
+done
+if [ -n "$runner_name" ]; then
+    name=$runner_name
+    [ -z "$owner" ] || [ "$owner" = "$name" ] || { echo "Runner $owner runs this runnerUuid already: replace it with --name $owner" >&2; exit 65; }
+elif [ -n "$owner" ]; then
+    name=$owner
+elif [ -z "$(bitbucket_names)" ]; then
+    name=default
+else
+    name="r-$(printf '%s' "$uuid" | tr -dc '0-9a-fA-F' | cut -c1-8 | tr '[:upper:]' '[:lower:]')"
+    [[ "$name" =~ ^r-[0-9a-f]{8}$ ]] || { echo "Cannot name a runner from runnerUuid $uuid: pass --name" >&2; exit 65; }
+fi
+bitbucket_paths "$name"
+if { [ "$name" = default ] && [ -e "$UNIT" ]; } || [ -d "$directory" ]; then
+    action="replaces Bitbucket runner $name"
+else
+    action="adds Bitbucket runner $name beside $(bitbucket_names | paste -sd' ' - | sed 's/^$/no other/')"
+fi
+work="$directory/temp"
 kept+=(--workingDirectory "$work")
 masked=$(printf '%s ' "${kept[@]}" | sed -E 's/(--OAuthClientSecret )[^ ]+/\1<hidden>/')
+echo "==> $action (service $unit_name, $directory)"
 echo "==> runner archive: $tarball"
 echo "==> runner arguments: $masked"
 
 java -version 2>&1 | grep -q 'version "2[5-9]' || echo "Warning: the runner needs OpenJDK 25; run bin/prepare-host first" >&2
 
 if [ "$check" = 1 ]; then
-    echo "==> would unpack $tarball into $ROOT/runner/current, write $CONFIG/runner.env (root, 0600) and $UNIT, then start it"
+    echo "==> would unpack $tarball into $directory/current, write $env_file (root, 0600) and $unit_file, then start $unit_name"
     exit 0
 fi
 
 # --- Unpack -----------------------------------------------------------------------------------
-release="$ROOT/runner/release-$(date +%Y%m%d%H%M%S)"
-install -d -o "$ACCOUNT" -g "$ACCOUNT" -m 0750 "$release" "$work"
+release="$directory/release-$(date +%Y%m%d%H%M%S)"
+[ "$name" = default ] || install -d -o "$ACCOUNT" -g "$ACCOUNT" -m 0750 "$ROOT/bitbucket-runner"
+install -d -o "$ACCOUNT" -g "$ACCOUNT" -m 0750 "$directory" "$release" "$work"
 archive=$(mktemp)
 trap 'rm -f "$archive"' EXIT
 if [ -f "$tarball" ]; then cp "$tarball" "$archive"; else curl -fsSL "$tarball" -o "$archive"; fi
 tar -xzf "$archive" -C "$release"
 [ -x "$release/bin/start.sh" ] || { echo "The archive has no bin/start.sh" >&2; exit 65; }
 chown -R "$ACCOUNT:$ACCOUNT" "$release"
-ln -sfn "$release" "$ROOT/runner/current"
+ln -sfn "$release" "$directory/current"
 
 # --- Credentials and service ------------------------------------------------------------------
 install -d -m 0711 "$CONFIG"  # others pass through only; runner.env stays 0600
 umask 077
-printf 'RUNNER_ARGS="%s"\n' "${kept[*]}" > "$CONFIG/runner.env"
-chmod 0600 "$CONFIG/runner.env"
-cat > "$UNIT" <<EOF
+printf 'RUNNER_ARGS="%s"\n' "${kept[*]}" > "$env_file"
+chmod 0600 "$env_file"
+umask 022
+if [ "$name" = default ]; then
+    unit_dir="$ROOT/runner" unit_env="$CONFIG/runner.env" description="Bitbucket Pipelines Linux Shell runner (setup-server)"
+else
+    unit_dir="$ROOT/bitbucket-runner/%i" unit_env="$CONFIG/runner-%i.env" description="Bitbucket Pipelines Linux Shell runner %i (setup-server)"
+fi
+cat > "$unit_file" <<EOF
 [Unit]
-Description=Bitbucket Pipelines Linux Shell runner (setup-server)
+Description=$description
 After=network-online.target docker.service
 Wants=network-online.target
 
 [Service]
 User=$ACCOUNT
 Group=$ACCOUNT
-WorkingDirectory=$ROOT/runner/current/bin
+WorkingDirectory=$unit_dir/current/bin
 # Read by systemd as root, so the file itself stays unreadable to the runner account.
-EnvironmentFile=$CONFIG/runner.env
+EnvironmentFile=$unit_env
 # Pipelines run make in each project's build root; the shared setup checkout lives beside them.
 Environment=SETUP_DIRECTORY=$ROOT/setup
 # Pipelines find a project's build root as \$SETUP_SERVER_ROOT/projects/\$BITBUCKET_REPO_SLUG.
 Environment=SETUP_SERVER_ROOT=$ROOT
-ExecStart=$ROOT/runner/current/bin/start.sh \$RUNNER_ARGS
+ExecStart=$unit_dir/current/bin/start.sh \$RUNNER_ARGS
 Restart=always
 RestartSec=10
 
@@ -474,6 +567,7 @@ RestartSec=10
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
-systemctl enable --now "$(basename "$UNIT")"
-systemctl restart "$(basename "$UNIT")"
-echo "==> runner service $(basename "$UNIT") is $(systemctl is-active "$(basename "$UNIT")"); Bitbucket shows it ONLINE within a minute"
+systemctl enable --now "$unit_name"
+systemctl restart "$unit_name"
+echo "==> runner service $unit_name is $(systemctl is-active "$unit_name"); Bitbucket shows it ONLINE within a minute"
+echo "==> Bitbucket runners here: $(bitbucket_names | paste -sd' ' -)"

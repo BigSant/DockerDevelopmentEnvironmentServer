@@ -60,6 +60,11 @@ CONFIG = Path(os.environ.get('SETUP_SERVER_CONFIG', '/etc/setup-server'))
 PROC = Path(os.environ.get('SETUP_SERVER_PROC') or '/proc')
 CGROUP = Path(os.environ.get('SETUP_SERVER_CGROUP') or '/sys/fs/cgroup')
 GITHUB_RUNNERS = ROOT / 'github-runner'
+# The further Bitbucket runners (bin/install-runner --name NAME): $ROOT/bitbucket-runner/<name>; the first is
+# setup-server-runner.service with $ROOT/runner.
+BITBUCKET_RUNNERS = ROOT / 'bitbucket-runner'
+BITBUCKET_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,30}')
+BITBUCKET_UNIT = 'setup-server-runner@{}.service'
 # NAME, SERIES and environment_directory are identical in bin/backup-projects (tests/test_metrics.py).
 NAME = re.compile(r'[a-z0-9][a-z0-9_-]*')
 # The database series are .sql.gz, the files series .tar.gz (the lookahead pairs them); groups: kind, ENV, time.
@@ -75,7 +80,7 @@ UNITS = ('setup-server-runner.service', 'setup-server-backup.service', 'setup-se
          'setup-server-metrics.service', 'setup-server-ui.service')
 GITHUB_UNIT = 'setup-server-github-runner@{}.service'
 # The journal of these only (a glob for the GitHub runners).
-JOURNAL_UNITS = ('setup-server-runner.service', 'setup-server-github-runner@*.service', 'setup-server-backup.service',
+JOURNAL_UNITS = ('setup-server-runner.service', 'setup-server-runner@*.service', 'setup-server-github-runner@*.service', 'setup-server-backup.service',
                  'setup-server-backup-full.service', 'setup-server-backup-files.service', 'setup-server-metrics.service',
                  'setup-server-ui.service')
 PROPERTIES = ('Id', 'LoadState', 'ActiveState', 'SubState', 'Result', 'NRestarts', 'ActiveEnterTimestamp',
@@ -860,7 +865,14 @@ def units(errors):
                         and (item / '.runner').is_file()) if GITHUB_RUNNERS.is_dir() else []
     except OSError as error:
         errors.append(f'{GITHUB_RUNNERS}: {error.strerror}')
-    names = [*UNITS, *(GITHUB_UNIT.format(scope) for scope in scopes)]
+    bitbucket = []
+    try:
+        bitbucket = sorted(item.name for item in BITBUCKET_RUNNERS.iterdir()
+                           if BITBUCKET_NAME.fullmatch(item.name) and item.name != 'default' and item.is_dir()
+                           and not item.is_symlink()) if BITBUCKET_RUNNERS.is_dir() else []
+    except OSError as error:
+        errors.append(f'{BITBUCKET_RUNNERS}: {error.strerror}')
+    names = [*UNITS, *(BITBUCKET_UNIT.format(name) for name in bitbucket), *(GITHUB_UNIT.format(scope) for scope in scopes)]
     code, output, error = run(['systemctl', 'show', '--timestamp=utc', '--property=' + ','.join(PROPERTIES), *names])
     found = {}
     if code:
@@ -871,7 +883,7 @@ def units(errors):
         if unit in names:
             found[unit] = {key: value for key, value in properties.items() if value not in ('', 'n/a')}
     groups = {unit: properties.pop('ControlGroup', '') for unit, properties in found.items()}
-    return found, scopes, groups
+    return found, scopes, groups, bitbucket
 
 
 def running_job(group):
@@ -913,6 +925,33 @@ def runner_details(scopes, groups):
                           'agent_id': agent if isinstance(agent, int) and not isinstance(agent, bool) else None,
                           'version': version[1] if version else None,
                           'busy': running_job(groups.get(GITHUB_UNIT.format(scope), ''))}
+    return details
+
+
+BITBUCKET_UUID = re.compile(r'\{?[0-9A-Fa-f-]{1,64}\}?')
+
+
+def bitbucket_details(names):
+    """Each Bitbucket runner (default = setup-server-runner): its runnerUuid and workspace or repository from its start.sh
+    arguments (root-only env file; the OAuth values are never read out), and the runner release it runs."""
+    details = {}
+    for name in ['default', *names]:
+        env = CONFIG / ('runner.env' if name == 'default' else f'runner-{name}.env')
+        directory = ROOT / 'runner' if name == 'default' else BITBUCKET_RUNNERS / name
+        if name == 'default' and not (env.exists() or directory.is_dir()):
+            continue
+        arguments = (re.search(r'^RUNNER_ARGS="([^"]*)"', read_text(env) or '', re.M) or [None, ''])[1].split()
+        value = lambda flag: next((arguments[index + 1] for index, word in enumerate(arguments[:-1]) if word == flag), '')
+        runner, repository = value('--runnerUuid'), value('--repositoryUuid')
+        try:
+            release = re.fullmatch(r'.*/release-([0-9]{14})', os.readlink(directory / 'current'))
+        except OSError:
+            release = None
+        details[name] = {'unit': 'setup-server-runner.service' if name == 'default' else BITBUCKET_UNIT.format(name),
+                         'runner_uuid': runner if BITBUCKET_UUID.fullmatch(runner) else None,
+                         'scope': 'repository' if repository else 'workspace',
+                         'repository_uuid': repository if BITBUCKET_UUID.fullmatch(repository) else None,
+                         'installed': release[1] if release else None}
     return details
 
 
@@ -1126,11 +1165,12 @@ def tool_access():
 
 def overview():
     errors = []
-    found, scopes, groups = units(errors)
+    found, scopes, groups, bitbucket = units(errors)
     part = projects_as_account()
     shown = versions()
     return {'generated': int(time.time()), 'root': str(ROOT), 'versions': shown, 'units': found, 'github_runners': scopes,
             'github_runner_details': runner_details(scopes, groups),
+            'bitbucket_runners': bitbucket, 'bitbucket_runner_details': bitbucket_details(bitbucket),
             'disk': disk(), 'deploy_key': deploy_key(), 'projects': part['projects'], 'keys': part.get('keys', []),
             'tool_access': tool_access(),
             'errors': list(dict.fromkeys(errors + part['errors'] + ERRORS))}
