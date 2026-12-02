@@ -24,6 +24,7 @@ The first server is the VPN server (Ubuntu Desktop), the first project is alpha.
 | `bin/update` | Updates this Server OPS checkout and the shared setup checkout to the given tag, checks health, and on failure returns both to their previous commits. It does not restart the runner service. |
 | `bin/install-auto-update` | Installs a one-minute systemd timer for the administrator's two existing `master` clones: only after a successful GitHub CI, without touching local work. It also works on a manually prepared CachyOS; it does not need `prepare-host`. |
 | `bin/install-backups` | DB backups: nightly (`setup-server-backup.timer`, according to the table registry) and weekly full (`setup-server-backup-full.timer`, the data of all tables); a nightly file backup (`setup-server-backup-files.timer`, the project's `BACKUP_FILE_PATHS` paths from the target); the command `/usr/local/sbin/setup-server-backup` (a copy of `bin/backup-projects`) and a sudo rule "backup now" for the pipeline. How often each project environment is backed up (or DB full only, or not at all): `bin/backup-projects --set`, the backup policy (step 6). |
+| `bin/backup-import` | A DB dump handed over by someone (`mysqldump … \| gzip`) stored as one environment's backup of a project (`fresh-<env>-<time>Z.sql.gz` in its build root), for a project whose environment has no target here yet, so a test session with `db=backup:<env>` finds it. See *Test environments*. |
 | `bin/install-ssh` | SSH from the VPN: `openssh-server` (Ubuntu Desktop does not have it), started and starting after a reboot, settings `/etc/ssh/sshd_config.d/10-setup-server.conf` – from the given networks and from this server only with a key, no password; with ufw enabled – an allow rule for those networks. Needed for `make db-pull` and the web UI tunnel. |
 | `bin/add-backup-key` | A developer's SSH key for downloading DB backups (`make db-pull`) – only for the allowed project environments (`--pull PROJECT:ENV=db`, `=fresh` – also to order a new backup, `make db-pull fresh=1`; `--pull-all` – all projects): only from the given network (VPN), only the command `/usr/local/sbin/setup-server-backup-pull` (a copy of `bin/backup-pull`), no shell and no Docker. With `--grant PROJECT:ENV=LEVEL` – also access to that project's target through this server (`make ssh`), via `/usr/local/sbin/setup-server-access` (a copy of `bin/server-access`). |
 | `bin/tool-access` | Who opens the projects' browser tools (pma, cron, mailpit, backup, metrics, the project's `PROXY_TOOLS`) and from which addresses: a key name with a password set by the administrator and the allowed project environments, this server's addresses. A change on the target takes effect immediately (setup 3.6.0+ `make tool-access`). See "Tool access". |
@@ -1550,6 +1551,21 @@ the docker group among them, none of root's). The slice (bin/install-ui: `Memory
 `e2e-shop-source-v1`)
 and Docker Engine 28.2+ (an isolated network gateway; else `503 gate_unknown`).
 
+**The session's database: a data set or a backup.** `db=dataset:<name>` loads the committed data set
+(`database/data/<name>`). `db=backup:<env>` (setup 6.0.0+, `test-from-backup-v1`) loads the project's **newest DB
+backup of that environment** in the build root's `.generated/backups` (any series: `worker`, `fresh`, `full`,
+`fresh-full`; setup drops the registry's skip tables' data either way) with setup's `make test-prepare backup=FILE`:
+the shop as the server has it, so a back-office change reaches the tests with the next backup. Whether setup
+anonymises it is the project's `TEST_ANONYMIZE` (`off` by default; `contacts`, `full`), and the runner always gives
+the BO/FO test accounts `@example.test` addresses. Without `db` the project's `TEST_DB_DEFAULT` (its
+`env/common.env`, e.g. `backup:stage`) is used. The session (`show`, the UI's session page, the API's `db_backup`)
+names the file and when it was made; no backup of that environment is `409 no_backup`.
+**A project without that environment's target here** (its STAGE deploys elsewhere, so no nightly backup) gets one
+with `sudo bin/backup-import --project NAME --env stage FILE.sql.gz` (`--check` first; `--time YYYYMMDDTHHMMSS`
+when the file's time is not the dump's): a complete gzip whose start is SQL, stored as the build root's account as
+`fresh-<env>-<time>Z.sql.gz` (0600), never over an existing file; rotated with the other fresh backups (2 kept).
+A backup session's media set is the one named after its environment (`stage`, `prod`), when there is one.
+
 **Media sets: a data set's images and uploads.** A data set (`database/data/<set>` in the environment repository,
 made by setup's `make db-dataset` from a LIVE copy and committed) holds rows, not files: its products, categories and
 manufacturers would show without images, its languages without their packs, modules without what they upload. A
@@ -2067,7 +2083,8 @@ curl -s "${H[@]}" -X DELETE https://ops-host/api/v1/test-sessions/ts-…
 ```
 
 The same as root on the Server OPS host: `sudo /usr/local/lib/setup-server/bin/test-session create --project=shop
---db=dataset:dev --by=smoke`, then `show`, `run`, `run-show` and `destroy`.
+--db=dataset:dev --by=smoke` (or `--db=backup:stage`, or no `--db` for the project's `TEST_DB_DEFAULT`), then `show`,
+`run`, `run-show` and `destroy`.
 
 **Moving a project's sessions to the test host.** Let its current session end (finish or cancel the runs that hold it,
 then destroy it, or let it expire), set the test target, and create the next session: it runs there. The runner

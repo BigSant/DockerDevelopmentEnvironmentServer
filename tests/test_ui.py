@@ -2067,6 +2067,9 @@ class WebUiTest(Worker):
     def test_a_session_is_created_from_the_page_through_the_apis_own_request(self):
         self.testenv_fixture()
         form = {"action": "testenv-create", "project": "alpha_shop", "dataset": "dev", "ttl": "30"}
+        web_ui = load_web_ui()
+        self.assertEqual(web_ui.plan_testenv_create({"project": "alpha_shop", "db": "backup:stage"}, None).body["db"], "backup:stage")
+        self.assertNotIn("db", web_ui.plan_testenv_create({"project": "alpha_shop"}, None).body)
         self.assertEqual(self.request("POST", "/preview", form)[0], 403, "no CSRF token")
         self.assertEqual(self.request("POST", "/preview", {**form, "csrf": self.csrf()},
                                       headers={"Origin": "https://attacker.example"})[0], 403)
