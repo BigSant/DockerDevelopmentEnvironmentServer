@@ -251,8 +251,9 @@ and change nothing. Run them with `--check` first.
 
      **`files:local:/PATH`** – the same into a directory of this server (`DEPLOY_MODE=files` and `DEPLOY_PATH` only; created for the
      `setup` account like `local:/PATH`, not the build directory; `rsync` must be installed here), handy for testing. A files
-     target has no database managed here: no DB backups, no secret store (see "DB backups"); its files backups (`BACKUP_FILE_PATHS`)
-     work as for any target. Changing a target from `ssh://` to `files:ssh://` removes the stale Docker context `setup-<name>[-<env>]`
+     target has no Docker and no secret store, but its database is still backed up: dumped on the target over the same SSH,
+     with DB settings a deployment step stores (see "A files deploy target" under "DB backups"); its files backups
+     (`BACKUP_FILE_PATHS`) work as for any target. Changing a target from `ssh://` to `files:ssh://` removes the stale Docker context `setup-<name>[-<env>]`
      (`--check` says it would); registering `ssh://` again creates it as before. What setup skips for such a target is in its own
      documentation.
    - **`test=local` / `test=ssh://USER@HOST/PATH`** – where the project's **test sessions** run (`target.test.env`; never
@@ -383,11 +384,61 @@ and change nothing. Run them with `--check` first.
    (alpha.local). Only the database is backed up: `data/` directories (search indexes and the like) are not backed up,
    and which schemas and tables go into the dump is decided by the project's `DATABASE_EXTRA_SCHEMAS` and the registry.
 
-   **A files deploy target has no database here.** An environment whose target is `files:…` (`DEPLOY_MODE=files` in its own
-   `target.<env>.env`, else in `target.env`) has no DB series: the nightly, full and fresh runs say `==> NAME ENV: skipped: files
-   deploy target (no database here)` and exit 0 (a "backup now" of only such environments too), no secret store is looked
-   for, and `bin/worker-metrics` expects no DB backups of it (its DB policy intervals read 0). Its files backups are made as
-   for any other environment.
+   **A files deploy target: no Docker there, its database is backed up all the same.** An environment whose target is
+   `files:…` (`DEPLOY_MODE=files` in its own `target.<env>.env`, else in `target.env`) has no stack and no secret store, so
+   the backup cannot run `make db-backup` there. Instead `mysqldump` runs **on the target**, over the files deploy's own SSH
+   (`DEPLOY_SSH`, the `setup` account's key and `known_hosts`; `files:local:` – on this server), and its gzip streams back
+   into the same series (`worker-<env>-…Z.sql.gz`, `full-<env>-…`, `fresh-…`), with the same locks, timers, backup policy,
+   rotation, `--check` and "Backup now". It dumps **only the one database** the settings name:
+
+   | Variable | | |
+   | --- | --- | --- |
+   | `DATABASE_NAME` | required | the database on the target's MySQL (the only one dumped) |
+   | `DATABASE_USER`, `DATABASE_PASSWORD` | required | an account that may read it (`SELECT`, `SHOW VIEW`, `TRIGGER`, `EVENT`, `LOCK TABLES`) |
+   | `DATABASE_HOST`, `DATABASE_PORT` | default `127.0.0.1`, `3306` | as seen from the target |
+
+   They come from where setup takes a project's database settings: the environment's **Deployment variables** in
+   Bitbucket (Secured; for a files target setup checks none of its own names, so list them in the env repo's
+   `DEPLOY_REQUIRED_VARIABLES` if `make deploy-variables` should check them), or `env/common.env` / `env/<env>.env.example`
+   (which win, as in setup; fine for `DATABASE_NAME` and `DATABASE_USER`). Deployment variables exist only inside a pipeline
+   step, and a files target has no stack to keep them, so **a deployment step stores them** on this server – one line in the
+   step's script, after `make pipeline-deploy` or on its own (it deploys nothing and touches no target):
+
+   ```yaml
+             script:
+               - /usr/local/sbin/setup-server-backup --store-database
+   ```
+
+   It finds the build root by the repository (`$BITBUCKET_REPO_SLUG`, else the build root whose env repo clones
+   `$BITBUCKET_REPO_FULL_NAME`) and the environment by the step's `deployment:` (Staging → `stage`, Production → `prod`, an
+   extra environment by its name); `--store-database PROJECT ENV` names them (an ENV must match the step's), `--check` only
+   says what it would store. It prints `==> NAME ENV: DB settings DB as USER@HOST:PORT (the password not shown): new` (or
+   `changed DATABASE_PASSWORD`, `unchanged`) and writes `<env repo>/.generated/setup-server/database-<env>.json` (0600 in a
+   0700 directory, the `setup` account's, like the stacks' secret stores the same account reads; root cannot run it: it has
+   no Deployment variables). Every run refreshes it, so a password changed in Bitbucket is used after the next deploy or
+   store run – as for a Docker target. Delete the file to forget them. Storing them also declares the environment: its
+   database is backed up before its first deploy (no `env/<env>.env` yet).
+
+   **The password never leaks:** it is sent to the target on the dump's standard input as a `[client]` option group, which
+   `cat` hands to the client through a pipe it reads with `--defaults-extra-file=/dev/stdin` – never an argument (`ps`), an
+   environment variable, a file or shell history there; it is never printed, logged or shown (the UI and the API show only
+   whether settings are stored and the database, user, host and port).
+
+   **What goes in:** the DB short backup (`db-short`) runs setup's own `database_backup.registry_passes` (from the setup
+   checkout `make` uses) against the env repo's `database/table-registry.txt` and setup's profile defaults – every table's
+   data except the registry's `skip` ones, then their structure only (`CREATE TABLE IF NOT EXISTS`, setup's `keep_existing`) –
+   with the target's table list read through the same SSH; the dump options are setup's (`--single-transaction --quick
+   --hex-blob --routines --events --triggers --no-tablespaces`, `--set-gtid-purged=OFF` for MySQL), so it imports like a
+   `make db-backup` one (`db=backup:<env>` test sessions and `make db-pull` take it as any other). The DB full backup
+   (`db-full`) dumps every table's data. Tables the registry does not classify are dumped with their data and named in a
+   warning; classify them (e.g. `ps16_* legacy empty skip` for leftover tables of an older shop). Setup has no setting that
+   leaves a table out of a dump altogether.
+
+   Without stored settings its DB series are skipped – the nightly, full and fresh runs say `==> NAME ENV: skipped: files
+   deploy target without DB settings; store them …` and exit 0 (a "backup now" of only such environments too) –, `--check`
+   names it and exits 1, `bin/worker-metrics` expects its DB series (no backup: the usual alert) with
+   `setup_worker_files_target_database_settings 0`, and the UI marks it `no DB settings`. No secret store is looked for. Its
+   files backups are made as for any other environment.
 
    **Passwords live only in Bitbucket.** The server has no copy of them. The timer runs without Bitbucket, so
    `make db-backup` (account `setup`) takes them from the project's stack: setup 2.5.0+ keeps in every stage/prod
@@ -1067,6 +1118,7 @@ it is not visible publicly; it takes the VPN address even when the VPN interface
 | `setup_worker_deploy_last_info{ref,commit}` | The last deploy's ref (up to 64 characters) and commit (12 characters) |
 | `setup_worker_files_backups`, `setup_worker_files_backup_newest_age_seconds`, `_newest_size_bytes` | The same for file backups (`files-<env>-…Z.tar.gz`, `BACKUP_FILE_PATHS`); `0` – only for an environment with `BACKUP_FILE_PATHS` and only once `setup-server-backup-files.timer` is installed |
 | `setup_worker_backup_policy_interval_seconds{series}` | The backup policy (see step 6) of each environment deployed from here: how often the series (`db-short`, `db-full`, `files`) is backed up – `86400` daily, `604800` weekly, `2419200` monthly, `0` off; for alert thresholds that follow the policy |
+| `setup_worker_files_target_database_settings` | Each environment with a files deploy target: `1` – its DB settings are stored (`--store-database`, see step 6), `0` – they are not, and none of its DB backups can run |
 | `setup_worker_runner_up`, `setup_worker_runner_state{state}`, `setup_worker_runner_restarts` | The `setup-server-runner` (Bitbucket) state from `systemctl show` (`active`, `failed`, `not-found` …) and automatic restarts |
 | `setup_worker_bitbucket_runner_up{name}`, `setup_worker_bitbucket_runner_state{name,state}`, `setup_worker_bitbucket_runner_restarts{name}` | The same for every further Bitbucket runner (`bitbucket-runner/<name>`): the service `setup-server-runner@<name>`. If there are none – these lines are absent |
 | `setup_worker_github_runner_up{scope}`, `setup_worker_github_runner_state{scope,state}`, `setup_worker_github_runner_restarts{scope}` | The same for every registered GitHub runner (`github-runner/<scope>` with `.runner`): the service `setup-server-github-runner@<scope>`. If there are none – these lines are absent |
@@ -1236,10 +1288,11 @@ commit, red when setup is not on a release tag.
   stage's own, and further `ENV=target` lines (`local`, `local:/PATH`, `ssh://USER@HOST/PATH`, `files:` in front for files only).
   Each target field has its type in front: *Docker stack* or *Files only* (`--target …=files:…`: a server without Docker, only the
   code goes there); *Change the target* and *Add an environment* have the same choice. A files-only environment carries a quiet
-  `files only` chip on the Projects list (its second line shows its files backup, or `no DB here`) and on the project page,
-  where *Containers* and *Secret store* read `not used (files only)`, there are no DB backup rows, no "Backup now" and only the
-  files series in its *Backup policy* form (none without `BACKUP_FILE_PATHS`), and no DB, container or secret-store alarm is
-  raised for it; on *Backups* its *DB short* and *DB full* columns read `n/a (files only)`. The project page (`/project/<name>`)
+  `files only` chip on the Projects list and on the project page, where *Containers* and *Secret store* read `not used (files
+  only)` and no container or secret-store alarm is raised for it. Its database is backed up over SSH (step 6, "A files deploy
+  target"): its DB backup rows, policy form and "Backup now" are as for any environment, plus a *DB settings* row – the
+  database, user, host, port and when a deployment step stored them (never the password), or `not stored` with what to do;
+  without them the environment is bad (`no DB settings` on Projects, Backups and the Overview). The project page (`/project/<name>`)
   shows each environment (the last successful deploy, all of its backups – DB short, DB full, DB short/full fresh, DB
   pre-deploy, files –, each container's
   `docker logs` – the last 200, 500 or 2000 lines – and "Backup now on the server"), then **Settings**: the layout and repos, every
@@ -1505,11 +1558,11 @@ curl -s -H "Authorization: Bearer $OPS_TOKEN" https://ops.local/api/v1/projects 
 | `/api/v1` | a token | the caller, its permissions and every endpoint with a description (an agent's first call) |
 | `/api/v1/openapi.json` | a token | the OpenAPI 3.1 description |
 | `/api/v1/overview` | Overview: view | `attention` (the Overview's "Needs attention" as text: failed units, failed deploys, late or missing backups, disk), the units and timers, the versions of Server OPS and setup (commit, tag, how far behind), the free disk |
-| `/api/v1/projects` | Projects: view | every project: repositories, branch, `last_deploy_at`, and per environment `state` (ok / bad / idle) and `problems` (the words of the Projects board), `mode` (docker / files), `last_deploy` and `last_successful_deploy` (`at`, `ref`, `commit`, `branch`, `succeeded`, `failed`, `rollback`), `backup_policy`, and the newest backup of each series (`db-short`, `db-full`, `files`, `fresh`: `newest_at`, `age_seconds`, `size_bytes`, `count`) |
+| `/api/v1/projects` | Projects: view | every project: repositories, branch, `last_deploy_at`, and per environment `state` (ok / bad / idle) and `problems` (the words of the Projects board), `mode` (docker / files), `last_deploy` and `last_successful_deploy` (`at`, `ref`, `commit`, `branch`, `succeeded`, `failed`, `rollback`), `backup_policy`, the newest backup of each series (`db-short`, `db-full`, `files`, `fresh`: `newest_at`, `age_seconds`, `size_bytes`, `count`), and `database_settings` (a files target: `stored`, and when stored `name`, `user`, `host`, `port`, `stored_at` – never the password; `null` for a Docker target) |
 | `/api/v1/projects/NAME` | Projects: view | one project as above, each environment also with its `target` (mode, ssh, path, Docker context), `containers` (name, state, health) and `secret_store` |
 | `/api/v1/projects/NAME/pipelines` | Projects: view | the newest Bitbucket pipeline runs (as on the project page): number, state, result, trigger, pipeline, ref, commit, pull request, times, link. A GitHub project: `runs: null` and a link to its Actions |
 | `/api/v1/projects/NAME/pull-requests` | Projects: view | the 10 most recently updated pull requests (open, merged, declined, superseded) of the environment repo and the code repo on Bitbucket, and `latest`: id, title, state, author, branches, merge commit, times, link |
-| `/api/v1/backups` | Projects: view | the *Backups* page as a list: every environment's policy, the newest backup of each series, `problems`, the late or missing first |
+| `/api/v1/backups` | Projects: view | the *Backups* page as a list: every environment's `mode`, policy, the newest backup of each series, `problems`, `database_settings` (as above), the late or missing first |
 | `/api/v1/deploys` | Projects: view | every deploy of every project environment, oldest first, for polling: `?since=CURSOR` gives only the deploys new or changed since the answer that gave the cursor (see below) |
 
 **Polling deploys** (`/api/v1/deploys`). The answer is `{"deploys": [...], "cursor": "…", "more", "reset", "gap", "errors"}`;

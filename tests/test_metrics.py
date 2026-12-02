@@ -398,8 +398,9 @@ class EndpointTest(ScriptTest):
         self.assertNotIn(("setup_worker_files_backups", archived_labels), samples)
         self.assertEqual(value(samples, "setup_worker_full_backups", project="beta_docker", environment="stage"), 0)
 
-    def test_a_files_deploy_target_expects_no_database_series_but_its_files(self):
-        # bin/add-project --target prod=files:ssh://…: no database here, so a missing DB backup is no alert; files are.
+    def test_a_files_deploy_target_expects_its_database_series_and_says_whether_its_settings_are_stored(self):
+        # bin/add-project --target prod=files:ssh://…: no Docker there, but its database is dumped on the target over SSH
+        # (bin/backup-projects --store-database keeps the settings): its DB series are expected as anywhere.
         self.fixtures()
         client = self.tree.project("client", "stage", "prod")
         (client / "env/common.env").write_text("BACKUP_FILE_PATHS=modules/*/translations/\n")
@@ -414,14 +415,28 @@ class EndpointTest(ScriptTest):
         prod, stage = (("environment", "prod"), ("project", "client")), (("environment", "stage"), ("project", "client"))
         for metric in ("setup_worker_backups", "setup_worker_full_backups"):
             with self.subTest(metric=metric):
-                self.assertNotIn((metric, prod), samples, "a files target expects no DB series")
-                self.assertEqual(samples[(metric, stage)], 0, "the Docker environment beside it still does")
+                self.assertEqual(samples[(metric, prod)], 0, "a files target's missing DB backups alert as anywhere")
+                self.assertEqual(samples[(metric, stage)], 0, "the Docker environment beside it too")
         self.assertEqual(samples[("setup_worker_files_backups", prod)], 0, "its files backups are expected as anywhere")
+        settings = "setup_worker_files_target_database_settings"
+        self.assertEqual(samples[(settings, prod)], 0, "no DB settings stored: no DB backup can run")
+        self.assertNotIn((settings, stage), samples, "a Docker environment's are in its stack")
         interval = "setup_worker_backup_policy_interval_seconds"
-        self.assertEqual(value(samples, interval, project="client", environment="prod", series="db-short"), 0)
-        self.assertEqual(value(samples, interval, project="client", environment="prod", series="db-full"), 0)
+        self.assertEqual(value(samples, interval, project="client", environment="prod", series="db-short"), 86400)
+        self.assertEqual(value(samples, interval, project="client", environment="prod", series="db-full"), 7 * 86400)
         self.assertEqual(value(samples, interval, project="client", environment="prod", series="files"), 86400)
-        self.assertEqual(value(samples, interval, project="client", environment="stage", series="db-short"), 86400)
+        # Stored settings: the gauge says so; storing them declares an environment never deployed (no env/<env>.env).
+        store = client / ".generated/setup-server"
+        store.mkdir(parents=True)
+        (store / "database-prod.json").write_text("{}")
+        (self.tree.projects / "client/target.demo.env").write_text("DEPLOY_MODE=files\nDEPLOY_SSH=d@client.example\n")
+        (client / "env/common.env").write_text('STAGE_ENVIRONMENTS="demo"\n')
+        (store / "database-demo.json").write_text("{}")
+        samples = parse(self.scrape(SETUP_SERVER_SYSTEMD=str(systemd)))
+        self.assertEqual(samples[(settings, prod)], 1)
+        demo = (("environment", "demo"), ("project", "client"))
+        self.assertEqual(samples[(settings, demo)], 1)
+        self.assertEqual(samples[("setup_worker_backups", demo)], 0, "stored settings declare it: its DB backups are expected")
 
     def test_a_stage_class_environment_the_project_lists_has_its_backups_and_deploys(self):
         shop = self.tree.project("shop", "prod", "demo", "old")

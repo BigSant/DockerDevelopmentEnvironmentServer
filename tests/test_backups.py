@@ -7,8 +7,10 @@ container, systemd-analyze verify of its units, and the sudo path the "backup no
 
 import hermetic  # noqa: F401  first: no test touches the installed server (tests/hermetic.py)
 from datetime import datetime, timedelta
+import gzip
 import importlib.machinery
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -52,6 +54,51 @@ eval "last=\${$#}"
 echo "$*" >> "${DOCKER_LOG:-/dev/null}"
 case " ${STORES-} " in *" $last "*) echo true ;; *) echo "Error: No such container: $last" >&2; exit 1 ;; esac
 '''
+
+
+PASSWORD = 's3cret "pass\\word#1'
+
+# ssh stub: records the host and the remote command, then runs that command here (its stdin is the client options).
+SSH_STUB = r"""
+while [ $# -gt 0 ]; do case "$1" in -o) shift 2 ;; *) break ;; esac; done
+printf '%s %s\n' "$1" "$2" >> "$SSH_LOG"
+shift
+exec sh -c "$*"
+"""
+
+# Client stubs: the option file must come first; its password must be the stored one, else access is denied.
+CLIENT_STUB = r"""
+[ "${1:-}" = --help ] && { echo '  --column-statistics'; exit 0; }
+echo "$(basename "$0") $*" >> "$CLIENT_LOG"
+case "$1" in --defaults-extra-file=*) options=$(cat "${1#--defaults-extra-file=}") ;; *) echo "no option file" >&2; exit 9 ;; esac
+printf 'options %s\n' "$(printf '%s' "$options" | grep '^password=')" >> "$CLIENT_LOG"
+case "$options" in *'password="s3cret \"pass\\word#1"'*) ;; *) echo "$(basename "$0"): Got error: 1045: Access denied" >&2; exit 2 ;; esac
+"""
+MYSQL_STUB = CLIENT_STUB + r"""for table in ps_a ps_log ps16_old; do printf '%s' "$table" | od -An -tx1 | tr -d ' \n' | tr a-f A-F; echo; done
+"""
+MYSQLDUMP_STUB = CLIENT_STUB + r"""case " $* " in
+    *" --no-data "*) printf -- '-- MySQL dump\nCREATE TABLE `ps_log` (id int);\n-- Dump completed on 2026-10-09\n' ;;
+    *) printf -- '-- MySQL dump\nCREATE TABLE `t` (id int);\nINSERT INTO `t` VALUES (1);\n-- Dump completed on 2026-10-09\n' ;;
+esac
+"""
+
+# setup's database modules, as far as bin/backup-projects uses them: its registry passes over the stand-in project.
+SETUP_DATABASE_BACKUP = r"""import json, os
+
+
+def keep_existing(structure):
+    return structure.replace(b'CREATE TABLE `', b'CREATE TABLE IF NOT EXISTS `')
+
+
+def registry_passes(project, database):
+    tables = [bytes.fromhex(row[0]).decode() for row in project.database.query('SELECT HEX(TABLE_NAME) …')]
+    with open(os.environ['SETUP_SEEN'], 'w') as seen:
+        json.dump({'database': database, 'extra': project.settings['DATABASE_EXTRA_SCHEMAS'],
+                   'schema': project.settings['SCHEMA_DIRECTORY'], 'profile': project.settings.get('PROFILE')}, seen)
+    skipped = [table for table in tables if table.endswith('_log')]
+    return [(database, [f'--ignore-table={database}.{table}' for table in skipped]),
+            (database, ['--no-data', '--skip-add-drop-table', *skipped])]
+"""
 
 
 class RotationTest(unittest.TestCase):
@@ -373,8 +420,9 @@ class BackupProjectsTest(BackupFixture):
         self.assertIn("used instead of a new fresh-files backup", again.stdout)
         self.assertEqual(self.make_log.read_text().count("files-backup"), 2)
 
-    def test_a_files_deploy_target_has_no_database_here_but_its_files_are_backed_up(self):
-        # bin/add-project --target prod=files:ssh://…: no Docker there, so no DB series and no secret store; stage is Docker.
+    def test_a_files_deploy_target_without_db_settings_is_skipped_and_named(self):
+        # bin/add-project --target prod=files:ssh://…: no Docker there, so no secret store; until a deployment step stores
+        # its DB settings (--store-database) its DB series are skipped, and --check says so. stage is Docker.
         self.setup_checkout()
         os.environ["STORES"] = "sample-stage-secrets"
         shop = self.project("shop", "stage", "prod")
@@ -382,17 +430,17 @@ class BackupProjectsTest(BackupFixture):
         (self.projects / "shop/target.env").write_text("DEPLOY_CONTEXT=default\nDEPLOY_SSH=\nDEPLOY_PATH=/srv/shop\n")
         (self.projects / "shop/target.prod.env").write_text(
             "DEPLOY_MODE=files\nDEPLOY_SSH=deploy@client.example\nDEPLOY_PATH=/var/www/shop\n")
-        skipped = "==> shop prod: skipped: files deploy target (no database here)"
+        skipped = "==> shop prod: skipped: files deploy target without DB settings; store them with backup-projects --store-database"
         backups = shop / ".generated/backups"
         for arguments in ((), ("--full",), ("--check",), ("--fresh", "shop", "prod"), ("--fresh", "--full", "shop", "prod"),
                           ("shop", "prod"), ("shop",)):
             with self.subTest(arguments=arguments):
                 result = self.run_script("backup-projects", *arguments)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.returncode, 1 if "--check" in arguments else 0, result.stdout + result.stderr)
                 self.assertIn(skipped, result.stdout)
                 self.assertNotIn("secret store", result.stdout + result.stderr)
                 self.assertEqual(list(backups.glob("*prod-*.sql.gz")) if backups.exists() else [], [])
-        self.assertIn("Nothing to back up: no database here (files deploy targets)",
+        self.assertIn("Nothing to back up: files deploy targets without DB settings",
                       self.run_script("backup-projects", "shop", "prod").stdout)
         self.assertNotIn("sample-prod-secrets", self.docker_log.read_text(), "no secret store is looked for")
         self.assertNotIn("ENV=prod", self.make_log.read_text())
@@ -406,8 +454,136 @@ class BackupProjectsTest(BackupFixture):
         (self.projects / "shop/target.env").write_text("DEPLOY_MODE=files\nDEPLOY_SSH=deploy@client.example\nDEPLOY_PATH=/var/www/s\n")
         os.environ["STORES"] = "sample-prod-secrets"
         mixed = self.run_script("backup-projects", "--check")
-        self.assertIn("==> shop stage: skipped: files deploy target", mixed.stdout)
+        self.assertIn("==> shop stage: skipped: files deploy target without DB settings", mixed.stdout)
         self.assertIn("would back up shop prod", mixed.stdout)
+
+    def files_target_fixture(self):
+        """A project whose stage deploys files only (over ssh), a stub ssh that runs the target's script here, stub
+        mysql/mysqldump clients that take their options from the option file they are given, and a setup checkout whose
+        database modules stand in for setup's registry passes."""
+        setup = self.setup_checkout()
+        (setup / "docker/database_backup.py").write_text(SETUP_DATABASE_BACKUP)
+        (setup / "docker/database_registry.py").write_text("def load(project):\n    return ['ps_a', 'ps_log']\n\n\n"
+                                                           "def unknown_tables(entries, tables):\n"
+                                                           "    return [table for table in tables if table not in entries]\n")
+        self.stub("ssh", SSH_STUB)
+        self.stub("mysql", MYSQL_STUB)
+        self.stub("mysqldump", MYSQLDUMP_STUB)
+        self.client_log, self.ssh_log = self.root / "client.log", self.root / "ssh.log"
+        os.environ.update(CLIENT_LOG=str(self.client_log), SSH_LOG=str(self.ssh_log), SETUP_SEEN=str(self.root / "seen"))
+        for key in ("CLIENT_LOG", "SSH_LOG", "SETUP_SEEN"):
+            self.addCleanup(os.environ.pop, key)
+        shop = self.project("shop", "stage")
+        (shop / "env/common.env").write_text("PROJECT_NAME=sample\nPROFILE=prestashop\n")
+        (shop / "env/stage.env.example").write_text("DATABASE_NAME=shop_live\n")
+        (shop / ".git").mkdir()
+        (shop / ".git/config").write_text('[remote "origin"]\n\turl = git@bitbucket.org:ws/shop-docker.git\n')
+        (self.projects / "shop/target.stage.env").write_text(
+            "DEPLOY_MODE=files\nDEPLOY_SSH=deploy@client.example\nDEPLOY_PATH=/var/www/shop\n")
+        return shop
+
+    def store(self, password=PASSWORD, *arguments, **variables):
+        """--store-database as a Bitbucket deployment step runs it: its repository and deployment environment, the
+        Deployment variables in its environment."""
+        step = {"BITBUCKET_REPO_SLUG": "shop-docker", "BITBUCKET_REPO_FULL_NAME": "ws/shop-docker",
+                "BITBUCKET_DEPLOYMENT_ENVIRONMENT": "Staging", "DATABASE_USER": "shop", "DATABASE_PASSWORD": password,
+                **variables}
+        return self.run_script("backup-projects", "--store-database", *arguments, **step)
+
+    def test_a_deployment_step_stores_a_files_targets_db_settings_never_showing_the_password(self):
+        shop = self.files_target_fixture()
+        result = self.store()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("==> shop stage: DB settings shop_live as shop@127.0.0.1:3306 (the password not shown): new", result.stdout)
+        path = shop / ".generated/setup-server/database-stage.json"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        stored = json.loads(path.read_text())
+        self.assertEqual({key: stored[key] for key in ("DATABASE_HOST", "DATABASE_PORT", "DATABASE_NAME", "DATABASE_USER",
+                                                       "DATABASE_PASSWORD")},
+                         {"DATABASE_HOST": "127.0.0.1", "DATABASE_PORT": "3306", "DATABASE_NAME": "shop_live",
+                          "DATABASE_USER": "shop", "DATABASE_PASSWORD": PASSWORD})
+        self.assertNotIn(PASSWORD, result.stdout + result.stderr)
+        # The next run refreshes it (a password changed in Bitbucket); the names that changed are said, not the values.
+        again = self.store("an0ther pass", DATABASE_HOST="db.internal", DATABASE_PORT="3307")
+        self.assertIn("changed DATABASE_HOST DATABASE_PORT DATABASE_PASSWORD", again.stdout)
+        self.assertNotIn("an0ther pass", again.stdout + again.stderr)
+        self.assertEqual(json.loads(path.read_text())["DATABASE_PASSWORD"], "an0ther pass")
+        self.assertIn("unchanged", self.store("an0ther pass", DATABASE_HOST="db.internal", DATABASE_PORT="3307").stdout)
+        # The build root is found by the repository when it is named otherwise; the env file wins over the variable.
+        found = self.store(BITBUCKET_REPO_SLUG="elsewhere", DATABASE_NAME="ignored")
+        self.assertEqual(found.returncode, 0, found.stdout + found.stderr)
+        self.assertEqual(json.loads(path.read_text())["DATABASE_NAME"], "shop_live")
+        before = path.read_text()
+        for arguments, variables, message in (
+                (("shop", "prod"), {}, "ENV prod is not the deployment environment of this step (Staging: stage)"),
+                ((), {"DATABASE_PASSWORD": "", "DATABASE_USER": ""}, "DATABASE_USER DATABASE_PASSWORD missing or empty"),
+                ((), {"DATABASE_PORT": "99999"}, "DATABASE_PORT not valid"),
+                ((), {"DATABASE_PASSWORD": "two\nlines"}, "DATABASE_PASSWORD not valid"),
+                ((), {"BITBUCKET_REPO_SLUG": "x", "BITBUCKET_REPO_FULL_NAME": "ws/other"}, "No build root")):
+            with self.subTest(arguments=arguments, variables=variables):
+                refused = self.store(PASSWORD, *arguments, **variables)
+                self.assertEqual(refused.returncode, 65, refused.stdout + refused.stderr)
+                self.assertIn(message, refused.stderr)
+                self.assertEqual(path.read_text(), before, "a refused run changes nothing")
+        # A Docker environment keeps its Deployment variables in its stack: nothing is stored for it.
+        (shop / "env/prod.env").write_text("DOMAIN=example.test\n")
+        docker = self.store(PASSWORD, "shop", "prod", BITBUCKET_DEPLOYMENT_ENVIRONMENT="Production")
+        self.assertEqual(docker.returncode, 0, docker.stderr)
+        self.assertIn("not a files deploy target", docker.stdout)
+        self.assertFalse((shop / ".generated/setup-server/database-prod.json").exists())
+
+    def test_a_files_targets_database_is_dumped_on_the_target_with_setups_registry_passes(self):
+        shop = self.files_target_fixture()
+        backups = shop / ".generated/backups"
+        self.assertEqual(self.store().returncode, 0)
+        check = self.run_script("backup-projects", "--check")
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertIn("database: shop_live as shop@127.0.0.1:3306, dumped on deploy@client.example over ssh", check.stdout)
+        self.assertNotIn("secret", check.stdout)
+        result = self.run_script("backup-projects")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        made = backups / "worker-stage-20261009T013000Z.sql.gz"
+        dump = gzip.decompress(made.read_bytes()).decode()
+        # setup's passes: the data of every table but the skip ones (gzipped there), then their structure (rewritten here).
+        self.assertIn("INSERT INTO `t` VALUES (1);", dump)
+        self.assertIn("CREATE TABLE IF NOT EXISTS `ps_log`", dump)
+        self.assertEqual(dump.count("-- Dump completed"), 2)
+        calls = [call for call in self.client_log.read_text().splitlines() if not call.startswith("options")]
+        self.assertIn("mysql --defaults-extra-file=/dev/stdin --connect-timeout=15 --batch --skip-column-names "
+                      "--database=shop_live", calls[0])
+        self.assertIn("--set-gtid-purged=OFF --column-statistics=0 --single-transaction --quick --hex-blob --routines --events "
+                      "--triggers --no-tablespaces shop_live --ignore-table=shop_live.ps_log", calls[1])
+        self.assertIn("--no-data --skip-add-drop-table ps_log", calls[2])
+        self.assertTrue(all(call.split()[1] == "--defaults-extra-file=/dev/stdin" for call in calls))
+        self.assertIn("options password=\"s3cret \\\"pass\\\\word#1\"", self.client_log.read_text(),
+                      "the password reaches the client in its option file, quoted")
+        self.assertNotIn(PASSWORD, self.ssh_log.read_text() + "\n".join(calls),
+                         "never an argument there")
+        self.assertIn("deploy@client.example", self.ssh_log.read_text())
+        seen = json.loads((self.root / "seen").read_text())
+        self.assertEqual(seen, {"database": "shop_live", "extra": "", "schema": "app/database/schema", "profile": "prestashop"},
+                         "setup's passes read the project's settings, DATABASE_NAME only")
+        self.assertIn("Warning: 1 tables are not in the table registry (ps16_old)", result.stdout)
+        self.assertNotIn(PASSWORD, result.stdout + result.stderr)
+        # The full backup: every table's data, no setup passes.
+        full = self.run_script("backup-projects", "--full", "shop", "stage")
+        self.assertEqual(full.returncode, 0, full.stdout + full.stderr)
+        self.assertNotIn("--ignore-table", [call for call in self.client_log.read_text().splitlines()
+                                            if not call.startswith("options")][-1])
+        self.assertTrue((backups / "full-stage-20261009T013000Z.sql.gz").is_file())
+        # A failed dump (the password changed on the target): nothing published, the old backups kept, no temporary file.
+        self.store("wrong")
+        os.environ["SETUP_SERVER_BACKUP_TIME"] = "20261010T013000"
+        failed = self.run_script("backup-projects", "--full", "shop", "stage")
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        self.assertIn("backup failed (the dump on the target failed (exit 2): mysqldump: Got error: 1045: Access denied",
+                      failed.stderr)
+        self.assertEqual(sorted(path.name for path in backups.iterdir() if not path.name.startswith(".lock")),
+                         ["full-stage-20261009T013000Z.sql.gz", "worker-stage-20261009T013000Z.sql.gz"])
+        # Stored settings declare the environment before its first deploy (no env/stage.env yet).
+        (shop / "env/stage.env").unlink()
+        self.assertIn("would back up shop stage", self.run_script("backup-projects", "--check").stdout)
 
     def test_a_setup_without_make_files_backup_is_named_and_nothing_runs(self):
         self.setup_checkout(files=False)
