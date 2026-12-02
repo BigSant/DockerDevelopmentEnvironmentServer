@@ -842,6 +842,13 @@ def env_repo(root):
     return root if (root / '.git').exists() else root / 'app'
 
 
+def environment_directory(root):
+    """The build root's environment directory, where setup's make runs and its env/ and .generated/backups are:
+    app/ (app/docker/ in older layouts), as bin/backup-projects finds it; None without one."""
+    return next((item for item in (root / 'app', root / 'app/docker')
+                 if (item / 'Makefile').is_file() and (item / 'env').is_dir()), None)
+
+
 def in_repo(root, relative):
     """A path relative to the build root as a path inside its environment repository ('' for the repository itself)."""
     if env_repo(root) == root:
@@ -2035,7 +2042,8 @@ def create(options):
     root = build_root(options.project)
     if not options.db:
         # The project's default (TEST_DB_DEFAULT in its env/common.env), so a caller need not know the source.
-        options.db = env_value(env_repo(root) / 'env/common.env', 'TEST_DB_DEFAULT') or ''
+        directory = environment_directory(root)
+        options.db = (env_value(directory / 'env/common.env', 'TEST_DB_DEFAULT') if directory else None) or ''
     if not (DATASET.fullmatch(options.db or '') or BACKUP_DB.fullmatch(options.db or '')):
         raise Refusal(400, 'db: dataset:<name> or backup:<env> (or TEST_DB_DEFAULT in the project\'s env/common.env)')
     backup = None
@@ -4615,8 +4623,7 @@ def media_worker(project, name, by):
     log, error = files['log'], None
     try:
         root = build_root(project)
-        directory = next((item for item in (root / 'app', root / 'app/docker')
-                          if (item / 'Makefile').is_file() and (item / 'env').is_dir()), None)
+        directory = environment_directory(root)
         if directory is None:
             raise RuntimeError(f'{root} has no environment repository with env/ (app/)')
         if not (directory / f'env/{MEDIA_FROM}.env').is_file():
@@ -4646,7 +4653,10 @@ def media_worker(project, name, by):
 def newest_db_backup(root, environment):
     """{file, created_at, bytes} of the newest DB backup of one environment in the build root's .generated/backups (any
     series: worker, fresh, full, fresh-full), or None."""
-    directory = env_repo(root) / '.generated/backups'
+    directory = environment_directory(root)
+    if directory is None:
+        return None
+    directory = directory / '.generated/backups'
     found = []
     with contextlib.suppress(OSError):
         for path in directory.iterdir():
@@ -4666,7 +4676,10 @@ def session_backup(project, data, content, place, log):
     backup = data['db_backup']
     if not BACKUP_FILE.fullmatch(backup.get('file') or ''):
         raise RuntimeError('the session names no valid DB backup')
-    source = env_repo(build_root(project)) / '.generated/backups' / backup['file']
+    directory = environment_directory(build_root(project))
+    if directory is None:
+        raise RuntimeError('the build root has no environment directory (app/) for its DB backups')
+    source = directory / '.generated/backups' / backup['file']
     if not source.is_file() or source.is_symlink():
         raise RuntimeError(f'the DB backup {backup["file"]} is gone (rotated since the session was created)')
     target = real_directory_below(content, 'database') / backup['file']

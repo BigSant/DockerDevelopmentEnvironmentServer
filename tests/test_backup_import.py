@@ -1,6 +1,10 @@
+"""bin/backup-import: a handed-over dump stored as an environment's fresh backup (only in a temporary root)."""
+
+import hermetic  # noqa: F401  first: no test touches the installed server (tests/hermetic.py)
 import gzip
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,13 +16,15 @@ ROOT = Path(__file__).resolve().parents[1]
 class BackupImportTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
         app = self.tmp / "projects/demo/app"
         (app / "env").mkdir(parents=True)
         (app / "Makefile").write_text("")
 
     def run_import(self, *arguments):
         return subprocess.run([sys.executable, str(ROOT / "bin/backup-import"), "--check", *arguments], capture_output=True,
-                              text=True, env={**os.environ, "SETUP_SERVER_ROOT": str(self.tmp)})
+                              text=True, env={**{key: value for key, value in os.environ.items() if not key.startswith("SETUP_SERVER_")},
+                                   "SETUP_SERVER_ROOT": str(self.tmp)})
 
     def dump(self, name, content, compress=True):
         path = self.tmp / name
