@@ -697,7 +697,10 @@ sudo setup-server-backup --files shop prod        # a backup of one environment 
 ```
 
 - **Which environments** – the same ones whose DB is backed up (`env/<env>.env` in the build directory), if the project is PrestaShop or
-  `BACKUP_FILE_PATHS` is not empty for them. The nightly run of other projects does not change. A PrestaShop project without `BACKUP_FILE_PATHS`
+  `BACKUP_FILE_PATHS` is not empty for them. A files backup needs `env/<env>.env` (setup's `make files-backup` reads it), even for a files target whose DB settings
+  are stored: until the first deploy from here writes it, the UI does not offer it and `backup-projects --files` refuses
+  ("has no env/<env>.env: it is not deployed to <env> from here"; without `env/<env>.env.example` the project must add it
+  before its first deploy). The nightly run of other projects does not change. A PrestaShop project without `BACKUP_FILE_PATHS`
   needs setup 4.0.0+: an older setup does not back up such a project (`BACKUP_FILE_PATHS is empty`).
 - **How** – setup's `make files-backup ENV=<env> file=…` (setup 3.1.0+; older – "setup has no make files-backup"; from 2.x – a new MAJOR,
   `sudo bin/update-setup v3.1.0`), account `setup`, the same way as the deploy (`DEPLOY_SSH` with its key or a local directory). rsync
