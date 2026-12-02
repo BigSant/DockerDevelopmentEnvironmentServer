@@ -200,16 +200,66 @@ BACKUP_KINDS = {'worker': 'DB short', 'full': 'DB full', 'fresh': 'DB short fres
 # git over SSH: ssh.bitbucket.org from 2026-11-12, bitbucket.org before (bin/move-bitbucket-ssh moves the remotes).
 BITBUCKET_URL = re.compile(r'(?:git@(?:ssh\.)?bitbucket\.org:|ssh://git@(?:ssh\.)?bitbucket\.org/|https://(?:[^@/\s]+@)?bitbucket\.org/)'
                            r'([A-Za-z0-9][A-Za-z0-9._-]*)/([A-Za-z0-9][A-Za-z0-9._-]*?)(?:\.git)?/?')
-PIPELINES = {'deploy-stage': 'Deploy to stage', 'deploy-production': 'Deploy to prod', 'backup-now': 'Backup now',
+PIPELINES = {'deploy-stage': 'Deploy to stage', 'deploy-production': 'Deploy to prod',
+             'rollback-stage': 'Roll back stage', 'rollback-production': 'Roll back prod', 'backup-now': 'Backup now',
              'runner-test': 'Runner test'}
 DEPLOY_PIPELINES = ('deploy-stage', 'deploy-production')
-# The deploy of a stage-class environment (STAGE_ENVIRONMENTS): custom pipeline deploy-<env> (setup's template).
+# setup 6's template: a rollback is a pipeline of its own (REF = the deployed commit to return to), not ROLLBACK=yes.
+ROLLBACK_PIPELINES = ('rollback-stage', 'rollback-production')
+# The deploy and rollback of a stage-class environment (STAGE_ENVIRONMENTS): custom pipelines deploy-<env> and
+# rollback-<env> (setup's template).
 EXTRA_DEPLOY = re.compile(r'deploy-((?!local$|test$|stage$|prod$|production$)[a-z][a-z0-9]{1,15})')
+EXTRA_ROLLBACK = re.compile(r'rollback-((?!local$|test$|stage$|prod$|production$)[a-z][a-z0-9]{1,15})')
+# The variables setup's own pipeline step reads; any other variable the project's bitbucket-pipelines.yml declares
+# setup 6 passes to the project's deploy scripts under its own name (a project variable, e.g. CACHE or MEDIA_VERSION).
+SETUP_VARIABLES = ('REF', 'IMAGES', 'CRON', 'BACKUP', 'ROLLBACK', 'HEALTH', 'APP_REF', 'SHOP_REF')
+PROJECT_VARIABLE = re.compile(r'[A-Z][A-Z0-9_]*')
+PROJECT_VARIABLE_PREFIXES = ('DEPLOY_', 'SETUP_', 'BITBUCKET_', 'GITHUB_')
 
 
 def pipeline_title(pipeline):
+    if pipeline in PIPELINES:
+        return PIPELINES[pipeline]
     extra = EXTRA_DEPLOY.fullmatch(pipeline)
-    return f'Deploy to {extra[1]}' if extra and pipeline not in PIPELINES else PIPELINES[pipeline]
+    if extra:
+        return f'Deploy to {extra[1]}'
+    return f'Roll back {EXTRA_ROLLBACK.fullmatch(pipeline)[1]}'
+
+
+def declared_pipelines(entry):
+    """(custom pipelines, variables) the project's bitbucket-pipelines.yml declares, or (None, None) when Server OPS
+    has not read one (an older bin/server-status, or no file): then the UI cannot tell setup 5 from setup 6 pipelines."""
+    found = (entry or {}).get('pipelines')
+    if not isinstance(found, dict):
+        return None, None
+    return list(found.get('custom') or []), list(found.get('variables') or [])
+
+
+def project_variables(form, declared):
+    """The form's project variables (NAME=value, one per line): checked as setup checks them, and against the names
+    the project declares when they are known (setup forwards only those)."""
+    found = []
+    for line in form.get('variables', '').splitlines():
+        if not line.strip():
+            continue
+        name, separator, text = line.strip().partition('=')
+        name = name.strip()
+        if not separator or not PROJECT_VARIABLE.fullmatch(name) or name.startswith(PROJECT_VARIABLE_PREFIXES):
+            raise Invalid(f'Project variables: "{line.strip()[:60]}" is not NAME=value (capitals, digits and _; '
+                          'not DEPLOY_, SETUP_, BITBUCKET_ or GITHUB_).')
+        if name in SETUP_VARIABLES:
+            raise Invalid(f'Project variables: {name} is setup\'s own variable, not a project one.')
+        if len(text) > 1024 or '\r' in text:
+            raise Invalid(f'Project variables: the value of {name} must be one line of at most 1024 characters.')
+        if declared is not None and name not in declared:
+            raise Invalid(f'Project variables: {name} is not declared in the project\'s bitbucket-pipelines.yml, '
+                          'so setup would not pass it to the deploy scripts.')
+        if name in dict(found):
+            raise Invalid(f'Project variables: {name} is given twice.')
+        found.append((name, text))
+    if len(found) > 20:
+        raise Invalid('Project variables: at most 20.')
+    return found
 
 
 def log(text):
@@ -1389,21 +1439,45 @@ def plan_pipeline(form, status):
     if repository is None:
         raise Invalid('Pipelines are started for Bitbucket projects only (GitHub is not supported yet).')
     pipeline = form.get('pipeline', '')
-    extra = EXTRA_DEPLOY.fullmatch(pipeline)
+    extra = EXTRA_DEPLOY.fullmatch(pipeline) or EXTRA_ROLLBACK.fullmatch(pipeline)
     if pipeline not in PIPELINES and not (extra and extra[1] in entry.get('environments', {})):
         raise Invalid('Unknown pipeline.')
+    custom, declared = declared_pipelines(entry)
+    deploy = pipeline in DEPLOY_PIPELINES or bool(EXTRA_DEPLOY.fullmatch(pipeline))
+    rollback = pipeline in ROLLBACK_PIPELINES or bool(EXTRA_ROLLBACK.fullmatch(pipeline))
+    if (deploy or rollback) and custom is not None and pipeline not in custom:
+        raise Invalid(f'The project\'s bitbucket-pipelines.yml has no custom pipeline {pipeline}'
+                      + (' (setup 6\'s template has the rollback pipelines; with setup 5 – the deploy with ROLLBACK).'
+                         if rollback else '.'))
     branch = git_ref(form, 'branch', 'Branch') or entry.get('branch') or 'master'
     variables = []
-    if pipeline in DEPLOY_PIPELINES or extra:
+    if deploy:
         ref = git_ref(form, 'ref', 'REF')
         if ref:
             variables.append(('REF', ref))
-        for key in ('IMAGES', 'ROLLBACK', 'BACKUP'):
+        for key in ('IMAGES', 'BACKUP'):
             variables.append((key, 'yes' if flag(form, key.lower()) else 'no'))
-        # Sent only when asked for: without it the pipeline's CACHE=auto clears the cache when the deploy needs it
-        # (setup 5.2.0+).
+        # setup 5's template: a rollback is this deploy with ROLLBACK=yes (sent only when asked for; setup 6 still
+        # takes it, but its own rollback pipelines also undo the later migrations).
+        if flag(form, 'rollback'):
+            if custom is not None and any(item.startswith('rollback-') for item in custom):
+                raise Invalid('This project has rollback pipelines: use "Roll back" instead of ROLLBACK.')
+            variables.append(('ROLLBACK', 'yes'))
+        # CACHE is a project variable in setup 6 (its cache script decides; unticked – the script's own auto). Sent
+        # only when asked for.
+        given = project_variables(form, declared)
         if flag(form, 'cache'):
+            if declared is not None and 'CACHE' not in declared:
+                raise Invalid('CACHE is not declared in the project\'s bitbucket-pipelines.yml: setup would ignore it.')
+            if 'CACHE' in dict(given):
+                raise Invalid('CACHE is both ticked and among the project variables.')
             variables.append(('CACHE', 'yes'))
+        variables += given
+    elif rollback:
+        ref = git_ref(form, 'ref', 'REF')
+        if ref:
+            variables.append(('REF', ref))
+        variables.append(('IMAGES', 'yes' if flag(form, 'images') else 'no'))
     elif pipeline == 'backup-now' and flag(form, 'full'):
         # Sent only when asked for: a project whose backup-now predates FULL keeps working as it did.
         variables.append(('FULL', 'yes'))
@@ -4249,18 +4323,48 @@ class Page:
         hidden = f'<input type="hidden" name="project" value="{name}">'
         branch_field = f'<label><span>Branch (the pipeline definition)</span><input type="text" name="branch" value="{branch}"></label>'
         forms = []
-        extra = [f'deploy-{environment}' for environment in sorted(entry.get('environments', {}), key=environment_order)
-                 if EXTRA_DEPLOY.fullmatch(f'deploy-{environment}')]
-        for pipeline in (*DEPLOY_PIPELINES, *extra):
-            forms.append(self.form('pipeline', pipeline_title(pipeline),
-                                   hidden + f'<input type="hidden" name="pipeline" value="{pipeline}">' + branch_field +
-                                   '<label><span>REF (tag or commit)</span><input type="text" name="ref" autocomplete="off"></label>'
-                                   '<label class="check"><input type="checkbox" name="images" value="yes"> IMAGES – rebuild the images</label>'
-                                   '<label class="check"><input type="checkbox" name="backup" value="yes" checked> BACKUP – a backup before the deploy</label>'
-                                   '<label class="check"><input type="checkbox" name="rollback" value="yes"> ROLLBACK – go back to the previous one</label>'
-                                   '<label class="check"><input type="checkbox" name="cache" value="yes"> CACHE – clear the cache '
-                                   '(unticked – only when the deploy changes it)</label>',
-                                   note='The history stays in Bitbucket Deployments.', command=f'custom pipeline {pipeline}'))
+        environments = [environment for environment in sorted(entry.get('environments', {}), key=environment_order)
+                        if EXTRA_DEPLOY.fullmatch(f'deploy-{environment}')]
+        custom, declared = declared_pipelines(entry)
+        has_rollback = None if custom is None else any(item.startswith('rollback-') for item in custom)
+        offered = (lambda pipeline: custom is None or pipeline in custom)
+        own = [name for name in (declared or []) if name not in SETUP_VARIABLES]
+        known = (f'Declared: {", ".join(own)}.' if own else 'The project declares none.') if declared is not None else \
+            'Only the names the project\'s bitbucket-pipelines.yml declares reach its deploy scripts.'
+        for pipeline in (*DEPLOY_PIPELINES, *(f'deploy-{environment}' for environment in environments)):
+            if not offered(pipeline):
+                continue
+            fields = (hidden + f'<input type="hidden" name="pipeline" value="{pipeline}">' + branch_field +
+                      '<label><span>REF (tag or commit; empty – the newest of the deploy branch)</span>'
+                      '<input type="text" name="ref" autocomplete="off"></label>'
+                      '<label class="check"><input type="checkbox" name="images" value="yes"> IMAGES – rebuild the images</label>'
+                      '<label class="check"><input type="checkbox" name="backup" value="yes" checked> BACKUP – a backup before the deploy</label>')
+            if has_rollback is not True:
+                fields += ('<label class="check"><input type="checkbox" name="rollback" value="yes"> ROLLBACK – go back to the '
+                           'previous one (setup 5 pipelines)</label>')
+            if declared is None or 'CACHE' in declared:
+                fields += ('<label class="check"><input type="checkbox" name="cache" value="yes"> CACHE=yes – for the project\'s '
+                           'cache script (unticked – the script decides)</label>')
+            fields += ('<label><span>Project variables (NAME=value, one per line)</span><textarea name="variables" '
+                       f'autocomplete="off" spellcheck="false" placeholder="MEDIA_VERSION=yes"></textarea></label>')
+            forms.append(self.form('pipeline', pipeline_title(pipeline), fields,
+                                   note=f'Project variables go to the project\'s deploy scripts (setup 6). {e(known)} '
+                                        'The history stays in Bitbucket Deployments.',
+                                   command=f'custom pipeline {pipeline}'))
+        if has_rollback is not False:
+            for pipeline in (*ROLLBACK_PIPELINES, *(f'rollback-{environment}' for environment in environments)):
+                if not offered(pipeline):
+                    continue
+                note = ('A database backup first, then the script migrations and SQL migrations of the later deploys are '
+                        'undone, then the code returns. A migration without its rollback part stops it before any change.')
+                if has_rollback is None:
+                    note += ' Only for setup 6 pipelines (the project\'s bitbucket-pipelines.yml has rollback-*); with setup 5 – the deploy with ROLLBACK.'
+                forms.append(self.form('pipeline', pipeline_title(pipeline),
+                                       hidden + f'<input type="hidden" name="pipeline" value="{pipeline}">' + branch_field +
+                                       '<label><span>REF (the deployed tag or commit to return to; empty – the deploy before the last)</span>'
+                                       '<input type="text" name="ref" autocomplete="off"></label>'
+                                       '<label class="check"><input type="checkbox" name="images" value="yes"> IMAGES – rebuild the images</label>',
+                                       note=note, command=f'custom pipeline {pipeline}', danger=True))
         forms.append(self.form('pipeline', PIPELINES['backup-now'],
                                hidden + '<input type="hidden" name="pipeline" value="backup-now">' + branch_field +
                                '<label class="check"><input type="checkbox" name="full" value="yes"> FULL – a full backup (the data of every table)</label>',
@@ -4989,7 +5093,8 @@ class Page:
                                                  f'placeholder="{e(placeholder)}" autocomplete="off"></label>')
         body += '<details class="more"><summary>A specific version or ref</summary><div class="inner deck">' + self.form(
             'update-setup', 'setup to a release tag', text('setup_tag', 'setup tag', 'v2.15.0'),
-            note='Release tags only (vX.Y.Z); a new MAJOR or going back too.', command='bin/update-setup vX.Y.Z')
+            note='Release tags only (vX.Y.Z); a new MAJOR or going back too. A new MAJOR (e.g. v6.0.0) is never taken by itself: '
+                 'move the projects\' pipelines and deploy scripts with it (setup\'s RELEASES).', command='bin/update-setup vX.Y.Z')
         if where['checkout']:
             body += self.form('update', 'Server OPS and setup together',
                               text('server_ref', 'Server OPS ref', 'origin/master') + text('setup_ref', 'setup ref', 'v2.14.1'),
@@ -6189,6 +6294,8 @@ class Page:
         body = ''
         if plan.pipeline == 'deploy-production':
             body += '<div class="tape"><span>Deploy to PROD</span></div>'
+        elif plan.pipeline == 'rollback-production':
+            body += '<div class="tape"><span>Roll back PROD</span></div>'
         body += (f'<p>Bitbucket repo: <code>{e(plan.workspace)}/{e(plan.slug)}</code>; token: '
                  f'{e(token_variable) if token_variable else badge("none (" + TOKEN_VARIABLE + ")", "bad")}</p>'
                  f'<p>Request: <code>POST {e(bitbucket_api() + plan.path)}</code></p><pre class="json">{e(json.dumps(plan.body, indent=2))}</pre>')

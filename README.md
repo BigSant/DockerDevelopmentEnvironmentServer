@@ -1372,11 +1372,30 @@ and `bin/test-session`, the same validation and audit lines), each action previe
   test target; Test settings has `TEST_TARGET_DEFAULT` and the per-host acceptance `TEST_SHARED_HOSTS`.
 
 **Deploys through Bitbucket.** On the project page – "Deploy to stage", "Deploy to prod" and for every extra environment
-"Deploy to demo" (custom pipelines `deploy-stage`, `deploy-<env>`,
-`deploy-production` with the variables `REF`, `IMAGES`, `BACKUP`, `ROLLBACK`; with CACHE checked – also `CACHE=yes`, and
-unchecked it is not sent, and the setup 5.2.0+ pipeline clears the cache only when the deploy changes it), "Backup now" (`backup-now`, with
+"Deploy to demo" (custom pipelines `deploy-stage`, `deploy-<env>`, `deploy-production` with the variables `REF` (only when
+given; empty – setup 6 deploys the newest commit of the deploy branch), `IMAGES`, `BACKUP`), "Roll back stage", "Roll back
+prod" and "Roll back demo" (setup 6: `rollback-stage`, `rollback-production`, `rollback-<env>` with `REF` – the deployed tag
+or commit to return to, empty – the deploy before the last – and `IMAGES`; setup takes a database backup, undoes the
+script migrations and SQL migrations of the later deploys, then returns the code), "Backup now" (`backup-now`, with
 FULL checked – with the variable `FULL=yes`; unchecked the variable is not sent) and "Runner
-test" (`runner-test`). The UI starts them through the Bitbucket API, so the history stays in Bitbucket (Pipelines,
+test" (`runner-test`).
+
+The forms follow the project's `bitbucket-pipelines.yml` as `bin/server-status` reads it in the build root (its custom
+pipelines and the variable names its `variables:` lists declare):
+
+- **setup 6 template** (it has `rollback-*`): the rollback forms, no ROLLBACK box on the deploy. **Project variables** –
+  setup 6 passes every variable the project declares, except its own (`REF`, `IMAGES`, `CRON`, `BACKUP`, `ROLLBACK`,
+  `HEALTH`), to the project's deploy scripts: the deploy form takes them as `NAME=value` lines (checked like setup does:
+  capitals, digits and `_`, not `DEPLOY_`/`SETUP_`/`BITBUCKET_`/`GITHUB_`, one line of at most 1024 characters, and
+  declared by the project). `CACHE=yes` stays a box when the project declares `CACHE`: it goes to the project's cache
+  script; unticked, the script decides.
+- **setup 5 template** (no `rollback-*`): the deploy keeps the ROLLBACK box (sent as `ROLLBACK=yes` only when ticked) and
+  no rollback forms are offered; a `rollback-*` request is refused.
+- **No file read** (an older status, or none in the build root): both are offered, with a note.
+
+**Moving a project to setup 6** (a new MAJOR): `bin/update-setup` and the nightly update stay within the current MAJOR, so
+a build server moves only by hand – Update → "setup to a release tag" (`v6.0.0`) – together with the projects'
+`bitbucket-pipelines.yml` (setup 6 template) and their own cache and OPcache deploy scripts (setup's RELEASES, 6.0.0). The UI starts them through the Bitbucket API, so the history stays in Bitbucket (Pipelines,
 Deployments), while the work is done by the runner on this server. The repo is the `origin` URL of the build directory's `app/`, the branch – its
 `origin/HEAD` (it can be changed in the form). The preview shows the request (JSON), "Run" sends it and shows a link to
 the pipeline. Starting pipelines for GitHub projects is not supported yet.

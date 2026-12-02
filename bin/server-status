@@ -533,12 +533,45 @@ def containers(contexts, errors):
     return found
 
 
+PIPELINE_KEY = re.compile(r'([A-Za-z0-9][A-Za-z0-9._/-]*):')
+PIPELINE_VARIABLE = re.compile(r'\s*-\s*name:\s*["\']?([A-Z][A-Z0-9_]*)["\']?')
+
+
+def pipelines_file(directory):
+    """The environment repository's bitbucket-pipelines.yml as the UI needs it: its custom pipelines and every
+    variable name its variables: lists declare (read line by line; setup reads it the same way). None without one."""
+    text = read_text(directory / 'bitbucket-pipelines.yml')
+    if text is None:
+        return None
+    custom, variables, base, level = [], [], None, None
+    for raw in text.splitlines():
+        line = raw.split(' #', 1)[0].rstrip()
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if line.strip() == 'custom:':
+            base, level = indent, None
+            continue
+        if base is not None:
+            if indent <= base:
+                base = None
+            else:
+                key = PIPELINE_KEY.fullmatch(line.strip())
+                if key and (level is None or indent == level):
+                    level = indent
+                    custom.append(key[1])
+        variable = PIPELINE_VARIABLE.fullmatch(line)
+        if variable and variable[1] not in variables:
+            variables.append(variable[1])
+    return {'custom': custom[:50], 'variables': variables[:50]}
+
+
 def project(build_root, errors):
     name = build_root.name
     directory = environment_directory(build_root)
     entry = {'name': name, 'layout': None, 'repository': None, 'code_repository': None, 'branch': None,
              'monorepo': False, 'project_name': name, 'targets': {}, 'target_files': [], 'environments': {},
-             'test_target': None}
+             'test_target': None, 'pipelines': None}
     if directory is None:
         errors.append(f'{name}: no environment repository (app/ with a Makefile and env/)')
         return entry
@@ -550,6 +583,9 @@ def project(build_root, errors):
     entry['repository'] = origin(checkout)
     entry['branch'] = default_branch(checkout)
     entry['code_repository'] = origin(checkout / 'public') if (checkout / 'public/.git').exists() else None
+    # The custom pipelines and variables the deployed environment repository declares: which deploy and rollback forms
+    # the UI offers and which project variables setup forwards to the deploy scripts (setup 6).
+    entry['pipelines'] = pipelines_file(directory)
     common = {**parse_env(read_text(directory / 'env/common.env'))}
     entry['project_name'] = common.get('PROJECT_NAME') if NAME.fullmatch(common.get('PROJECT_NAME', '')) else name
     # The deploy target bin/add-project registered: target.env for both, target.<env>.env for one.
