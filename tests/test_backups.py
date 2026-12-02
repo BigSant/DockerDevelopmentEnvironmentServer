@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import unittest
 
@@ -41,6 +42,8 @@ for argument; do
     previous=$argument
 done
 echo "$directory $*" >> "${MAKE_LOG:-/dev/null}"
+# What setup's make would read: the environment's env file (a files backup before the first deploy has it written).
+[ -f "$directory/env/$environment.env" ] && echo "env/$environment.env: $(tr '\n' '|' < "$directory/env/$environment.env") lock=${SETUP_TEST_LOCK:-}" >> "${MAKE_LOG:-/dev/null}"
 case "$directory" in *broken*) echo "Database backup failed; check service/permissions. No backup published." >&2; exit 2 ;; esac
 mkdir -p "$(dirname "$file")"
 printf '%s secret=%s setup=%s\n' "$environment" "${DATABASE_ROOT_PASSWORD:-}" "${SETUP_DIRECTORY:-}" | gzip > "$file"
@@ -533,16 +536,75 @@ class BackupProjectsTest(BackupFixture):
         self.assertIn("not a files deploy target", docker.stdout)
         self.assertFalse((shop / ".generated/setup-server/database-prod.json").exists())
 
-    def test_a_files_backup_of_an_environment_never_deployed_from_here_is_refused_with_why(self):
-        """A files target whose DB settings are stored has its database backed up before its first deploy, but its files
-        need setup's make files-backup ENV=stage, which reads env/stage.env: refused before anything runs, saying so."""
+    # setup's own modules as the files backup uses them before a first deploy (the real ones: project_attempts'
+    # environment_lock and project_pipeline's Step.write_env); stand-ins with the same interface.
+    SETUP_ATTEMPTS = (
+        "import contextlib, fcntl, os\nfrom pathlib import Path\nfrom types import SimpleNamespace\n"
+        "LOCK_VARIABLE = 'SETUP_TEST_LOCK'\n\n\n@contextlib.contextmanager\n"
+        "def environment_lock(directory, environment, environ=None):\n"
+        "    path = Path(directory) / '.generated/release' / environment / 'deploy.lock'\n"
+        "    path.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    with open(path, 'a') as handle:\n"
+        "        fcntl.flock(handle, fcntl.LOCK_EX)\n"
+        "        yield SimpleNamespace(path=path, fd=handle.fileno())\n")
+    SETUP_PIPELINE = (
+        "import os\nfrom pathlib import Path\n\n\nclass Refusal(Exception):\n    pass\n\n\nclass Step:\n"
+        "    def __init__(self, directory, root, environment, environ, out, err):\n"
+        "        self.directory, self.root, self.environment = Path(directory), Path(root), environment\n"
+        "        assert environ.get('SETUP_TEST_LOCK') is None\n\n"
+        "    def write_env(self):\n"
+        "        example = self.directory / f'env/{self.environment}.env.example'\n"
+        "        target = self.root / f'target.{self.environment}.env'\n"
+        "        if 'REFUSE' in example.read_text():\n"
+        "            raise Refusal('env/stage.env.example sets DEPLOY_PATH, but the deploy target is the server\\'s')\n"
+        "        text = example.read_text() + '# Added by make pipeline-deploy\\n' + target.read_text()\n"
+        "        path = self.directory / f'env/{self.environment}.env'\n"
+        "        path.write_text(text)\n        path.chmod(0o600)\n")
+
+    def test_a_files_backup_before_the_first_deploy_writes_the_env_file_as_a_deploy_would_and_removes_it(self):
+        """delta's case: a files target never deployed from here (no env/stage.env). The files backup writes
+        env/stage.env from the checked-out example with setup's own Step.write_env, under setup's deploy lock, runs
+        make files-backup with it, and removes it again: nothing then counts stage as deployed from here."""
+        shop = self.files_target_fixture()
+        setup = Path(os.environ["SETUP_DIRECTORY"])
+        (setup / "docker/project_attempts.py").write_text(self.SETUP_ATTEMPTS)
+        (setup / "docker/project_pipeline.py").write_text(self.SETUP_PIPELINE)
+        (shop / "env/stage.env").unlink()
+        (shop / "env/stage.env.example").write_text("BACKUP_FILE_PATHS=img/cms/\n")
+        check = self.run_script("backup-projects", "--check", "--files", "shop", "stage")
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertIn("env/stage.env would be written from its example for the backup", check.stdout)
+        self.assertIn("img/cms/", check.stdout, "the paths the example sets")
+        self.assertFalse((shop / "env/stage.env").exists(), "--check writes nothing")
+        result = self.run_script("backup-projects", "--files", "shop", "stage")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("env/stage.env written from its example for this backup", result.stdout + result.stderr)
+        made = self.make_log.read_text()
+        self.assertIn("files-backup ENV=stage", made)
+        self.assertIn("env/stage.env: BACKUP_FILE_PATHS=img/cms/|# Added by make pipeline-deploy|DEPLOY_MODE=files|", made)
+        self.assertIn(f"lock={shop}/.generated/release/stage/deploy.lock", made, "make runs under the held deploy lock")
+        self.assertEqual(len(list((shop / ".generated/backups").glob("files-stage-*.tar.gz"))), 1)
+        self.assertFalse((shop / "env/stage.env").exists(), "removed after the backup: stage is still not deployed from here")
+        self.assertFalse((shop / ".generated/release/stage/deployments.json").exists(), "no deploy history")
+        # A deploy's own file is never touched, and setup's refusal is passed on with nothing written.
+        (shop / "env/stage.env").write_text("DOMAIN=deployed.example\n")
+        again = self.run_script("backup-projects", "--files", "shop", "stage")
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual((shop / "env/stage.env").read_text(), "DOMAIN=deployed.example\n")
+        (shop / "env/stage.env").unlink()
+        (shop / "env/stage.env.example").write_text("REFUSE=1\n")
+        refused = self.run_script("backup-projects", "--files", "shop", "stage")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("env/stage.env cannot be written from its example: env/stage.env.example sets DEPLOY_PATH",
+                      refused.stdout + refused.stderr)
+        self.assertFalse((shop / "env/stage.env").exists())
+
+    def test_a_files_backup_without_the_example_is_refused_with_why(self):
+        """Without env/stage.env.example nothing can be written: refused before anything runs, saying what is missing
+        (and, when origin has the example on a newer commit, that the build root is not moved for a backup)."""
         shop = self.files_target_fixture()
         self.assertEqual(self.store().returncode, 0)
         (shop / "env/stage.env").unlink()
-        refused = self.run_script("backup-projects", "--files", "shop", "stage")
-        self.assertEqual(refused.returncode, 65, refused.stdout + refused.stderr)
-        self.assertIn("shop has no env/stage.env: it is not deployed to stage from here", refused.stderr)
-        self.assertNotIn("env.example", refused.stderr, "the project has the example: nothing more to say")
         (shop / "env/stage.env.example").unlink()
         refused = self.run_script("backup-projects", "--files", "shop", "stage")
         self.assertIn("its environment repository has no env/stage.env.example either: the project must add it before its "
@@ -550,6 +612,24 @@ class BackupProjectsTest(BackupFixture):
         self.assertFalse(list((shop / ".generated/backups").glob("files-*")) if (shop / ".generated/backups").is_dir() else [])
         check = self.run_script("backup-projects", "--check", "shop", "stage")
         self.assertNotIn("not deployed", check.stdout + check.stderr, "its database is still backed up (stored settings)")
+        # origin has the example on a newer commit than the checkout: said, and the build root is not moved.
+        shutil.rmtree(shop / ".git")
+        git = lambda *arguments: subprocess.run(["git", "-C", str(shop), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                                 *arguments], check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "-q", "-b", "main")
+        git("add", "env/common.env")
+        git("commit", "-q", "-m", "checked out")
+        checked_out = git("rev-parse", "HEAD")
+        (shop / "env/stage.env.example").write_text("DOMAIN=stage.example\n")
+        git("add", "env/stage.env.example")
+        git("commit", "-q", "-m", "newer")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        git("reset", "-q", "--hard", checked_out)
+        refused = self.run_script("backup-projects", "--files", "shop", "stage")
+        self.assertIn("env/stage.env.example is only on origin/main, newer than the build root's checkout, which a backup "
+                      "does not move", refused.stderr)
+        self.assertEqual(git("rev-parse", "HEAD"), checked_out)
 
     def test_a_files_targets_database_is_dumped_on_the_target_with_setups_registry_passes(self):
         shop = self.files_target_fixture()

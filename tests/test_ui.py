@@ -3466,6 +3466,15 @@ class WebUiTest(Worker):
         status, _, page = self.preview("backup-local", project="alpha_shop", environment="stage", full="yes")
         self.assertIn("alpha_shop has no env/stage.env: it is not deployed to stage from here.", page)
         self.assertNotIn("env.example either", page, "the example exists: only the first deploy is missing")
+        # With the example a files backup runs before the first deploy (env/stage.env written for it and removed).
+        stored.write_text(json.dumps({"DATABASE_HOST": "127.0.0.1", "DATABASE_PORT": "3306", "DATABASE_NAME": "alpha",
+                                      "DATABASE_USER": "alpha", "DATABASE_PASSWORD": "never-shown"}))
+        status, _, body = self.request("GET", "/files/alpha_shop/stage?fresh=1")
+        self.assertIn("setup-server-backup --files alpha_shop stage", body)
+        self.assertIn("Not deployed from here yet: env/stage.env is written from its example for the backup", body)
+        self.preview("backup-local", project="alpha_shop", environment="stage", files="yes")
+        self.assertEqual(self.sudo_calls("backup-projects")[-1],
+                         f"-n {self.library}/bin/backup-projects --check --files alpha_shop stage")
         self.preview("backup-local", project="alpha_shop", environment="prod", files="yes")
         self.assertEqual(self.sudo_calls("backup-projects")[-1],
                          f"-n {self.library}/bin/backup-projects --check --files alpha_shop prod")

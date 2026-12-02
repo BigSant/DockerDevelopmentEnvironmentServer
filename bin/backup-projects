@@ -76,6 +76,7 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
+import contextlib
 import zlib
 
 ROOT = Path(os.environ.get('SETUP_SERVER_ROOT', '/srv/setup-server'))
@@ -228,9 +229,71 @@ def not_deployed(project, directory, environment):
     """Why an environment without env/<env>.env gets no backup here (and what the project lacks for its first deploy)."""
     reason = f'{project} has no env/{environment}.env: it is not deployed to {environment} from here'
     if directory is not None and not (directory / f'env/{environment}.env.example').is_file():
-        reason += (f'; its environment repository has no env/{environment}.env.example either: the project must add it '
+        newer = newer_example(directory, environment)
+        reason += (f'; env/{environment}.env.example is only on {newer}, newer than the build root\'s checkout, which a '
+                   'backup does not move: deploy once (or update the build root), then back up' if newer else
+                   f'; its environment repository has no env/{environment}.env.example either: the project must add it '
                    'before its first deploy')
     return reason
+
+
+def newer_example(directory, environment):
+    """origin/<branch> when the environment repository's origin has env/<env>.env.example though the checkout does not
+    (as last fetched; nothing is fetched or checked out here), else None."""
+    def git(*arguments):
+        result = subprocess.run(['git', '-C', str(directory), *arguments], capture_output=True, text=True, timeout=30)
+        return result.stdout.strip() if result.returncode == 0 else None
+    try:
+        branch = git('symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD')
+        if branch and git('cat-file', '-e', f'{branch}:./env/{environment}.env.example') is not None:
+            return branch
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+@contextlib.contextmanager
+def first_deploy_env(name, directory, environment):
+    """A files backup before the environment's first deploy from here: setup's make files-backup reads env/<env>.env,
+    which only make pipeline-deploy writes. Under setup's deploy lock of the environment (a deploy waits, and none is
+    running), env/<env>.env is written from the checked-out example exactly as pipeline-deploy writes it (setup's own
+    Step.write_env: the example, the server's target.<env>.env, this account's APP_UID/APP_GID for a target on this
+    host; no Deployment variable), the backup runs, and the file is removed again unless something replaced it: nothing
+    afterwards sees the environment as deployed from here. Yields the variables make needs (the held lock), or {} when
+    the file exists already."""
+    path = directory / f'env/{environment}.env'
+    if path.is_file():
+        yield {}
+        return
+    if not (directory / f'env/{environment}.env.example').is_file():
+        raise Refused(not_deployed(name, directory, environment))
+    docker = str(setup_docker())
+    if docker not in sys.path:
+        sys.path.insert(0, docker)
+    try:
+        from project_attempts import LOCK_VARIABLE, environment_lock
+        from project_pipeline import Step
+    except ImportError as error:
+        raise Refused(f'setup ({docker}) cannot write env/{environment}.env as a deploy would ({error}); update it') from None
+    root = directory.parent if directory.name == 'app' else directory.parent.parent  # the build root
+    environ = dict(os.environ)
+    with environment_lock(directory, environment, environ) as lock:
+        if path.is_file():  # a deploy wrote it while this waited
+            yield {}
+            return
+        try:
+            Step(directory, root, environment, environ, sys.stderr, sys.stderr).write_env()
+        except Exception as error:  # noqa: BLE001 - setup's Refusal and the like: its own message
+            raise Refused(f'env/{environment}.env cannot be written from its example: {error}') from None
+        written = path.stat()
+        say(f'    env/{environment}.env written from its example for this backup (no deploy from here yet); removed after it')
+        try:
+            yield {LOCK_VARIABLE: str(lock.path)}
+        finally:
+            with contextlib.suppress(OSError):
+                now = path.stat()
+                if (now.st_ino, now.st_mtime_ns, now.st_size) == (written.st_ino, written.st_mtime_ns, written.st_size):
+                    path.unlink()
 
 
 def is_files(kind):
@@ -246,7 +309,10 @@ PRESTASHOP_FILE_PATHS = ('modules/*/translations/', 'themes/*/modules/*/translat
 def file_paths(directory, environment):
     """The code-tree paths a files backup takes: a PrestaShop project's translations, then BACKUP_FILE_PATHS (setup's
     setting; env/<env>.env wins over env/common.env)."""
-    values = {**read_env(directory / 'env/common.env'), **read_env(directory / f'env/{environment}.env')}
+    private = directory / f'env/{environment}.env'
+    # Before the environment's first deploy from here its env file is written from the example for the backup.
+    private = private if private.is_file() else directory / f'env/{environment}.env.example'
+    values = {**read_env(directory / 'env/common.env'), **read_env(private)}
     profile = PRESTASHOP_FILE_PATHS if values.get('PROFILE') == 'prestashop' else ()
     return list(dict.fromkeys([*profile, *(values.get('BACKUP_FILE_PATHS') or '').split()]))
 
@@ -837,9 +903,10 @@ def job(name, environment, kind='daily', progress=False, keep_daily=False):
             else:
                 # make's own lines go to stderr: with --progress stdout is not shown to anybody.
                 make, *arguments = KINDS[kind][1]
-                result = subprocess.run(['make', '--no-print-directory', '-C', str(directory), make,
-                                         f'ENV={environment}', f'file={target}', *arguments],
-                                        stdout=sys.stderr if progress else None)
+                with (first_deploy_env(name, directory, environment) if is_files(kind) else contextlib.nullcontext({})) as held:
+                    result = subprocess.run(['make', '--no-print-directory', '-C', str(directory), make,
+                                             f'ENV={environment}', f'file={target}', *arguments],
+                                            stdout=sys.stderr if progress else None, env={**os.environ, **held})
                 failure = f'make exit {result.returncode}' if result.returncode or not target.is_file() else None
         if failure or not target.is_file() or target.is_symlink():
             say(f'{name} {environment}: backup failed ({failure or "no backup file"}); old backups kept', error=True)
@@ -877,7 +944,13 @@ def plan(arguments, kind='daily'):
                 raise Refused('ENV must be stage, prod or one of the project\'s STAGE_ENVIRONMENTS')
             # A files backup is setup's make files-backup ENV=<env>, which reads env/<env>.env: a files target's stored DB
             # settings declare its database (dumped here), not the environment setup needs for its files.
-            if rest[0] not in environments or (is_files(kind) and not (directory / f'env/{rest[0]}.env').is_file()):
+            if is_files(kind):
+                # Before its first deploy too: env/<env>.env is then written from its example for the backup
+                # (first_deploy_env). Without the example: refused, saying what is missing.
+                if not ((directory / f'env/{rest[0]}.env').is_file() or (directory / f'env/{rest[0]}.env.example').is_file()):
+                    raise Refused(not_deployed(project, directory, rest[0]))
+                environments = rest[:1]
+            elif rest[0] not in environments:
                 raise Refused(not_deployed(project, directory, rest[0]))
             environments = rest[:1]
         if not environments:
@@ -982,6 +1055,9 @@ def check(jobs):
         try:
             if is_files(kind):
                 say(f'    paths: {" ".join(file_paths(directory, environment))} (from the deploy target)')
+                if not (directory / f'env/{environment}.env').is_file():
+                    say(f'    env/{environment}.env would be written from its example for the backup (no deploy from here '
+                        'yet; as make pipeline-deploy writes it) and removed after it')
                 if not setup_knows_files():
                     say('    setup has no make files-backup; update it (bin/update-setup)', error=True)
                     problems += 1

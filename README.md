@@ -697,10 +697,16 @@ sudo setup-server-backup --files shop prod        # a backup of one environment 
 ```
 
 - **Which environments** – the same ones whose DB is backed up (`env/<env>.env` in the build directory), if the project is PrestaShop or
-  `BACKUP_FILE_PATHS` is not empty for them. A files backup needs `env/<env>.env` (setup's `make files-backup` reads it), even for a files target whose DB settings
-  are stored: until the first deploy from here writes it, the UI does not offer it and `backup-projects --files` refuses
-  ("has no env/<env>.env: it is not deployed to <env> from here"; without `env/<env>.env.example` the project must add it
-  before its first deploy). The nightly run of other projects does not change. A PrestaShop project without `BACKUP_FILE_PATHS`
+  `BACKUP_FILE_PATHS` is not empty for them. **Before an environment's first deploy from here** (no `env/<env>.env` yet – e.g. a safety copy of a files target
+  before the first deploy overwrites it): a files backup asked for by hand (*Files backup now*, `setup-server-backup --files
+  PROJECT ENV`) writes `env/<env>.env` from the checked-out `env/<env>.env.example` exactly as `make pipeline-deploy` would
+  (setup's own `Step.write_env`: the example, the server's `target.<env>.env`, the runner account's APP_UID/APP_GID for a
+  target on this host; no Deployment variable), under setup's deploy lock of the environment (a deploy waits), runs the
+  backup and removes the file again (unless a deploy replaced it): nothing counts the environment as deployed from here
+  afterwards, and the first deploy writes its file as always. The nightly timer still skips such an environment. Without
+  the example it is refused ("has no env/<env>.env: it is not deployed to <env> from here", and that the project must add
+  `env/<env>.env.example`); when only a newer origin commit has the example, it says so – the build root is never
+  checked out or pulled for a backup. The nightly run of other projects does not change. A PrestaShop project without `BACKUP_FILE_PATHS`
   needs setup 4.0.0+: an older setup does not back up such a project (`BACKUP_FILE_PATHS is empty`).
 - **How** – setup's `make files-backup ENV=<env> file=…` (setup 3.1.0+; older – "setup has no make files-backup"; from 2.x – a new MAJOR,
   `sudo bin/update-setup v3.1.0`), account `setup`, the same way as the deploy (`DEPLOY_SSH` with its key or a local directory). rsync
