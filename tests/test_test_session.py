@@ -43,6 +43,8 @@ case "$1 $2" in
   "version --format") cat "$here/version.txt" 2>/dev/null || echo 29.0.0;;
   "network ls") echo net1;;
   "ps -aq")
+    # A Compose project's containers (label filter): stack.ids.
+    case "$*" in *label=com.docker.compose.project=*) cat "$here/stack.ids" 2>/dev/null; exit 0;; esac
     # containers.txt: the names this fake daemon has; a name filter answers the one it names.
     name=$(printf '%s' "$*" | sed -n 's/.*name=^\([^$]*\)\$.*/\1/p')
     [ -n "$name" ] && grep -x -- "$name" "$here/containers.txt" 2>/dev/null
@@ -60,6 +62,8 @@ case "$1 $2" in
     exit 0;;
   "builder prune") echo "Total:	1.2GB";;
   "stats --no-stream") cat "$here/stats.txt" 2>/dev/null; exit 0;;
+  "inspect --format") cat "$here/stack.inspect" 2>/dev/null; exit 0;;
+  "logs --tail") cat "$here/proxy.log" 2>/dev/null; exit 0;;
   "events --filter") cat "$here/events.oom" 2>/dev/null; exit 0;;
   "compose -p")
     case "$*" in *" down "*) exit "$(cat "$here/down.exit" 2>/dev/null || echo 0)";; esac;;
@@ -788,6 +792,39 @@ class WorkerTest(Base):
         plain = self.ts.public_run(self.ts.find_run(again["id"]))
         self.assertEqual(plain["error"], "Playwright wrote no report (exit 2)")
         self.assertNotIn("oom", plain)
+
+    def test_a_run_that_errs_records_the_session_stack_and_names_a_proxy_that_is_not_up(self):
+        """delta's first run: the shop's host did not resolve (EAI_AGAIN) - its alias is nginx-proxy's, gone from the
+        network while that container is not running. The run's log then has every container's state, restarts and OOM
+        kill and the proxy's last lines, and the error names the proxy."""
+        session, _ = self.ready_session()
+        fakebin = self.root / "fakebin"
+        (fakebin / "stack.ids").write_text("c1\nc2\n")
+        (fakebin / "stack.inspect").write_text(
+            "/alpha-x-test-php-fpm\trunning\t0\tfalse\t0\t2026-12-02T10:00:00Z\n"
+            "/alpha-x-test-nginx-proxy\trestarting\t7\ttrue\t137\t2026-12-02T10:05:00Z\n")
+        (fakebin / "proxy.log").write_text("nginx: [emerg] host not found in upstream \"pma\"\n")
+
+        def fake_make(log, directory, target, *arguments, **keywords):
+            return 2 if target == "e2e" else 0
+        with patch.object(self.ts, "make", fake_make):
+            run, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
+            self.ts.run_worker(run["id"])
+        ended = self.ts.public_run(self.ts.find_run(run["id"]))
+        self.assertEqual(ended["status"], "error")
+        self.assertIn("Playwright wrote no report (exit 2) (nginx-proxy, which carries the shop's host, was restarting, "
+                      "restarted 7 times, OOM-killed - see the run log)", ended["error"])
+        log = (self.ts.run_dir(run["id"]) / "log").read_text()
+        self.assertIn("alpha-x-test-nginx-proxy: restarting, restarts 7, OOM-killed true, exit 137", log)
+        self.assertIn("alpha-x-test-php-fpm: running, restarts 0", log)
+        self.assertIn('alpha-x-test-nginx-proxy | nginx: [emerg] host not found in upstream "pma"', log)
+        self.assertIn(f"label=com.docker.compose.project={self.ts.session_name(session)}-test", "\n".join(self.docker_calls()))
+        (fakebin / "stack.inspect").write_text("/alpha-x-test-nginx-proxy\trunning\t0\tfalse\t0\t2026-12-02T10:05:00Z\n")
+        with patch.object(self.ts, "make", fake_make):
+            again, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
+            self.ts.run_worker(again["id"])
+        self.assertEqual(self.ts.public_run(self.ts.find_run(again["id"]))["error"], "Playwright wrote no report (exit 2)",
+                         "a proxy that runs steadily is not blamed")
 
     def test_a_snapshot_returns_the_page_or_nothing_when_it_left_the_site(self):
         session, _ = self.ready_session()

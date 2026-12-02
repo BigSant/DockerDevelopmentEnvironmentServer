@@ -1878,6 +1878,10 @@ project for stage/live (`409 run_active`).
   log is read incrementally: `progress.json` beside it keeps the offset, so each look reads only what is new; partial,
   garbled and coloured lines are handled, and the final progress stays beside the report. Like the run's other text,
   "view" does not see it for a run that used storage states.
+- **A run that ends in error** (no report, a refusal of setup's runner) gets the session's stack in its log: every
+  container's state, restarts, OOM kill and exit code when it ended, and nginx-proxy's last 20 lines. When nginx-proxy –
+  whose network alias is the shop's host – was not running steadily, the run's `error` says so: then the shop's host does
+  not resolve in the run's container (`EAI_AGAIN`).
 - **Workers.** A run says how many Playwright workers it wants: `workers` (1–8) in `POST /runs` and the *Run the suite*
   form; without it the project's `AUTOTEST_WORKERS_DEFAULT` in `env/common.env` at the trusted commit, else 1 (it lives
   in git, like the specs). The run's container gets `AUTOTEST_WORKERS=<n>` as its own environment (setup 5.12.0+, `make
