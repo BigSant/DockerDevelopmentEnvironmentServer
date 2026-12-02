@@ -611,7 +611,8 @@ class ServerStatusTest(Worker):
         data = json.loads(result.stdout)
         self.assertEqual(data["backup_pulls"], [f"line {n}" for n in range(95, 100)])
         self.assertEqual(data["access"], [f"access {n}" for n in range(5, 10)])
-        self.assertEqual(sorted(data["journal"]), sorted(["setup-server-runner.service", "setup-server-github-runner@*.service",
+        self.assertEqual(sorted(data["journal"]), sorted(["setup-server-runner.service", "setup-server-runner@*.service",
+                                                          "setup-server-github-runner@*.service",
                                                           "setup-server-backup.service", "setup-server-backup-full.service",
                                                           "setup-server-backup-files.service", "setup-server-metrics.service",
                                                           "setup-server-ui.service"]))

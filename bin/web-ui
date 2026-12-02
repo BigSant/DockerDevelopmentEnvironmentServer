@@ -5143,7 +5143,7 @@ class Page:
                 '</tr>' + ''.join(rows) + '</table><p class="note"><a href="/access">Change – Access</a></p>')
 
     # --- Actions ---
-    def actions(self, scopes=()):
+    def actions(self, scopes=(), bitbucket=()):
         def text(name, label, placeholder='', value=''):
             # autocomplete off: a browser must not fill in a value typed for another project (a build root name).
             return (f'<label><span>{e(label)}</span><input type="text" name="{name}" value="{e(value)}" '
@@ -5202,7 +5202,7 @@ class Page:
             '<option value="new">new (--new-token)</option><option value="none">no token (--no-token)</option></select></label>',
             note='Settings not given stay as in /etc/setup-server/metrics.env. <a href="/worker-metrics">What Prometheus sees</a>.',
             command='bin/install-metrics') + '</div>'
-        bitbucket = data.get('bitbucket_runners', [])
+        bitbucket = [name for name in bitbucket if isinstance(name, str)]
         units = [*UNIT_OPERATIONS, *(f'runner@{name}' for name in bitbucket), *(f'github-runner@{scope}' for scope in scopes)]
         titles = {**UNIT_TITLES, **{f'runner@{name}': f'Bitbucket runner {name}' for name in bitbucket},
                   **{f'github-runner@{scope}': f'GitHub runner {scope}' for scope in scopes}}
@@ -7839,7 +7839,8 @@ def handler(accounts):
                 if 'target' in query:  # the instructions' old link: the add form moved to Projects
                     return self.redirect('/projects/new?' + urlencode({'target': query['target'][0][:200]}) + '#form-add-project')
                 data, _ = status()
-                return self.reply(200, page.actions((data or {}).get('github_runners', [])))
+                return self.reply(200, page.actions((data or {}).get('github_runners', []),
+                                                    (data or {}).get('bitbucket_runners', [])))
             if path == '/projects':
                 data, error = status(fresh='fresh' in query)
                 return self.reply(200, page.projects(data, error, query))

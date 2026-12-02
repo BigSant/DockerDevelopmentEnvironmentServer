@@ -39,7 +39,10 @@ class ScriptTest(unittest.TestCase):
     # Where the commands look for what bin/install-* installs. bin/update runs these tests on the worker itself as
     # its health check, where the real ones exist: every test sees empty stand-ins unless it sets its own.
     HOST_PATHS = {"SETUP_SERVER_SBIN": "sbin", "SETUP_SERVER_LIBRARY": "lib", "SETUP_SERVER_SYSTEMD": "systemd",
-                  "SETUP_SERVER_CONFIG": "etc", "SETUP_SERVER_SUDOERS": "sudoers.d"}
+                  "SETUP_SERVER_CONFIG": "etc", "SETUP_SERVER_SUDOERS": "sudoers.d",
+                  # The default Bitbucket runner's unit: on a worker with a runner it exists, and install-runner would
+                  # then add a second runner instead of the default one.
+                  "SETUP_SERVER_UNIT": "systemd/setup-server-runner.service"}
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
