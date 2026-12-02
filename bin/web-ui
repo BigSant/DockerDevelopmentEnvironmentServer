@@ -173,6 +173,8 @@ PUBLIC_KEY = re.compile(r'(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|s
                         r'sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]+={0,3}(?: [^\s]{1,100})?')
 JOB_ID = re.compile(r'\d{8}T\d{6}Z-[0-9a-f]{6}')
 SCOPE = re.compile(r'[a-z0-9][a-z0-9._-]{0,99}')
+# A further Bitbucket runner's name on this server (bin/install-runner --name; "default" is the first one).
+BITBUCKET_RUNNER = re.compile(r'[a-z0-9][a-z0-9-]{0,30}')
 CONTAINER = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
 TARBALL = re.compile(r'https://[A-Za-z0-9.-]+/[A-Za-z0-9._~%/+-]{1,400}|/[A-Za-z0-9._/-]{1,300}')
 SHA256 = re.compile(r'[0-9a-f]{64}')
@@ -398,7 +400,7 @@ TOKEN_SEEN = 300               # a token's "last used" is written at most this o
 
 def unit_sections(unit):
     """The sections whose "manage" lets a unit be started, stopped or restarted."""
-    return ('overview', 'runners') if unit == 'runner' or unit.startswith('github-runner@') else ('overview',)
+    return ('overview', 'runners') if unit == 'runner' or unit.startswith(('github-runner@', 'runner@')) else ('overview',)
 
 
 def action_sections(action, form=None):
@@ -963,7 +965,8 @@ def plan_install_runner(form, status):
     provider = form.get('provider', 'bitbucket')
     if provider not in ('bitbucket', 'github'):
         raise Invalid('Runner: bitbucket or github.')
-    name = value(form, 'runner_name', RUNNER_NAME, 'Name on GitHub') if provider == 'github' else ''
+    name = value(form, 'runner_name', RUNNER_NAME, 'Name on GitHub') if provider == 'github' else \
+        value(form, 'runner_name', BITBUCKET_RUNNER, 'Name on this server')
     instance = value(form, 'instance', re.compile(r'[2-9]'), 'Instance') if provider == 'github' else ''
     if instance and not name:
         raise Invalid('An extra instance needs its own name on GitHub (otherwise it would take over the first one\'s registration).')
@@ -982,7 +985,8 @@ def plan_install_runner(form, status):
         raise Invalid('The text is too long.')
     arguments = ['--provider', provider] + (['--name', name] if name else []) + (['--instance', instance] if instance else []) + \
         (['--tarball', tarball] if tarball else []) + (['--sha256', sha256] if sha256 else [])
-    title = 'Install a GitHub runner' if provider == 'github' else 'Install the Bitbucket runner'
+    title = 'Install a GitHub runner' if provider == 'github' else \
+        f'Install the Bitbucket runner {name}' if name else 'Install a Bitbucket runner'
     plan = Plan('install-runner', title, *command('install-runner', arguments), stdin=text, timeout=1800)
     plan.back = ('/runners', 'runners')
     return plan
@@ -1001,7 +1005,12 @@ def plan_remove_runner(form, status):
             raise Invalid('The text is too long.')
         arguments, title = ['--provider', 'github', '--remove', '--scope', scope], f'Remove the GitHub runner {scope}'
     elif provider == 'bitbucket':
-        text, arguments, title = '', ['--remove'], 'Remove the Bitbucket runner'
+        name = value(form, 'runner_name', BITBUCKET_RUNNER, 'Runner') or 'default'
+        if status is not None and name != 'default' and name not in status.get('bitbucket_runners', []):
+            raise Invalid(f'There is no Bitbucket runner {name} on this server.')
+        text = ''
+        arguments = ['--remove'] + ([] if name == 'default' else ['--name', name])
+        title = f'Remove the Bitbucket runner {name}'
     else:
         raise Invalid('Runner: bitbucket or github.')
     plan = Plan('remove-runner', title, *command('install-runner', arguments), stdin=text, timeout=900,
@@ -1091,12 +1100,17 @@ def plan_backup_policy(form, status):
 def plan_unit(form, status):
     unit, operation = form.get('unit', ''), form.get('operation', '')
     scope = unit[len('github-runner@'):] if unit.startswith('github-runner@') else None
-    allowed = ('start', 'stop', 'restart') if scope and SCOPE.fullmatch(scope) else UNIT_OPERATIONS.get(unit)
+    bitbucket = unit[len('runner@'):] if unit.startswith('runner@') else None
+    if bitbucket and status is not None and bitbucket not in status.get('bitbucket_runners', []):
+        raise Invalid(f'There is no Bitbucket runner {bitbucket} on this server.')
+    allowed = ('start', 'stop', 'restart') if (scope and SCOPE.fullmatch(scope)) or \
+        (bitbucket and BITBUCKET_RUNNER.fullmatch(bitbucket)) else UNIT_OPERATIONS.get(unit)
     if not allowed:
         raise Invalid('Unknown service.')
     if operation not in allowed:
         raise Invalid(f'The service "{unit}" allows only: {", ".join(allowed)}.')
-    title = f'{OPERATION_TITLES[operation]}: ' + (f'GitHub runner {scope}' if scope else UNIT_TITLES[unit])
+    title = f'{OPERATION_TITLES[operation]}: ' + (f'GitHub runner {scope}' if scope else f'Bitbucket runner {bitbucket}' if bitbucket
+                                                   else UNIT_TITLES[unit])
     danger = None
     if operation in ('stop', 'restart') and unit != 'ui' and unit != 'metrics':
         danger = 'A running pipeline step would be cut off (the preview shows whether there is one).'
@@ -2253,8 +2267,9 @@ GUIDE = (
                  ('on the worker', ('sudo -u setup ssh-keygen -lF {host} -f {root}/.ssh/known_hosts',))),
          source='bin/add-project:170-171,188'),
     Step('Runner', 'repo',
-         'The worker runs one Bitbucket runner (`setup-server-runner`): `sudo bin/install-runner` with another runner\'s '
-         'values replaces it. So – one workspace runner for all the workspace\'s repos: Workspace settings → Pipelines → '
+         'One workspace runner serves all the workspace\'s repos; each runner runs one step at a time, so a further runner '
+         '(`sudo bin/install-runner` with a new runner\'s dialog: it is added as `setup-server-runner@<name>`) runs steps in '
+         'parallel. Workspace settings → Pipelines → '
          'Workspace runners → Add runner → Linux Shell, label `setup.build`; do not run the dialog\'s command (`OAuthClientSecret` '
          'is shown only there), `repositoryUuid` – Enter. If the worker already has a workspace runner, the step is not needed; '
          'an old repository runner stays OFFLINE – Remove.',
@@ -3496,7 +3511,8 @@ class Page:
                                '<a class="btn" href="/update">Update</a>'))
         runner = 'setup-server-runner.service'
         scopes = data.get('github_runners', [])
-        names = [runner] * installed(units, runner) + [f'setup-server-github-runner@{scope}.service' for scope in scopes]
+        names = [runner] * installed(units, runner) + [f'setup-server-runner@{name}.service' for name in data.get('bitbucket_runners', [])] + \
+            [f'setup-server-github-runner@{scope}.service' for scope in scopes]
         kinds = [unit_kind(units, name) for name in names]
         kind = 'bad' if 'bad' in kinds else 'warn' if 'warn' in kinds else 'ok' if names else 'muted'
         working = sum(1 for name in names if (units.get(name) or {}).get('ActiveState') == 'active')
@@ -5186,8 +5202,10 @@ class Page:
             '<option value="new">new (--new-token)</option><option value="none">no token (--no-token)</option></select></label>',
             note='Settings not given stay as in /etc/setup-server/metrics.env. <a href="/worker-metrics">What Prometheus sees</a>.',
             command='bin/install-metrics') + '</div>'
-        units = [*UNIT_OPERATIONS, *(f'github-runner@{scope}' for scope in scopes)]
-        titles = {**UNIT_TITLES, **{f'github-runner@{scope}': f'GitHub runner {scope}' for scope in scopes}}
+        bitbucket = data.get('bitbucket_runners', [])
+        units = [*UNIT_OPERATIONS, *(f'runner@{name}' for name in bitbucket), *(f'github-runner@{scope}' for scope in scopes)]
+        titles = {**UNIT_TITLES, **{f'runner@{name}': f'Bitbucket runner {name}' for name in bitbucket},
+                  **{f'github-runner@{scope}': f'GitHub runner {scope}' for scope in scopes}}
         body += '<h2 id="units">Services</h2><div class="deck">' + self.form(
             'unit', 'Start, stop, restart',
             '<label><span>Service</span><select name="unit">' +
@@ -5231,10 +5249,10 @@ class Page:
         unit_of = lambda scope: units.get(f'setup-server-github-runner@{scope}.service') or {}
         active = sum(1 for scope in scopes if unit_of(scope).get('ActiveState') == 'active')
         busy = sum(1 for scope in scopes if (details.get(scope) or {}).get('busy'))
-        bitbucket = units.get('setup-server-runner.service') or {}
-        bitbucket_installed = installed(units, 'setup-server-runner.service')
+        bitbucket_details = data.get('bitbucket_runner_details') or {}
+        bitbucket_names = (['default'] if installed(units, 'setup-server-runner.service') else []) + list(data.get('bitbucket_runners', []))
         stats = [(len(scopes), 'GitHub runners'), (active, 'running'), (busy, 'running a job'), (len(groups), 'repos and organizations'),
-                 ('yes' if bitbucket_installed else 'no', 'Bitbucket runner')]
+                 (len(bitbucket_names), 'Bitbucket runners')]
         body = '<div class="stats">' + ''.join(f'<div class="stat"><b>{e(number)}</b><span>{e(label)}</span></div>'
                                                for number, label in stats) + '</div>'
         if self.may('install-runner'):
@@ -5260,15 +5278,24 @@ class Page:
                      '<div class="scroll"><table class="list runners"><tr><th>Runner</th><th>State</th><th>Job</th><th>Version</th>'
                      f'<th>On boot</th><th>Restarts</th><th>Control</th></tr>{rows}</table></div>')
         body += '<h2>Bitbucket Pipelines</h2>'
-        if bitbucket_installed:
-            job, boot, restarts = self.runner_facts(bitbucket)
-            body += ('<div class="scroll"><table class="list runners"><tr><th>Runner</th><th>State</th><th>On boot</th><th>Restarts</th>'
-                     f'<th>Control</th></tr><tr><td><a href="/runners/bitbucket">Bitbucket runner</a>'
-                     f'<small class="muted"> setup-server-runner</small></td><td>{unit_state(units, "setup-server-runner.service")}</td>'
-                     f'<td>{e(boot)}</td><td>{e(restarts)}</td><td><div class="controls">'
-                     f'{self.unit_controls("runner", UNIT_OPERATIONS["runner"])}</div></td></tr></table></div>')
+        bitbucket_rows = ''
+        for name in bitbucket_names:
+            unit_name = 'setup-server-runner.service' if name == 'default' else f'setup-server-runner@{name}.service'
+            info = bitbucket_details.get(name) or {}
+            _, boot, restarts = self.runner_facts(units.get(unit_name) or {})
+            link = '/runners/bitbucket' if name == 'default' else f'/runners/bitbucket/{quote(name)}'
+            control = 'runner' if name == 'default' else f'runner@{name}'
+            bitbucket_rows += (f'<tr><td><a href="{link}">{e(name)}</a><small class="muted"> {e(unit_name.removesuffix(".service"))}</small></td>'
+                               f'<td>{unit_state(units, unit_name)}</td><td>{e(info.get("scope") or "?")}</td><td>{e(boot)}</td>'
+                               f'<td>{e(restarts)}</td><td><div class="controls">'
+                               f'{self.unit_controls(control, ("start", "stop", "restart"))}</div></td></tr>')
+        if bitbucket_rows:
+            body += ('<div class="scroll"><table class="list runners"><tr><th>Runner</th><th>State</th><th>Kind</th><th>On boot</th>'
+                     f'<th>Restarts</th><th>Control</th></tr>{bitbucket_rows}</table></div>'
+                     '<p class="note">Each runner runs one pipeline step at a time; more runners (label <code>setup.build</code>) – '
+                     'more steps in parallel. <a href="/runners/new#bitbucket">Add a runner</a></p>')
         else:
-            body += '<div class="empty">The Bitbucket runner is not installed. <a href="/runners/new#bitbucket">Install</a></div>'
+            body += '<div class="empty">No Bitbucket runner is installed. <a href="/runners/new#bitbucket">Install</a></div>'
         body += ('<p class="note">Job – whether the runner is running a GitHub job right now (its Runner.Worker process). On boot – '
                  'whether the service starts when the server boots. Stopping or restarting a runner that runs a job cuts the job off.</p>')
         return self.layout('Runners', body, section='runners')
@@ -5287,6 +5314,9 @@ class Page:
                 fields += ('<label><span>Instance</span><select name="instance"><option value="">first (1)</option>' +
                            ''.join(f'<option value="{number}">{number}</option>' for number in range(2, 10)) + '</select></label>')
             fields += text('sha256', 'Archive SHA-256', 'only for an archive that is not pinned')
+        else:
+            fields += text('runner_name', 'Name on this server (optional)',
+                           'default – the runner with this runnerUuid, else a new one (r-…)', name)
         fields += text('tarball', 'Archive (optional)', 'https://… or /path/runner.tar.gz')
         label = 'The line from the GitHub page' if provider == 'github' else 'The Bitbucket dialog text'
         return fields + (f'<label><span>{label}</span><textarea name="dialog" autocomplete="off" spellcheck="false">'
@@ -5303,9 +5333,10 @@ class Page:
                                'or repo for parallel jobs (needs its own name).',
                           command='bin/install-runner --provider github') + '</div>')
         body += ('<h2 id="bitbucket">Bitbucket Pipelines</h2><p class="note">Bitbucket: <b>Workspace settings → Runners → Add runner</b> '
-                 '(Linux Shell). Paste the whole dialog text: the download line and the <code>./start.sh …</code> command. One '
-                 'Bitbucket runner runs on the server; a new one replaces the existing one.</p><div class="deck">' +
-                 self.form('install-runner', 'Bitbucket runner', self.runner_install_fields('bitbucket'),
+                 '(Linux Shell, label <code>setup.build</code>). Paste the whole dialog text: the download line and the <code>./start.sh …</code> '
+                 'command. Several Bitbucket runners run side by side, each one step at a time: a dialog of a new runner adds one, '
+                 'the dialog of a runner already here (the same runnerUuid) replaces just that one.</p><div class="deck">' +
+                 self.form('install-runner', 'New Bitbucket runner', self.runner_install_fields('bitbucket'),
                            note='The text is passed on stdin, never written anywhere or shown.', command='bin/install-runner') + '</div>')
         body += '<p><a href="/runners">← Runners</a></p>'
         return self.layout('Add a runner', body, section='runners')
@@ -5358,32 +5389,46 @@ class Page:
                  'registration – remove it and add it with a new name.</p><p><a href="/runners">← Runners</a></p>')
         return self.layout(f'Runner {info.get("name") or scope}', body, section='runners')
 
-    def bitbucket_runner(self, data):
+    def bitbucket_runner(self, data, name='default'):
         units = data.get('units') or {}
-        unit_name = 'setup-server-runner.service'
+        if name != 'default' and name not in data.get('bitbucket_runners', []):
+            return None
+        unit_name = 'setup-server-runner.service' if name == 'default' else f'setup-server-runner@{name}.service'
+        directory = 'runner' if name == 'default' else f'bitbucket-runner/{name}'
+        control = 'runner' if name == 'default' else f'runner@{name}'
         unit = units.get(unit_name) or {}
-        present = installed(units, unit_name)
+        info = (data.get('bitbucket_runner_details') or {}).get(name) or {}
+        present = installed(units, unit_name) or name != 'default'
         body = ''
         if present:
             _, boot, restarts = self.runner_facts(unit)
             body += facts([('State', unit_state(units, unit_name)), ('Starts on boot', e(boot)), ('Restarts', e(restarts)),
-                           ('Service', f'<code>{unit_name}</code>'), ('Directory', f'<code>{e(data.get("root", ""))}/runner</code>')])
-            controls = self.unit_controls('runner', UNIT_OPERATIONS['runner'])
+                           ('Kind', e(info.get('scope') or '?') + (f' <code>{e(info.get("repository_uuid"))}</code>'
+                                                                   if info.get('repository_uuid') else '')),
+                           ('runnerUuid', f'<code>{e(info.get("runner_uuid") or "?")}</code>'),
+                           ('Installed', e(info.get('installed') or '?')),
+                           ('Service', f'<code>{e(unit_name)}</code>'), ('Directory', f'<code>{e(data.get("root", ""))}/{e(directory)}</code>')])
+            controls = self.unit_controls(control, ('start', 'stop', 'restart'))
             if controls:
                 body += f'<div class="controls">{controls}</div>'
         else:
             body += '<div class="callout"><p>The Bitbucket runner is not installed.</p></div>'
+        hidden = f'<input type="hidden" name="runner_name" value="{e(name)}">' if name != 'default' else ''
+        fields = self.runner_install_fields('bitbucket', name='' if name == 'default' else name)
         body += '<h2>Change</h2><div class="deck">' + self.form(
-            'install-runner', 'Replace (a new dialog)' if present else 'Install', self.runner_install_fields('bitbucket'),
-            note='Bitbucket: Workspace settings → Runners → Add runner (Linux Shell); the whole dialog text. The text is never written anywhere.',
-            command='bin/install-runner')
+            'install-runner', 'Replace (the same runner\'s dialog)' if present else 'Install', fields,
+            note='Bitbucket: the dialog of this runner (its runnerUuid) replaces it; a new runner\'s dialog adds one beside it. '
+                 'The text is never written anywhere.',
+            command='bin/install-runner' + (f' --name {name}' if name != 'default' else ''))
         if present:
-            body += self.form('remove-runner', 'Remove the Bitbucket runner', '<input type="hidden" name="provider" value="bitbucket">',
-                              note='Stops the service, deletes the runner\'s directory, its unit and runner.env. In Bitbucket the runner stays '
-                                   'until you remove it there (Workspace settings → Runners). A running step would be cut off.',
-                              command='bin/install-runner --remove', danger=True)
+            body += self.form('remove-runner', f'Remove the Bitbucket runner {name}',
+                              f'<input type="hidden" name="provider" value="bitbucket">{hidden}',
+                              note='Stops this runner\'s service and deletes its directory and env file; the other runners keep running. '
+                                   'In Bitbucket the runner stays until you remove it there (Workspace settings → Runners). '
+                                   'A running step would be cut off.',
+                              command='bin/install-runner --remove' + (f' --name {name}' if name != 'default' else ''), danger=True)
         body += '</div><p><a href="/runners">← Runners</a></p>'
-        return self.layout('Bitbucket runner', body, section='runners')
+        return self.layout(f'Bitbucket runner {name}', body, section='runners')
 
     # --- Login, users and groups -----------------------------------------------------------------
     @staticmethod
@@ -7662,12 +7707,14 @@ def handler(accounts):
                 if not self.allowed(page, 'runners', 'manage'):
                     return
                 return self.reply(200, page.runner_new())
-            if path in ('/runners/bitbucket', '/runners/github') or path.startswith('/runners/github/'):
+            if path in ('/runners/bitbucket', '/runners/github') or path.startswith(('/runners/github/', '/runners/bitbucket/')):
                 data, error = status(fresh='fresh' in query)
                 if data is None:
                     return self.reply(200, page.runners(data, error))
                 scope = path[len('/runners/github/'):] if path.startswith('/runners/github/') else None
+                bitbucket = path[len('/runners/bitbucket/'):] if path.startswith('/runners/bitbucket/') else None
                 rendered = page.bitbucket_runner(data) if path == '/runners/bitbucket' else \
+                    page.bitbucket_runner(data, bitbucket) if bitbucket and BITBUCKET_RUNNER.fullmatch(bitbucket) else \
                     page.github_runner(data, scope) if scope and SCOPE.fullmatch(scope) else None
                 return self.reply(200, rendered) if rendered else \
                     self.reply(404, page.layout('No such runner', '<p><a href="/runners">← Runners</a></p>', section='runners'))

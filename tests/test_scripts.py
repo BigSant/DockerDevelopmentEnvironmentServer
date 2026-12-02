@@ -269,6 +269,75 @@ class InstallRunnerTest(ScriptTest):
                 self.assertIn(message, result.stderr)
 
 
+class SeveralBitbucketRunnersTest(ScriptTest):
+    """Several Bitbucket runners side by side: the first keeps setup-server-runner, a new runnerUuid adds
+    setup-server-runner@<name>, the same runnerUuid replaces only its own runner."""
+
+    def env(self):
+        return dict(SETUP_SERVER_UNIT=str(self.root / "systemd/setup-server-runner.service"),
+                    SETUP_SERVER_SYSTEMD=str(self.root / "systemd"))
+
+    def installed_default(self, uuid="{bbbb-2222}"):
+        (self.root / "systemd").mkdir(exist_ok=True)
+        (self.root / "systemd/setup-server-runner.service").write_text("[Service]\n")
+        (self.root / "srv/runner/current").mkdir(parents=True, exist_ok=True)
+        config = Path(os.environ["SETUP_SERVER_CONFIG"])
+        config.mkdir(parents=True, exist_ok=True)
+        (config / "runner.env").write_text(f'RUNNER_ARGS="--accountUuid {{aaaa-1111}} --runnerUuid {uuid} '
+                                           '--OAuthClientId c --OAuthClientSecret s --runtime linux-shell"\n')
+
+    def check(self, text=RUN_COMMAND, *arguments):
+        return self.run_script("install-runner", "--check", "--tarball", "x", *arguments, stdin=text, **self.env())
+
+    def test_the_first_runner_is_the_default_service(self):
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("adds Bitbucket runner default", result.stdout)
+        self.assertIn("service setup-server-runner.service", result.stdout)
+        self.assertIn(f"{self.root}/srv/runner/temp", result.stdout)
+
+    def test_a_new_runner_uuid_is_added_beside_the_first(self):
+        self.installed_default("{9999-0000}")
+        result = self.check(RUN_COMMAND.replace("{bbbb-2222}", "{1234abcd-0000}"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("adds Bitbucket runner r-1234abcd beside default", result.stdout)
+        self.assertIn("service setup-server-runner@r-1234abcd.service", result.stdout)
+        self.assertIn(f"{self.root}/srv/bitbucket-runner/r-1234abcd/temp", result.stdout)
+        self.assertIn("runner-r-1234abcd.env", result.stdout)
+        named = self.check(RUN_COMMAND.replace("{bbbb-2222}", "{1234abcd-0000}"), "--name", "slot2")
+        self.assertIn("adds Bitbucket runner slot2", named.stdout)
+
+    def test_the_same_runner_uuid_replaces_only_its_runner(self):
+        self.installed_default("{bbbb-2222}")
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("replaces Bitbucket runner default", result.stdout)
+        refused = self.check(RUN_COMMAND, "--name", "other")
+        self.assertEqual(refused.returncode, 65)
+        self.assertIn("Runner default runs this runnerUuid already", refused.stderr)
+
+    def test_names_are_checked(self):
+        for name in ("Upper", "-x", "a" * 40, "a_b"):
+            with self.subTest(name=name):
+                self.assertEqual(self.check(RUN_COMMAND, "--name", name).returncode, 64)
+
+    def test_list_and_remove_one_named_runner(self):
+        self.installed_default()
+        named = self.root / "srv/bitbucket-runner/slot2"
+        (named / "current").mkdir(parents=True)
+        listed = self.run_script("install-runner", "--list", **self.env())
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn("default\tsetup-server-runner.service", listed.stdout)
+        self.assertIn("slot2\tsetup-server-runner@slot2.service", listed.stdout)
+        self.assertNotIn("OAuthClientSecret", listed.stdout)
+        check = self.run_script("install-runner", "--remove", "--name", "slot2", "--check", **self.env())
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertIn("setup-server-runner@slot2.service", check.stdout)
+        self.assertIn("the other Bitbucket runners keep running", check.stdout)
+        missing = self.run_script("install-runner", "--remove", "--name", "nope", "--check", **self.env())
+        self.assertEqual(missing.returncode, 65)
+
+
 # The shape of GitHub's "New self-hosted runner" page (Linux x64), with a made-up token.
 GITHUB_TOKEN = "AAGHFAKETOKEN0123456789ABCDE"
 GITHUB_PAGE = f"""# Create a folder

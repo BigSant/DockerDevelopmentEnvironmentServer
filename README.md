@@ -18,7 +18,7 @@ The first server is the VPN server (Ubuntu Desktop), the first project is alpha.
 | Script | What it does |
 | --- | --- |
 | `bin/prepare-host` | Packages (`git`, `make`, `rsync`, `python3`, OpenJDK 25 for the runner), Docker with Compose (if missing – from download.docker.com; an existing Docker is left unchanged), the `setup` account with the Docker group, the `/srv/setup-server` directories, the git key, the shared setup checkout. |
-| `bin/install-runner` | The Bitbucket Linux Shell runner as the systemd service `setup-server-runner` (account `setup`); with `--provider github` – the GitHub Actions runner, service `setup-server-github-runner@<scope>` (one per organization or repo). |
+| `bin/install-runner` | Bitbucket Linux Shell runners as systemd services of the account `setup`: the first `setup-server-runner`, every further one `setup-server-runner@<name>` (several side by side, each runs one step at a time; `--list`, `--remove --name NAME`); with `--provider github` – the GitHub Actions runner, service `setup-server-github-runner@<scope>` (one per organization or repo). |
 | `bin/add-project` | The project build directory `/srv/setup-server/projects/<repo name>`: the environment repo `app/`, a separate code repo `app/public/`; monorepo (`--monorepo`) – the repo itself is the build directory. A GitHub repo – with its own deploy key. |
 | `bin/remove-project` | Removes a project build directory; DB backups and the deploy history – only with `--with-backups`; it does not delete a directory used by a running container. |
 | `bin/update` | Updates this Server OPS checkout and the shared setup checkout to the given tag, checks health, and on failure returns both to their previous commits. It does not restart the runner service. |
@@ -112,11 +112,23 @@ and change nothing. Run them with `--check` first.
    file, but it still passes them to the `java` process on the command line, so that would hide nothing –
    the argument method is kept. Because of this, do not let accounts onto this server that must not see these credentials.
 
-   After a minute the runner must be **ONLINE** in Bitbucket. The worker runs **one** Bitbucket runner (the service
-   `setup-server-runner`): the same script with another runner's values **replaces** it. So choose a **workspace**
-   runner (*Workspace settings → Pipelines → Workspace runners → Add runner*, Linux Shell, label `setup.build`;
-   `repositoryUuid` – Enter): all repos of that workspace use it, while a repository runner serves only its own. After a replacement the old one stays
-   OFFLINE – remove it. Bitbucket has no public API for creating a runner (only an internal, unsupported one).
+   After a minute the runner must be **ONLINE** in Bitbucket. **Several Bitbucket runners** run side by side on one worker,
+   each one pipeline step at a time, so more runners run more steps in parallel. The first keeps the service
+   `setup-server-runner` (`/srv/setup-server/runner`, `/etc/setup-server/runner.env`; an older install is this one and is
+   left as it is – nothing to migrate). The dialog of a **new** runner (another runnerUuid) **adds** one,
+   `setup-server-runner@<name>` (`/srv/setup-server/bitbucket-runner/<name>`, `/etc/setup-server/runner-<name>.env`, its own
+   working directory): `--name NAME`, else `r-<the runnerUuid's first 8 digits>`. The dialog of a runner already here (the
+   same runnerUuid) **replaces only that one**. `sudo bin/install-runner --list` shows them all, `--remove --name NAME`
+   removes one (without `--name` – the first). Prefer **workspace** runners (*Workspace settings → Pipelines → Workspace
+   runners → Add runner*, Linux Shell, label `setup.build`; `repositoryUuid` – Enter): all repos of the workspace use them,
+   while a repository runner serves only its own. One more parallel slot = one more workspace runner with the same label.
+   Bitbucket has no public API for creating a runner (only an internal, unsupported one).
+
+   **Parallel steps and the deploy lock.** setup holds one lock per project environment
+   (`.generated/release/<env>/deploy.lock`) for a whole pipeline step: two steps of the same environment wait for each other.
+   Steps of different projects run in parallel safely. Two steps of **the same project in different environments** (e.g.
+   `deploy-stage` and `deploy-production` at once) share one build root, and each checks out its own commit there: do not run
+   them at the same time until setup also locks the build root.
 
    **GitHub Actions runner** (for projects on GitHub; it runs alongside the Bitbucket runner and does not touch it).
    GitHub: *organization* (recommended: one runner for all of the organization's repos) or *repo
@@ -180,9 +192,9 @@ and change nothing. Run them with `--check` first.
    `/srv/setup-server/github-runner/<scope>`. GitHub's *Runners → runner → Remove* command fed through stdin
    (`./config.sh remove --token …`, the token is valid for an hour) also unregisters the runner on GitHub; without it GitHub shows it as
    *Offline* until you remove it there. The command does not remove a runner that is running a job (its `Runner.Worker` process) (`75`);
-   if GitHub refuses to unregister – the runner stays stopped, but nothing is deleted. The Bitbucket runner –
-   `sudo bin/install-runner --remove`: the service, its unit, `runner.env` and `/srv/setup-server/runner`
-   (remove it in Bitbucket yourself).
+   if GitHub refuses to unregister – the runner stays stopped, but nothing is deleted. A Bitbucket runner –
+   `sudo bin/install-runner --remove [--name NAME]`: its service, its directory and env file (the first: its unit, `runner.env`
+   and `/srv/setup-server/runner`); the others keep running (remove it in Bitbucket yourself).
 
 4. **Project:**
 
@@ -986,7 +998,7 @@ When `bin/update` ends with "The automatic return failed" (code 2) or was interr
    ```bash
    cd ~/setup-server && python3 -m unittest discover -s tests
    (cd / && sudo -u setup -H git -C /srv/setup-server/setup describe --tags --always)
-   systemctl is-active setup-server-runner      # active; in Bitbucket the runner is ONLINE
+   systemctl is-active setup-server-runner 'setup-server-runner@*'   # active; in Bitbucket the runners are ONLINE
    systemctl is-active 'setup-server-github-runner@*'   # active; on GitHub the runner is Idle
    ```
 
@@ -1056,9 +1068,10 @@ it is not visible publicly; it takes the VPN address even when the VPN interface
 | `setup_worker_files_backups`, `setup_worker_files_backup_newest_age_seconds`, `_newest_size_bytes` | The same for file backups (`files-<env>-…Z.tar.gz`, `BACKUP_FILE_PATHS`); `0` – only for an environment with `BACKUP_FILE_PATHS` and only once `setup-server-backup-files.timer` is installed |
 | `setup_worker_backup_policy_interval_seconds{series}` | The backup policy (see step 6) of each environment deployed from here: how often the series (`db-short`, `db-full`, `files`) is backed up – `86400` daily, `604800` weekly, `2419200` monthly, `0` off; for alert thresholds that follow the policy |
 | `setup_worker_runner_up`, `setup_worker_runner_state{state}`, `setup_worker_runner_restarts` | The `setup-server-runner` (Bitbucket) state from `systemctl show` (`active`, `failed`, `not-found` …) and automatic restarts |
+| `setup_worker_bitbucket_runner_up{name}`, `setup_worker_bitbucket_runner_state{name,state}`, `setup_worker_bitbucket_runner_restarts{name}` | The same for every further Bitbucket runner (`bitbucket-runner/<name>`): the service `setup-server-runner@<name>`. If there are none – these lines are absent |
 | `setup_worker_github_runner_up{scope}`, `setup_worker_github_runner_state{scope,state}`, `setup_worker_github_runner_restarts{scope}` | The same for every registered GitHub runner (`github-runner/<scope>` with `.runner`): the service `setup-server-github-runner@<scope>`. If there are none – these lines are absent |
 | `setup_worker_disk_size_bytes`, `_used_bytes`, `_available_bytes` `{path}` | The file system holding `/srv/setup-server` (like `df`) |
-| `setup_metrics_group_up{group}` | `0` if part of a group (`backups`, `deploys`, `runner`, `github_runner`, `disk`) could not be read (the reason is in the journal) |
+| `setup_metrics_group_up{group}` | `0` if part of a group (`backups`, `deploys`, `runner`, `bitbucket_runner`, `github_runner`, `disk`) could not be read (the reason is in the journal) |
 
 The Bitbucket runner metrics were left as they were (without labels) so that existing alerts and graphs do not change; GitHub
 runners have separate metrics with the `scope` label, because there may be several.
@@ -1339,7 +1352,8 @@ with an error, there is no "Run"). One action runs at a time; its page refreshes
 
   | UNIT | Actions | systemd unit |
   | --- | --- | --- |
-  | `runner` | start, stop, restart | `setup-server-runner.service` |
+  | `runner` | start, stop, restart | `setup-server-runner.service` (the first Bitbucket runner) |
+  | `runner@NAME` | start, stop, restart | `setup-server-runner@NAME.service` (a further Bitbucket runner) |
   | `github-runner@SCOPE` | start, stop, restart | `setup-server-github-runner@SCOPE.service` (only a registered SCOPE) |
   | `metrics` | start, stop, restart | `setup-server-metrics.service` |
   | `backup`, `backup-full`, `backup-files` | start (waits until the backup finishes) | `setup-server-backup.service`, `setup-server-backup-full.service`, `setup-server-backup-files.service` |
