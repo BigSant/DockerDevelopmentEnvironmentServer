@@ -2310,3 +2310,9 @@ After a `bin/auto-update` update, repeat `bin/install-auto-update` with the same
 The CI step `bin/apply-local-update` waits for the service and checks its own tested commit. If a finished update was started before this publication, it starts another update (up to three attempts, without blind waiting). Real health check errors, local changes or an unconfirmed version stop the step immediately. This protects against a falsely green old deployment and against an error merely because the service was already running an earlier job.
 
 The local version check takes a shared read lock: another timer update cannot change the version being checked between reading the state file and the Git HEAD/ref.
+
+## License
+
+[MIT](LICENSE): free to use, copy, modify and distribute, including for commercial use, as long as the copyright and
+licence notice stay with the copies. Only the owner and the collaborators the owner adds push to this repository or
+open pull requests in it.
