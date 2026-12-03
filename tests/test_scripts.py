@@ -893,7 +893,7 @@ class AddProjectTargetTest(ScriptTest):
         itself or a PATH ending in /app is refused before anything is cloned or checked over SSH."""
         url = "git@bitbucket.org:example-team/alpha_shop.git"
         for spec, problem in (("stage=files:ssh://deploy@192.0.2.10/var/www", "is a system or shared directory"),
-                              ("stage=files:ssh://deploy@192.0.2.10/home/hosting", "is a home directory itself"),
+                              ("stage=files:ssh://deploy@192.0.2.10/home/deploy", "is a home directory itself"),
                               ("stage=files:ssh://deploy@192.0.2.10/home/deploy/shop/app", "ends in /app"),
                               ("stage=files:ssh://deploy@192.0.2.10/shop", "too close to /")):
             with self.subTest(spec=spec):
