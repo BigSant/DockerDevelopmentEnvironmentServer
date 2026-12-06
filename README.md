@@ -1815,8 +1815,10 @@ from the build root's own copies (else their remotes), and `content/`. Its `env/
 `local.env.example` (else generated names, no secrets) and its `env/test.env` this program's: `TEST_TLS=self-signed`,
 `TEST_HOST_ROUTE=off`, `CRON_SCHEDULE=off`, session mode, and the container limits – memory: PHP 512 MB, database
 768 MB, web server 192 MB, proxy 96 MB, cron 128 MB, the optional services 64–128 MB, Playwright `TEST_RUN_MEMORY_MB`
-(1024): 3232 MB in all, what the memory gate counts; CPUs: PHP 1, database 1, web server 0.5, the rest 0.25 each,
-Playwright `TEST_RUN_CPUS` (2): at most 7 CPUs together. Then `make build`, the specs and the shop code are written,
+(1024): 3232 MB in all, what the memory gate counts; CPUs: PHP `TEST_PHP_CPUS` (1), database `TEST_DATABASE_CPUS` (1),
+web server 0.5, the rest 0.25 each, Playwright `TEST_RUN_CPUS` (2): at most 7 CPUs together with the defaults. On a test
+host with more cores, raise `TEST_PHP_CPUS` and `TEST_DATABASE_CPUS` (1–64, Test settings; a session takes them at its
+create): php-fpm at its limit is what slows a run. Then `make build`, the specs and the shop code are written,
 `make test-init`, `make test-prepare set=<data set>` and `make e2e-install`. At the end of `make test-prepare` setup
 runs the project's after-load scripts in ENV=test's php-fpm (setup 5.13.0+: the trusted commit's
 `config/after-load/common/*.php`, then `config/after-load/test/*.php`, in name order, cwd the shop – search index,

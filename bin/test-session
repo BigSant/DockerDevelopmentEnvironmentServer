@@ -134,7 +134,7 @@ DEFAULTS = {'TEST_SESSION_RESERVE_MB': 2048, 'TEST_SESSION_DISK_MB': 5120, 'TEST
             'TEST_STORAGE_STATE_MAX_AGE': 900, 'TEST_SNAPSHOT_TIMEOUT': 240, 'TEST_SPECS_FILES': 5000, 'TEST_SPECS_MB': 50,
             'TEST_CONTENT_FILES': 400000, 'TEST_CONTENT_MB': 4096, 'TEST_DISK_FLOOR_MB': 4096, 'TEST_LOG_MB': 20,
             'TEST_WORKER_MEMORY_MB': 1536, 'TEST_TOMBSTONES': 200, 'TEST_SESSION_TREE_MB': 12288,
-            'TEST_BUILD_CACHE_GB': 10, 'TEST_RUN_WORKER_MEMORY_MB': 512}
+            'TEST_BUILD_CACHE_GB': 10, 'TEST_RUN_WORKER_MEMORY_MB': 512, 'TEST_PHP_CPUS': 1, 'TEST_DATABASE_CPUS': 1}
 # The container limits of a session's services (env/test.env, MB): what the memory gate counts for a session, with
 # TEST_RUN_MEMORY_MB for its Playwright container. A service the project does not use costs nothing but is counted.
 # DOCTRINE: setup's php-doctrine-migrations, fixed at 512 MB (not a setting); METRICS is never in a session.
@@ -220,6 +220,8 @@ SETTING_TEXTS = {
     'TEST_RUN_WORKER_MEMORY_MB': 'Memory (MB) each Playwright worker beyond the first adds to a run\'s container '
                                  '(a run of N workers gets TEST_RUN_MEMORY_MB + (N-1) × this, checked when it starts).',
     'TEST_RUN_CPUS': 'CPUs of a run\'s Playwright container.',
+    'TEST_PHP_CPUS': 'CPUs of a session\'s php-fpm container (1–64); a session takes the value at its create.',
+    'TEST_DATABASE_CPUS': 'CPUs of a session\'s database container (1–64); a session takes the value at its create.',
     'TEST_RUN_DISK_MB': 'Disk quota (MB) of one run\'s results; over it the run is stopped.',
     'TEST_RUN_ARTIFACTS_MB': 'Artifacts (traces, screenshots; MB) a run keeps.',
     'TEST_RUNS_TOTAL_MB': 'Disk (MB) every kept run together may take; the oldest go first.',
@@ -246,6 +248,8 @@ SETTING_KEY = re.compile(r'TEST_[A-Z0-9_]{1,80}')
 
 def setting_problem(key, text):
     """None when text is a valid value of key, else what is wrong."""
+    if key in SESSION_CPU_SETTINGS:
+        return None if re.fullmatch(r'[0-9]{1,2}', text) and 1 <= int(text) <= 64 else 'a whole number of CPUs (1–64)'
     if key in DEFAULTS:
         return None if re.fullmatch(r'[0-9]{1,9}', text) else 'a whole number (0–999999999)'
     if key == 'TEST_HOST_ROLE':
@@ -2040,7 +2044,7 @@ def session_budget(limits):
     """(memory MB, CPUs) a session may take at most: what its env/test.env and setup's fixed limits give every service
     it may run, and its Playwright container. Admission counts the memory; the final model must fit both."""
     memory = sum(SESSION_MEMORY_MB.values()) + limits['TEST_RUN_MEMORY_MB']
-    cpus = sum(float(value) for value in SESSION_CPUS.values()) + float(limits['TEST_RUN_CPUS'])
+    cpus = sum(float(value) for value in session_cpus(limits).values()) + float(limits['TEST_RUN_CPUS'])
     return memory, round(cpus, 2)
 
 
@@ -2149,6 +2153,15 @@ def detach(*arguments):
 SESSION_CPUS = {'PHP': '1', 'DATABASE': '1', 'WEBSERVER': '0.5', 'PROXY': '0.25', 'CRON': '0.25', 'MEMCACHED': '0.25',
                 'REDIS': '0.25', 'MAILPIT': '0.25', 'PMA': '0.25', 'DBMONITOR': '0.25', 'METRICS': '0.25', 'BACKUP': '0.25',
                 'DOCTRINE': '1'}
+# The services whose CPUs the operator sets (Test settings): php-fpm and the database do a run's server work.
+SESSION_CPU_SETTINGS = {'TEST_PHP_CPUS': 'PHP', 'TEST_DATABASE_CPUS': 'DATABASE'}
+
+
+def session_cpus(limits):
+    """SESSION_CPUS with the operator's TEST_PHP_CPUS and TEST_DATABASE_CPUS (1–64 even when the file says otherwise)."""
+    return {**SESSION_CPUS, **{service: str(min(64, max(1, int(limits[key])))) for key, service in SESSION_CPU_SETTINGS.items()}}
+
+
 CGROUP_SLICE = 'setup_server_tests.slice'  # bin/install-ui: its MemoryMax, CPUWeight and IOWeight bound all of it
 
 
@@ -2174,7 +2187,7 @@ def session_env(limits, content, data=None):
     """env/test.env of a session: no host route or published port, no cron schedule, its container limits, session mode."""
     lines = ['TEST_TLS=self-signed', 'TEST_HOST_ROUTE=off', 'CRON_SCHEDULE=off',
              *[f'{name}_MEMORY={size}m' for name, size in SESSION_MEMORY_MB.items() if name != 'DOCTRINE'],
-             *[f'{name}_CPUS={cpus}' for name, cpus in SESSION_CPUS.items() if name != 'DOCTRINE'],
+             *[f'{name}_CPUS={cpus}' for name, cpus in session_cpus(limits).items() if name != 'DOCTRINE'],
              f'PLAYWRIGHT_MEMORY={limits["TEST_RUN_MEMORY_MB"]}m', f'PLAYWRIGHT_CPUS={limits["TEST_RUN_CPUS"]}']
     return '\n'.join(lines) + '\n' + content_settings(content, data)
 

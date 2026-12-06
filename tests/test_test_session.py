@@ -2475,6 +2475,21 @@ class RoundThreeTest(Base):
         self.assertLessEqual(total, 7)
         self.assertIn("PHP_CPUS=1\n", text)
 
+    def test_the_operator_sets_the_php_and_database_cpus(self):
+        self.config("TEST_PHP_CPUS=3\nTEST_DATABASE_CPUS=2\n")
+        limits = self.ts.settings()
+        text = self.ts.session_env(limits, self.root / "content")
+        self.assertIn("PHP_CPUS=3\n", text)
+        self.assertIn("DATABASE_CPUS=2\n", text)
+        written = sum(float(value) for value in re.findall(r"^[A-Z]+_CPUS=([0-9.]+)$", text, re.M))
+        self.assertEqual(self.ts.session_budget(limits)[1], round(written + float(self.ts.SESSION_CPUS["DOCTRINE"]), 2),
+                         "the budget counts what is written, with setup's fixed doctrine runner")
+        self.config("TEST_PHP_CPUS=0\n")
+        self.assertIn("PHP_CPUS=1\n", self.ts.session_env(self.ts.settings(), self.root / "content"), "never 0 (no limit)")
+        for bad in ("0", "65", "1.5"):
+            self.assertIsNotNone(self.ts.setting_problem("TEST_PHP_CPUS", bad), bad)
+        self.assertIsNone(self.ts.setting_problem("TEST_DATABASE_CPUS", "4"))
+
     # Guards that survived a mutation
     def test_git_runs_no_hook_fsmonitor_or_ext_transport(self):
         marker = self.root / "ran"
