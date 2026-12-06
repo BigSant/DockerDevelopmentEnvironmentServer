@@ -1641,6 +1641,11 @@ def install_tree(base, relative, files, keep_modules=False):
 
 
 CONTENT = {'tests/playwright': 'tests', 'config/playwright': 'config'}  # spec root -> its data directory
+# Every data directory of a session or an external run: the specs, their configuration, the shop code and the shared test
+# framework (setup's E2E_FRAMEWORK_DIRECTORY, test-framework-v1).
+CONTENT_PARTS = ('tests', 'config', 'public', 'framework')
+# The shared test framework in the environment repository (a submodule, its commit the trusted commit's gitlink).
+FRAMEWORK = 'app/tests/test-framework'
 
 
 def spec_files(repository, git_dirs, tests_commit, trusted, log, prefix='app'):
@@ -2158,7 +2163,8 @@ def content_settings(content, data=None):
     these data directories outside the tree, ENV=test is confined from its rendered model, labelled with the session's
     id and under the tests' slice; the stacks are named after the session."""
     text = (f'TEST_SESSION=on\nE2E_TESTS_DIRECTORY={content / "tests"}\nE2E_CONFIG_DIRECTORY={content / "config"}\n'
-            f'TEST_APP_SOURCE={content / "public"}\nTEST_CGROUP_PARENT={CGROUP_SLICE}\n')
+            f'TEST_APP_SOURCE={content / "public"}\nE2E_FRAMEWORK_DIRECTORY={content / "framework"}\n'
+            f'TEST_CGROUP_PARENT={CGROUP_SLICE}\n')
     if data:
         text += f'TEST_SESSION_ID={data["id"]}\nPROJECT_NAME={session_name(data)}\n'
     return text
@@ -2258,6 +2264,14 @@ def shop_code(root, clone_dir, shop_ref, content, log, git_dirs, trusted):
     return commit, export_tree(clone_dir, git_dirs, commit, in_repo(root, 'app/public'), target, log), source
 
 
+def framework_code(root, clone_dir, git_dirs, commit, content, log):
+    """content/framework: the shared test framework (app/tests/test-framework) of the trusted commit, at the commit its
+    gitlink names (the submodule the clone checked out), as regular files only. setup (test-framework-v1) mounts it
+    read-only at /e2e/framework and refuses a session without it. A project without the framework gets an empty
+    directory. What was left out ({reason: count})."""
+    return export_tree(clone_dir, git_dirs, commit, in_repo(root, FRAMEWORK), content / 'framework', log)
+
+
 def default_shop_ref(root, data):
     """The ref a session's shop code came from when no shop_ref was given: in one repository the trusted branch; with
     its own code repository that repository's current branch (or, detached, its commit). Never a guess such as master."""
@@ -2325,7 +2339,7 @@ def create_worker(identifier):
         if not name:
             raise RuntimeError('env/common.env of the trusted commit has no PROJECT_NAME')
         data['base_name'] = name
-        for part in ('tests', 'config', 'public'):
+        for part in CONTENT_PARTS:
             real_directory_below(content, part)
         advance('env', base_name=name, compose_project=f'{session_name(data)}-test', git_dirs=git_dirs,
                 clone=str(clone_dir.relative_to(directory)), spec_prefix=in_repo(root, 'app'))
@@ -2348,6 +2362,8 @@ def create_worker(identifier):
                 raise Refusal(400, f'env_ref {data["env_ref"]} is not a commit, tag or branch of the environment repository')
         advance(step, tests_commit=tests, tests_source=source)
         write_specs(content, spec_files(clone_dir, git_dirs, tests, data['env_commit'], log, in_repo(root, 'app')))
+        # The framework is the trusted commit's, never a caller's env_ref: it holds the kit and the runner contract.
+        framework_code(root, clone_dir, git_dirs, data['env_commit'], content, log)
         step = 'shop'
         advance(step)
         shop, dropped, shop_source = shop_code(root, clone_dir, data.get('shop_ref'), content, log, git_dirs, data['env_commit'])
@@ -3443,9 +3459,10 @@ def external_app(data, log):
             base.mkdir(parents=True, exist_ok=True)
             os.rename(tree / relative / '.generated/e2e', cache)
     app, clone_dir, git_dirs = prepare_tree(root, tree, data['env_commit'], log)
-    for part in ('tests', 'config', 'public'):
+    for part in CONTENT_PARTS:
         real_directory_below(content, part)
     write_specs(content, spec_files(clone_dir, git_dirs, data['env_commit'], data['env_commit'], log, in_repo(root, 'app')))
+    framework_code(root, clone_dir, git_dirs, data['env_commit'], content, log)
     if cache.is_dir() and not cache.is_symlink():
         real_directory_below(app, '.generated')
         os.rename(cache, app / '.generated/e2e')
