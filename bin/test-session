@@ -2341,6 +2341,9 @@ def create_worker(identifier):
         data['base_name'] = name
         for part in CONTENT_PARTS:
             real_directory_below(content, part)
+        # The framework is the trusted commit's (never a caller's env_ref), so it is there before the build: setup reads
+        # its stub sets and seeds against tests/project.json from make build on.
+        framework_code(root, clone_dir, git_dirs, data['env_commit'], content, log)
         advance('env', base_name=name, compose_project=f'{session_name(data)}-test', git_dirs=git_dirs,
                 clone=str(clone_dir.relative_to(directory)), spec_prefix=in_repo(root, 'app'))
         # The data directories as make sees them: here, or their copies on the remote test target.
@@ -2362,8 +2365,6 @@ def create_worker(identifier):
                 raise Refusal(400, f'env_ref {data["env_ref"]} is not a commit, tag or branch of the environment repository')
         advance(step, tests_commit=tests, tests_source=source)
         write_specs(content, spec_files(clone_dir, git_dirs, tests, data['env_commit'], log, in_repo(root, 'app')))
-        # The framework is the trusted commit's, never a caller's env_ref: it holds the kit and the runner contract.
-        framework_code(root, clone_dir, git_dirs, data['env_commit'], content, log)
         step = 'shop'
         advance(step)
         shop, dropped, shop_source = shop_code(root, clone_dir, data.get('shop_ref'), content, log, git_dirs, data['env_commit'])
