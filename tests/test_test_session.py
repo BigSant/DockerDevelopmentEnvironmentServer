@@ -314,8 +314,8 @@ class TrustTest(Base):
         app = self.ts.SESSIONS / "alpha/repo/app"
         for name in ("local.env", "test.env"):
             self.assertIn(f"E2E_FRAMEWORK_DIRECTORY={content}/framework\n", (app / f"env/{name}").read_text())
-        self.assertEqual(calls[0][3], [], "the images are built before anything of the caller's is written")
-        self.assertIn("framework/runner/contract.json", calls[1][3], "there before make test-init")
+        self.assertEqual(calls[0][3], ["framework/runner/contract.json"],
+                         "the trusted framework is there for make build (setup reads its stub sets), nothing of the caller's")
         # An external (stage/live) run's tree has it too.
         data = {"id": "run-00000000000f", "project": "alpha", "env_commit": git(self.project, "rev-parse", "origin/master")}
         self.ts.write_json(self.ts.run_dir(data["id"]) / "run.json", data)

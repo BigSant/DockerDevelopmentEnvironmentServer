@@ -1765,7 +1765,8 @@ trusted:
 - *The shared test framework* (`app/tests/test-framework`, a submodule; setup's `test-framework-v1` runs e2e only
   through it) is always the trusted commit's: the commit its gitlink names, never a caller's `env_ref`, written as
   regular files to the data directory `content/framework` (empty for a project without one) and handed to setup as
-  `E2E_FRAMEWORK_DIRECTORY`, which mounts it read-only at `/e2e/framework`. setup refuses a session without that
+  `E2E_FRAMEWORK_DIRECTORY`, which mounts it read-only at `/e2e/framework`; it is written before `make build`, which
+  already reads its stub sets and seeds. setup refuses a session without that
   directory. On a remote test target it is copied with the other data directories. Stage and live runs get it too.
 - *A PrestaShop shop whose core is the official release* (`PS_RELEASE=on`; the `PS_RELEASE_PATHS` – `vendor/`,
   `config/defines.inc.php`, the default themes … – ignored in the shop repository): the caller's shop code has none of
