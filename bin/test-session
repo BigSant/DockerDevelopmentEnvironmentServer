@@ -753,12 +753,14 @@ def say(log, text):
 
 
 def copy_output(stream, log):
-    """A command's output into its log, at most TEST_LOG_MB in all (the rest is read and dropped)."""
+    """A command's output into its log as it comes, at most TEST_LOG_MB in all (the rest is read and dropped). read1, not
+    read: a buffered pipe's read(n) waits for n bytes or the end, which kept a run's log - and so its progress - empty
+    until the run ended."""
     limit = log_limit()
     with open(log, 'ab') as handle:
         written = handle.tell()
         while True:
-            data = stream.read(65536)
+            data = stream.read1(65536)
             if not data:
                 break
             if written < limit:

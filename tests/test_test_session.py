@@ -2464,6 +2464,20 @@ class RoundThreeTest(Base):
         self.ts.cancel_by_key("alpha", "k0", "t")  # an existing one is no new tombstone
         self.refused(409, self.ts.cancel_by_key, "alpha", "k3", "t", reason="tombstones_full")
 
+    def test_a_commands_output_reaches_its_log_while_it_runs(self):
+        # A run's progress is read from its log while it runs: the log must not wait for 64 KB or the command's end.
+        log = self.root / "copy.log"
+        process = subprocess.Popen([sys.executable, "-c", "import sys, time; print('Running 3 tests using 1 worker', flush=True); "
+                                    "time.sleep(20); print('done')"], stdout=subprocess.PIPE)
+        self.addCleanup(process.kill)
+        reader = threading.Thread(target=self.ts.copy_output, args=(process.stdout, log), daemon=True)
+        reader.start()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not (log.exists() and "Running 3 tests" in log.read_text()):
+            time.sleep(0.1)
+        self.assertIsNone(process.poll(), "still running")
+        self.assertIn("Running 3 tests using 1 worker", log.read_text())
+
     # 17
     def test_deeply_nested_json_is_a_400(self):
         self.refused(400, self.ts.read_request, io.BytesIO(b"[" * 100000 + b"]" * 100000))
