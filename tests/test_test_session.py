@@ -620,8 +620,37 @@ class GateTest(Base):
         text = self.ts.session_env(limits, self.root / "content")
         written = sum(int(value) for value in re.findall(r"^[A-Z]+_MEMORY=(\d+)m$", text, re.M))
         self.assertEqual(written + 512, self.ts.session_memory_mb(limits), "with setup's fixed 512 MB doctrine runner")
-        self.assertEqual(self.ts.session_memory_mb(limits), 2208 + 512 + 1024, "the doctrine runner (512 MB) counts")
-        self.assertEqual(self.ts.session_budget(limits), (3744, 7.75))
+        self.assertEqual(self.ts.session_memory_mb(limits), 2912 + 512 + 1024, "the doctrine runner (512 MB) counts")
+        self.assertEqual(self.ts.session_budget(limits), (4448, 8.25))
+
+    def test_the_operator_sets_the_memory_of_every_session_service_and_the_gate_counts_it(self):
+        text = self.ts.session_env(self.ts.settings(), self.root / "content")
+        for line in ("MAILPIT_MEMORY=256m\n", "MOCK_MEMORY=512m\n", "PHP_MEMORY=512m\n", "DATABASE_MEMORY=768m\n"):
+            self.assertIn(line, text, "the defaults: mailpit 256 MB (64 MB restarted it mid-run), the mock 512 MB")
+        self.config("TEST_PHP_MEMORY_MB=2048\nTEST_DATABASE_MEMORY_MB=4096\nTEST_WEBSERVER_MEMORY_MB=256\n"
+                    "TEST_PROXY_MEMORY_MB=128\nTEST_CRON_MEMORY_MB=256\nTEST_MAILPIT_MEMORY_MB=512\nTEST_MOCK_MEMORY_MB=1024\n")
+        limits = self.ts.settings()
+        text = self.ts.session_env(limits, self.root / "content")
+        for line in ("PHP_MEMORY=2048m\n", "DATABASE_MEMORY=4096m\n", "WEBSERVER_MEMORY=256m\n", "PROXY_MEMORY=128m\n",
+                     "CRON_MEMORY=256m\n", "MAILPIT_MEMORY=512m\n", "MOCK_MEMORY=1024m\n"):
+            self.assertIn(line, text)
+        written = sum(int(value) for value in re.findall(r"^[A-Z]+_MEMORY=(\d+)m$", text, re.M))
+        self.assertEqual(self.ts.session_memory_mb(limits), written + 512, "the gate counts what is written")
+        self.assertEqual(self.ts.session_budget(limits)[0], written + 512, "and so does the final model's check")
+        answer = self.refused(409, self.ts.session_gates, limits, 0, reason="memory")
+        self.assertIn(f"{self.ts.session_memory_mb(limits)} MB of container limits", answer["error"])
+        self.config("TEST_DATABASE_MEMORY_MB=10\n")
+        self.assertIn("DATABASE_MEMORY=64m\n", self.ts.session_env(self.ts.settings(), self.root / "content"),
+                      "never below 64 MB, whatever the file says")
+        self.config("")
+        self.ts.session_gates(self.ts.settings(), 0)
+        for bad in ("63", "65537", "1.5", "512m", ""):
+            self.assertIsNotNone(self.ts.setting_problem("TEST_MAILPIT_MEMORY_MB", bad), bad)
+        self.assertIsNone(self.ts.setting_problem("TEST_MOCK_MEMORY_MB", "512"))
+        self.assertEqual(self.ts.settings_view()["settings"][0]["key"], "TEST_HOST_ROLE")
+        shown = {row["key"]: row for row in self.ts.settings_view()["settings"]}
+        self.assertEqual((shown["TEST_MAILPIT_MEMORY_MB"]["default"], shown["TEST_MOCK_MEMORY_MB"]["default"]), (256, 512),
+                         "on the Test settings page")
 
     def test_gates_fail_closed_and_guard_every_run(self):
         (self.root / "proc/meminfo").unlink()
@@ -2486,8 +2515,9 @@ class RoundThreeTest(Base):
     def test_a_session_has_a_cpu_budget(self):
         text = self.ts.session_env(self.ts.settings(), self.root / "content")
         total = sum(float(value) for value in re.findall(r"^[A-Z]+_CPUS=([0-9.]+)$", text, re.M))
-        self.assertLessEqual(total, 7)
+        self.assertLessEqual(total, 7.5)
         self.assertIn("PHP_CPUS=1\n", text)
+        self.assertIn("MOCK_CPUS=0.5\n", text)
 
     def test_the_operator_sets_the_php_and_database_cpus(self):
         self.config("TEST_PHP_CPUS=3\nTEST_DATABASE_CPUS=2\n")
@@ -2503,6 +2533,24 @@ class RoundThreeTest(Base):
         for bad in ("0", "65", "1.5"):
             self.assertIsNotNone(self.ts.setting_problem("TEST_PHP_CPUS", bad), bad)
         self.assertIsNone(self.ts.setting_problem("TEST_DATABASE_CPUS", "4"))
+
+    def test_the_operator_sets_the_cpus_of_the_other_session_services_in_fractions(self):
+        self.config("TEST_WEBSERVER_CPUS=1\nTEST_PROXY_CPUS=0.5\nTEST_CRON_CPUS=0.1\nTEST_MAILPIT_CPUS=0.5\nTEST_MOCK_CPUS=1.5\n")
+        limits = self.ts.settings()
+        text = self.ts.session_env(limits, self.root / "content")
+        for line in ("WEBSERVER_CPUS=1\n", "PROXY_CPUS=0.5\n", "CRON_CPUS=0.1\n", "MAILPIT_CPUS=0.5\n", "MOCK_CPUS=1.5\n"):
+            self.assertIn(line, text)
+        written = sum(float(value) for value in re.findall(r"^[A-Z]+_CPUS=([0-9.]+)$", text, re.M))
+        self.assertEqual(self.ts.session_budget(limits)[1], round(written + float(self.ts.SESSION_CPUS["DOCTRINE"]), 2))
+        self.config("TEST_MOCK_CPUS=0.01\n")
+        self.assertIn("MOCK_CPUS=0.05\n", self.ts.session_env(self.ts.settings(), self.root / "content"), "never 0 (no limit)")
+        for bad in ("0", "0.01", "65", "1.555", "a"):
+            self.assertIsNotNone(self.ts.setting_problem("TEST_MOCK_CPUS", bad), bad)
+        for good in ("0.05", "0.5", "2", "64"):
+            self.assertIsNone(self.ts.setting_problem("TEST_MAILPIT_CPUS", good), good)
+        self.config("TEST_PHP_CPUS=1.5\n")
+        self.assertIn("PHP_CPUS=1\n", self.ts.session_env(self.ts.settings(), self.root / "content"),
+                      "php-fpm and the database keep whole CPUs")
 
     # Guards that survived a mutation
     def test_git_runs_no_hook_fsmonitor_or_ext_transport(self):
