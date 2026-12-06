@@ -269,6 +269,68 @@ class TrustTest(Base):
         self.config("TEST_TRUSTED_REFS_ALPHA=evil\n")
         self.assertEqual(self.ts.trusted_commit(self.project, "evil"), (evil, "evil"), "the operator's allowlist")
 
+    def framework_submodule(self):
+        """The environment repository's app/tests/test-framework as a submodule of its own origin, pinned on master at
+        its first commit (a second one exists upstream), the build root with its copy: (pinned, newer)."""
+        origin, work = self.root / "origins/tf.git", self.root / "work/tf"
+        (work / "runner").mkdir(parents=True)
+        (work / "runner/contract.json").write_text('{"contract": "tf-runner/1"}\n')
+        git(work, "init", "-q", "-b", "main")
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "pinned")
+        pinned = git(work, "rev-parse", "HEAD")
+        (work / "runner/contract.json").write_text('{"contract": "newer"}\n')
+        git(work, "commit", "-q", "-am", "newer")
+        newer = git(work, "rev-parse", "HEAD")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+        git(work, "push", "-q", str(origin), "main")
+        git(self.work, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(origin), "app/tests/test-framework")
+        git(self.work / "app/tests/test-framework", "checkout", "-q", pinned)
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-q", "-m", "framework")
+        git(self.work, "push", "-q", "origin", "master")
+        git(self.project, "pull", "-q", "origin", "master")
+        git(self.project, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q")
+        return pinned, newer
+
+    def test_the_test_framework_is_the_trusted_commits_gitlink_in_its_own_data_directory(self):
+        pinned, newer = self.framework_submodule()
+        # A branch moves the gitlink to the newer framework commit and adds a file: only its specs count.
+        git(self.work, "checkout", "-q", "-B", "evil", "master")
+        git(self.work / "app/tests/test-framework", "checkout", "-q", newer)
+        (self.work / "app/tests/playwright/branch.spec.ts").write_text("// branch\n")
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-q", "-m", "evil")
+        git(self.work, "push", "-q", "-f", "origin", "evil")
+        git(self.work, "checkout", "-q", "master")
+        git(self.project, "fetch", "-q", "origin")
+        session, calls = self.ready_session(env_ref="evil")
+        self.assertEqual(session["status"], "ready", session)
+        content = self.ts.SESSIONS / "alpha/content"
+        self.assertEqual((content / "framework/runner/contract.json").read_text(), '{"contract": "tf-runner/1"}\n',
+                         "the commit the trusted commit's gitlink pins, not the branch's")
+        self.assertTrue((content / "tests/branch.spec.ts").is_file())
+        self.assertFalse((content / "framework/.git").exists(), "files only")
+        app = self.ts.SESSIONS / "alpha/repo/app"
+        for name in ("local.env", "test.env"):
+            self.assertIn(f"E2E_FRAMEWORK_DIRECTORY={content}/framework\n", (app / f"env/{name}").read_text())
+        self.assertEqual(calls[0][3], [], "the images are built before anything of the caller's is written")
+        self.assertIn("framework/runner/contract.json", calls[1][3], "there before make test-init")
+        # An external (stage/live) run's tree has it too.
+        data = {"id": "run-00000000000f", "project": "alpha", "env_commit": git(self.project, "rev-parse", "origin/master")}
+        self.ts.write_json(self.ts.run_dir(data["id"]) / "run.json", data)
+        app = self.ts.external_app(data, self.ts.run_dir(data["id"]) / "log")
+        external = self.ts.EXTERNAL / "alpha/content"
+        self.assertEqual((external / "framework/runner/contract.json").read_text(), '{"contract": "tf-runner/1"}\n')
+        self.assertIn(f"E2E_FRAMEWORK_DIRECTORY={external}/framework\n", (app / "env/local.env").read_text())
+
+    def test_a_project_without_the_framework_gets_an_empty_framework_directory(self):
+        session, _ = self.ready_session()
+        self.assertEqual(session["status"], "ready", session)
+        framework = self.ts.SESSIONS / "alpha/content/framework"
+        self.assertTrue(framework.is_dir() and not framework.is_symlink())
+        self.assertEqual(list(framework.iterdir()), [])
+
     def test_stage_and_live_run_only_a_trusted_commit_and_never_a_patch(self):
         master = git(self.project, "rev-parse", "origin/master")
         self.push_branch("feature", {"app/tests/playwright/x.spec.ts": "// x\n"})
