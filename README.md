@@ -1813,12 +1813,16 @@ either).
 commit; a monorepo build root, or add-project's two-repository layout `projects/<p>/app` + `app/public`), its submodules
 from the build root's own copies (else their remotes), and `content/`. Its `env/local.env` is the committed
 `local.env.example` (else generated names, no secrets) and its `env/test.env` this program's: `TEST_TLS=self-signed`,
-`TEST_HOST_ROUTE=off`, `CRON_SCHEDULE=off`, session mode, and the container limits – memory: PHP 512 MB, database
-768 MB, web server 192 MB, proxy 96 MB, cron 128 MB, the optional services 64–128 MB, Playwright `TEST_RUN_MEMORY_MB`
-(1024): 3232 MB in all, what the memory gate counts; CPUs: PHP `TEST_PHP_CPUS` (1), database `TEST_DATABASE_CPUS` (1),
-web server 0.5, the rest 0.25 each, Playwright `TEST_RUN_CPUS` (2): at most 7 CPUs together with the defaults. On a test
-host with more cores, raise `TEST_PHP_CPUS` and `TEST_DATABASE_CPUS` (1–64, Test settings; a session takes them at its
-create): php-fpm at its limit is what slows a run. Then `make build`, the specs and the shop code are written,
+`TEST_HOST_ROUTE=off`, `CRON_SCHEDULE=off`, session mode, and the container limits. Memory, each a Test setting
+`TEST_<SERVICE>_MEMORY_MB` (64–65536): PHP 512 MB, database 768 MB, web server 192 MB, proxy 96 MB, cron 128 MB,
+mailpit 256 MB (it keeps a run's mails: at 64 MB a long run restarted it 16 times), mock 512 MB (WireMock's request
+journal grows with a run); the other optional services 64–128 MB, fixed; Playwright `TEST_RUN_MEMORY_MB` (1024): 4448
+MB in all with the defaults and setup's 512 MB Doctrine runner. The memory gate and the check of the final model count
+the configured values. CPUs, each a Test setting `TEST_<SERVICE>_CPUS`: PHP `TEST_PHP_CPUS` (1) and database
+`TEST_DATABASE_CPUS` (1) in whole CPUs (1–64), web server 0.5, proxy, cron and mailpit 0.25, mock 0.5 (0.05–64); the
+rest 0.25 each, fixed; Playwright `TEST_RUN_CPUS` (2): at most 7.5 CPUs together with the defaults. A session takes the
+values at its create. Size them per server: on a host with more cores and memory, raise `TEST_PHP_CPUS` and
+`TEST_DATABASE_CPUS` first (php-fpm at its limit is what slows a run), and give mailpit and the mock room for a long run. Then `make build`, the specs and the shop code are written,
 `make test-init`, `make test-prepare set=<data set>` and `make e2e-install`. At the end of `make test-prepare` setup
 runs the project's after-load scripts in ENV=test's php-fpm (setup 5.13.0+: the trusted commit's
 `config/after-load/common/*.php`, then `config/after-load/test/*.php`, in name order, cwd the shop – search index,
@@ -1853,11 +1857,12 @@ effective value, what it does) and `settings-set` (root only: `{"changes": {KEY:
 the file rewritten 0644). A session records the memory the gate counted for it (`memory_mb`, `playwright_memory_mb`).
 
 **Gates** (before every create, run and snapshot; closed when they cannot be checked: `503 gate_unknown`): `memory` –
-MemAvailable minus the limits of each session still being created, minus what is asked (a session: 3232 MB; a run or
-snapshot: `TEST_RUN_MEMORY_MB`), must leave `TEST_SESSION_RESERVE_MB` (2048); `disk` – at least `TEST_SESSION_DISK_MB`
-(5120) for a session, `TEST_RUN_DISK_MB` (1024) + `TEST_RUN_ARTIFACTS_MB` (200) for a run, free under `$WORK` and in
-Docker's data root (with `TEST_DOCKER_HOST`: under `$WORK` only); `deploy_locked` – a deploy of the project holds its
-lock. Integers in `/etc/setup-server/test-sessions.env`; `TEST_URL_<PROJECT>_<ENV>=https://…` there gives a run another
+MemAvailable minus the limits of each session still being created, minus what is asked (a session: its configured
+limits, 4448 MB by default; a run or snapshot: `TEST_RUN_MEMORY_MB`), must leave `TEST_SESSION_RESERVE_MB` (2048);
+`disk` – at least `TEST_SESSION_DISK_MB` (5120) for a session, `TEST_RUN_DISK_MB` (1024) + `TEST_RUN_ARTIFACTS_MB` (200)
+for a run, free under `$WORK` and in Docker's data root (with `TEST_DOCKER_HOST`: under `$WORK` only); `deploy_locked` –
+a deploy of the project holds its lock. Integers in `/etc/setup-server/test-sessions.env` (the CPUs of the smaller
+services may be fractions, e.g. 0.5); `TEST_URL_<PROJECT>_<ENV>=https://…` there gives a run another
 address than `https://<DOMAIN>`.
 
 **A run** is `make e2e json=1` with a selection built here, in a container named after the run. The **tag rule**
