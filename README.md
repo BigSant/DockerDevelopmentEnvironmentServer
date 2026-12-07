@@ -2070,9 +2070,10 @@ with `503` "setup … is too old … bin/update-setup", and a run is as before).
 **Moving setup** (`POST /setup/update {"tag": "vX.Y.Z"}`, the section *Update*: manage) runs `bin/update-setup` as the
 Update page does (one action at a time: `409 job_running`); `{"ref": "origin/master"}` (or a commit id) instead moves it
 off a tag with `bin/update --setup-ref` (see "The server's own actions" below); `GET /setup/update/{job}` and `GET
-/overview` show the version. The next session create on each host (this one, a remote test target) runs `make build ENV=test` before its
-`make build` when setup's commit differs from the one the last session there was built with (`setup_rebuilt: true`;
-`$WORK/test-sessions/.setup-built.json`), so ENV=test's images of the new fingerprint exist before `make test-prepare`.
+/overview` show the version. The next session create on each host (this one, a remote test target) says so when setup's
+commit differs from the one the last session there was built with (`setup_rebuilt: true`; `$WORK/test-sessions/.setup-built.json`);
+its own `make build` makes the images of the new fingerprint before `make test-prepare` (a separate `make build ENV=test`
+cannot run there: `env/test.env` has no database password before `make test-init`).
 
 **A snapshot** (synchronous, up to `TEST_SNAPSHOT_TIMEOUT`, 240 s): one GET navigation to `path` (one leading `/`, never
 `//`) in a fresh browser context confined as above; then the page's ARIA snapshot, its DOM without scripts, styles,
