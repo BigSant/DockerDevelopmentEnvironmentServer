@@ -3171,7 +3171,8 @@ class AutotestRunsTest(Base):
         with patch.object(self.ts, "check_kind_selection", lambda kind, chosen: None):
             run = self.run_one(session, self.fake_make(unified=unified, code=1), kind="phpstan", module="x")
         target, arguments = self.made[-1]
-        self.assertEqual((target, arguments), ("test", ("kind=phpstan", "report=add", "module=x")))
+        self.assertEqual((target, arguments), ("test", ("kind=phpstan", "report=new", "module=x")),
+                         "the session's first report: new (setup refuses report=add with nothing to add to)")
         self.assertNotIn("e2e-install", [item[0] for item in self.made], "no Playwright install for a check kind")
         self.assertEqual((run["status"], run["summary"]["failed"], run["summary"]["passed"], run["workers"]), ("failed", 1, 1, 1))
         failed = run["tests"][0]
@@ -3205,7 +3206,12 @@ class AutotestRunsTest(Base):
         run = self.run_one(session, projects=["candidate", "project"], workers=2)
         arguments = self.made[-1][1]
         self.assertIn("projects=candidate project", arguments)
-        self.assertIn("report=add", arguments, "one unified report per session by default")
+        self.assertIn("report=new", arguments, "the session's first run starts its unified report")
+        report = self.ts.SESSIONS / "alpha/repo/app/.generated/test/data/playwright/report"
+        report.mkdir(parents=True, exist_ok=True)
+        (report / "report.json").write_text("{}")
+        self.run_one(session, projects=["candidate"])
+        self.assertIn("report=add", self.made[-1][1], "then one unified report per session by default")
         self.assertEqual((run["status"], run["test_kind"], run["specs_commit"]), ("failed", "e2e", session["tests_commit"]))
         failed = run["tests"][0]
         self.assertEqual({key: failed[key] for key in ("id", "project", "file", "line", "status", "error", "step")},
