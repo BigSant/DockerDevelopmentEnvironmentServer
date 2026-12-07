@@ -1100,6 +1100,109 @@ class AddProjectTargetTest(ScriptTest):
         self.assertTrue(outside.exists())
 
 
+
+class AddProjectDeployBranchTest(ScriptTest):
+    """add-project --deploy-branch: the environment clone's origin/HEAD (the deploy branch) moves to a branch origin has,
+    fetched first as the build root's account, never while a deploy of the project holds its lock."""
+
+    def setUp(self):
+        super().setUp()
+        self.root_bin = self.fake_root()
+        git = lambda *arguments: subprocess.run(["git", *arguments], env=GIT_ENV, check=True, capture_output=True, text=True)
+        self.git = git
+        work, self.remote = self.root / "work", self.root / "gamma.git"
+        git("init", "-q", "-b", "master", str(work))
+        (work / "Makefile").write_text("all:\n")
+        git("-C", str(work), "add", "Makefile")
+        git("-C", str(work), "commit", "-q", "-m", "first")
+        git("-C", str(work), "branch", "feature/docker-environment")
+        git("clone", "-q", "--bare", str(work), str(self.remote))
+        self.work = work
+        self.app = self.root / "srv/projects/gamma/app"
+        git("clone", "-q", str(self.remote), str(self.app))
+        git("-C", str(self.app), "remote", "set-head", "origin", "feature/docker-environment")
+
+    def run_add(self, *arguments, **env):
+        return self.run_script("add-project", *arguments, PATH=f"{self.root_bin}:{self.bin}:{os.environ['PATH']}",
+                               SETUP_SERVER_USER=getpass.getuser(), GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
+                               **env)
+
+    def head(self):
+        return self.git("-C", str(self.app), "symbolic-ref", "refs/remotes/origin/HEAD").stdout.strip()
+
+    def test_check_shows_the_move_and_the_run_makes_it_after_a_fetch(self):
+        check = self.run_add("--check", "--deploy-branch", "master", "--name", "gamma")
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertIn("==> would move the deploy branch of gamma (origin/HEAD) from feature/docker-environment to master",
+                      check.stdout)
+        self.assertEqual(self.head(), "refs/remotes/origin/feature/docker-environment", "--check changes nothing")
+        if os.getuid() != 0:
+            self.assertEqual(self.run_script("add-project", "--deploy-branch", "master", "gamma").returncode, 77,
+                             "a change needs root")
+        moved = self.run_add("--deploy-branch", "master", "gamma")
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertEqual(self.head(), "refs/remotes/origin/master")
+        self.assertRegex(moved.stdout, r"==> the deploy branch of gamma \(origin/HEAD\) is master at [0-9a-f]{7,} "
+                                       r"\(it was feature/docker-environment\)")
+        self.assertIn(f"-u {getpass.getuser()} -H git -C {self.app} remote set-head origin master",
+                      self.sudo_log.read_text(), "as the build root's account")
+        again = self.run_add("--check", "--deploy-branch", "master", "gamma")
+        self.assertIn("is master already", again.stdout)
+        # A branch made on origin after the clone: fetched before origin/HEAD points at it.
+        self.git("-C", str(self.work), "branch", "release/next")
+        self.git("-C", str(self.work), "push", "-q", str(self.remote), "release/next")
+        made = self.run_add("--deploy-branch", "release/next", "--name", "gamma")
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        self.assertEqual(self.head(), "refs/remotes/origin/release/next")
+
+    def test_a_monorepo_build_root_is_its_own_clone(self):
+        shutil.rmtree(self.app.parent)
+        self.git("clone", "-q", str(self.remote), str(self.app.parent))
+        moved = self.run_add("--deploy-branch", "feature/docker-environment", "gamma")
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertEqual(self.git("-C", str(self.app.parent), "symbolic-ref", "refs/remotes/origin/HEAD").stdout.strip(),
+                         "refs/remotes/origin/feature/docker-environment")
+
+    def test_it_refuses_a_branch_origin_lacks_and_what_is_no_branch(self):
+        for arguments, code, message in (
+                (("--deploy-branch", "nosuch", "gamma"), 65, "origin of gamma has no branch nosuch (its branches: "),
+                (("--deploy-branch", "origin/master", "gamma"), 64, "not origin/master"),
+                (("--deploy-branch", "refs/heads/master", "gamma"), 64, "not origin/master"),
+                (("--deploy-branch", "a..b", "gamma"), 64, "not a branch name"),
+                (("--deploy-branch", "-x", "gamma"), 64, "not a branch name"),
+                (("--deploy-branch", "master"), 64, "give the project's NAME"),
+                (("--deploy-branch", "master", "--name", "nosuch"), 65, "No build root"),
+                (("--deploy-branch", "master", "gamma", "git@bitbucket.org:example-team/gamma.git"), 64, "no repository URL"),
+                (("--deploy-branch", "master", "--target", "local", "gamma"), 64, "moves the deploy branch only"),
+                (("--deploy-branch", "master", "--remove-target", "demo", "gamma"), 64, "moves the deploy branch only")):
+            for check in (("--check",), ()):
+                with self.subTest(arguments=arguments, check=check):
+                    refused = self.run_add(*check, *arguments)
+                    self.assertEqual(refused.returncode, code, refused.stdout + refused.stderr)
+                    self.assertIn(message, refused.stderr)
+        self.assertEqual(self.head(), "refs/remotes/origin/feature/docker-environment")
+
+    def test_it_waits_while_a_deploy_holds_the_lock(self):
+        lock = self.app / ".generated/release/stage/deploy.lock"
+        lock.parent.mkdir(parents=True)
+        lock.write_text("")
+        details = lock.stat()
+        locks = self.root / "proc/locks"
+        locks.write_text(f"1: FLOCK  ADVISORY  WRITE 1234 {os.major(details.st_dev):02x}:{os.minor(details.st_dev):02x}:"
+                         f"{details.st_ino} 0 EOF\n")
+        for check in (("--check",), ()):
+            with self.subTest(check=check):
+                busy = self.run_add(*check, "--deploy-branch", "master", "gamma")
+                self.assertEqual(busy.returncode, 75, busy.stdout + busy.stderr)
+                self.assertIn("A deploy of gamma is running", busy.stderr)
+        self.assertEqual(self.head(), "refs/remotes/origin/feature/docker-environment")
+        locks.unlink()  # cannot be told: as if a deploy ran
+        self.assertEqual(self.run_add("--deploy-branch", "master", "gamma").returncode, 75)
+        locks.write_text("1: FLOCK  ADVISORY  WRITE 1234 00:01:1 0 EOF\n")  # another file's lock
+        moved = self.run_add("--deploy-branch", "master", "gamma")
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertEqual(self.head(), "refs/remotes/origin/master")
+
 class PipelineMakesTest(unittest.TestCase):
     def test_the_scripts_that_wait_for_a_pipeline_step_tell_it_the_same_way(self):
         pattern = re.compile(r"^# The account's make processes.*?^}\n", re.M | re.S)

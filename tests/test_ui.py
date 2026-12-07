@@ -75,7 +75,8 @@ PASSWORD_HASH = load_web_ui().password_hash(PASSWORD, iterations=10000)
 
 # sudo: records argv and stdin, then drops its own options. The status helper runs for real; every other
 # command answers with "stub ran: <argv>", echoes its stdin (the worst a command could do) and exits with
-# the code in $STUB_DIR/exit; with $STUB_DIR/sleep a run (not a --check) takes that long.
+# the code in $STUB_DIR/exit (after $STUB_DIR/message on stderr, a refusal's words); with $STUB_DIR/sleep a run (not a
+# --check) takes that long.
 SUDO_STUB = r'''
 echo "$*" >> "$STUB_DIR/sudo.calls"
 while [ $# -gt 0 ]; do case "$1" in -u) shift 2;; -*) shift;; *) break;; esac; done
@@ -88,6 +89,7 @@ printf '%s\n----\n' "$input" >> "$STUB_DIR/sudo.stdin"
 echo "stub ran: $*"
 printf '%s\n' "$input"
 case " $* " in *" --check "*) ;; *) [ ! -f "$STUB_DIR/sleep" ] || sleep "$(cat "$STUB_DIR/sleep")";; esac
+[ ! -f "$STUB_DIR/message" ] || cat "$STUB_DIR/message" >&2
 exit "$(cat "$STUB_DIR/exit" 2>/dev/null || echo 0)"
 '''
 # Docker: the project containers of the default context (compose label, name, state, status).
@@ -2704,6 +2706,168 @@ class WebUiTest(Worker):
         log = self.log.read_text()
         self.assertIn("setup POST /setup/update tag=v10.4.0 (asked)", log)
         self.assertRegex(log, rf"setup setup-update tag=v10.4.0 job={job} status=202")
+
+    def admin_token(self, name, **levels):
+        """A token of a group of its own with these section levels."""
+        form = {"csrf": self.csrf(), "group": "", "title": name.title(), **{f"level:{key}": level for key, level in levels.items()}}
+        self.assertEqual(self.request("POST", "/groups/save", form)[0], 303)
+        return self.new_token(name, [name])[0]
+
+    def wait_job(self, path, token):
+        for _ in range(200):
+            status, headers, shown = self.api_call(path, token)
+            self.assertEqual(status, 200, shown)
+            if not shown["job"]["running"]:
+                return shown
+            self.assertEqual(headers.get("Retry-After"), str(shown["job"]["retry_after"]))
+            time.sleep(0.05)
+        self.fail(f"{path} did not finish")
+
+    def test_an_agent_moves_setup_off_a_tag_and_updates_server_ops_through_the_api(self):
+        update = "-n -H -u admin /home/admin/setup-server/bin/update"
+        viewer = self.admin_token("watchers", update="view")
+        updater = self.admin_token("updaters", update="manage")
+        index = self.api_call("/api/v1", viewer)[2]
+        for method, path in (("POST", "/api/v1/server/update"), ("GET", "/api/v1/server/update/{job}"),
+                             ("POST", "/api/v1/setup/update")):
+            entry = next(item for item in index["endpoints"] if item["path"] == path and item["method"] == method)
+            self.assertEqual((entry["needs"], entry["allowed"]), ("update: manage", False) if method == "POST" else
+                             ("update: view", True))
+        openapi = self.api_call("/api/v1/openapi.json", viewer)[2]
+        self.assertIn("ref", openapi["paths"]["/api/v1/setup/update"]["post"]["requestBody"]["content"]["application/json"]
+                      ["schema"]["properties"])
+        self.assertIn("get", openapi["paths"]["/api/v1/server/update/{job}"])
+        self.assertEqual(self.json_call("POST", "/api/v1/server/update", viewer, {})[0], 403)
+        for body in ({"tag": "v10.4.0", "ref": "origin/master"}, {"ref": "a;b"}, {"ref": ""}, {"ref": 7},
+                     {"ref": "origin/master", "check": "yes"}):
+            with self.subTest(body=body):
+                self.assertEqual(self.json_call("POST", "/api/v1/setup/update", updater, body)[0], 400)
+        self.assertEqual(self.json_call("POST", "/api/v1/server/update", updater, {"ref": "--help"})[0], 400)
+        self.assertEqual(self.sudo_calls("bin/update"), [], "nothing runs for a refused request")
+        # setup off a tag: bin/update --setup-ref, its --check first (as the Update page previews it).
+        status, _, checked = self.json_call("POST", "/api/v1/setup/update", updater, {"ref": "origin/master", "check": True})
+        self.assertEqual((status, checked["changed"], checked["check"]["exit"]), (200, False, 0), checked)
+        self.assertEqual(self.sudo_calls("bin/update"), [f"{update} --check --setup-ref origin/master"])
+        status, _, answer = self.json_call("POST", "/api/v1/setup/update", updater, {"ref": "0123abc"})
+        self.assertEqual(status, 202, answer)
+        shown = self.wait_job(answer["job"]["poll"], updater)
+        self.assertEqual((shown["job"]["action"], shown["job"]["exit"]), ("update", 0), shown)
+        self.assertIn(f"stub ran: /home/admin/setup-server/bin/update --setup-ref 0123abc", shown["job"]["output"])
+        self.assertEqual(self.sudo_calls("bin/update")[-2:], [f"{update} --check --setup-ref 0123abc", f"{update} --setup-ref 0123abc"])
+        # Server OPS itself: origin/master by default; it says when to ask again, and the job outlives the UI.
+        (self.stubs / "sleep").write_text("1\n")
+        status, headers, answer = self.json_call("POST", "/api/v1/server/update", updater, {})
+        self.assertEqual(status, 202, answer)
+        job = answer["job"]["id"]
+        self.assertEqual((headers.get("Retry-After"), answer["job"]["retry_after"], answer["job"]["poll"]),
+                         ("15", 15, f"/api/v1/server/update/{job}"))
+        self.assertIn("restarts this UI", answer["note"])
+        busy = self.json_call("POST", "/api/v1/setup/update", updater, {"ref": "origin/master"})
+        self.assertEqual((busy[0], busy[2]["reason"], busy[2]["job"]), (409, "job_running", job), "one action at a time")
+        self.port = self.start()  # another copy of the UI (as after bin/update's restart) reads the same job
+        shown = self.wait_job(f"/api/v1/server/update/{job}", updater)
+        self.assertEqual(shown["job"]["exit"], 0, shown)
+        self.assertIn("server_ops", shown)
+        self.assertIn(f"{update} --server-ref origin/master", self.sudo_calls("bin/update"))
+        self.assertEqual(self.api_call(f"/api/v1/setup/update/{job}", updater)[0], 200, "setup's own route reads bin/update too")
+        self.assertEqual(self.api_call("/api/v1/server/update/20260101T000000Z-abcdef", updater)[0], 404)
+        (self.stubs / "sleep").unlink()
+        # A refused check: its words, nothing run.
+        (self.stubs / "exit").write_text("1\n")
+        (self.stubs / "message").write_text("The setup checkout has local changes: nothing was changed\n")
+        runs = len(self.sudo_calls("bin/update"))
+        status, _, refused = self.json_call("POST", "/api/v1/server/update", updater, {"ref": "v0.5.0"})
+        self.assertEqual((status, refused["reason"]), (409, "refused"), refused)
+        self.assertIn("The setup checkout has local changes", refused["error"])
+        self.assertEqual(len(self.sudo_calls("bin/update")), runs + 1, "only the check ran")
+        log = self.log.read_text()
+        self.assertIn("server POST /server/update (asked)", log)
+        self.assertIn("setup POST /setup/update ref=0123abc (asked)", log)
+        self.assertRegex(log, rf"check update: sudo {re.escape(update)} --check --server-ref origin/master -> exit 0\n")
+        self.assertRegex(log, rf"server server-update ref=origin/master job={job} status=202\n")
+        self.assertRegex(log, r"server server-update ref=v0.5.0 status=409\n")
+
+    def test_an_agent_sets_a_projects_test_target_through_the_api(self):
+        add = f"-n {self.library}/bin/add-project"
+        viewer = self.admin_token("readers", projects="view")
+        manager = self.admin_token("managers", projects="manage")
+        status, _, shown = self.api_call("/api/v1/projects/alpha_shop/targets", viewer)
+        self.assertEqual(status, 200, shown)
+        self.assertEqual((shown["test"], shown["branch"]), (None, "main"))
+        self.assertEqual(shown["targets"], [{"environment": "all", "file": "target.env", "mode": "docker", "remote": False,
+                                             "ssh": None, "path": f"{self.tree.projects}/alpha_shop", "docker_context": "default"}])
+        self.assertEqual(self.api_call("/api/v1/projects/nosuch/targets", viewer)[0], 404)
+        target = {"environment": "test", "target": "ssh://tests@192.0.2.7/srv/tests"}
+        self.assertEqual(self.json_call("POST", "/api/v1/projects/alpha_shop/targets", viewer, target)[0], 403)
+        for body in ({"environment": "stage", "target": "local"}, {"environment": "test", "target": "ftp://192.0.2.7/x"},
+                     {"environment": "test", "target": "files:local:/srv/x"}, {"environment": "test"}):
+            with self.subTest(body=body):
+                self.assertEqual(self.json_call("POST", "/api/v1/projects/alpha_shop/targets", manager, body)[0], 400)
+        self.assertEqual(self.json_call("POST", "/api/v1/projects/nosuch/targets", manager, target)[0], 404)
+        arguments = "--target test=ssh://tests@192.0.2.7/srv/tests alpha_shop git@bitbucket.org:example-team/alpha_shop.git"
+        status, _, checked = self.json_call("POST", "/api/v1/projects/alpha_shop/targets", manager, {**target, "check": True})
+        self.assertEqual((status, checked["changed"]), (200, False), checked)
+        self.assertEqual(self.sudo_calls("add-project"), [f"{add} --check {arguments}"], "as the project page previews it")
+        # What add-project refuses, with its words; nothing runs.
+        (self.stubs / "exit").write_text("64\n")
+        (self.stubs / "message").write_text("--target test=x: a test target is local (this host) or ssh://USER@HOST/PATH\n")
+        status, _, refused = self.json_call("POST", "/api/v1/projects/alpha_shop/targets", manager, target)
+        self.assertEqual(status, 400, refused)
+        self.assertIn("a test target is local (this host)", refused["error"])
+        self.assertEqual(len(self.sudo_calls("add-project")), 2)
+        (self.stubs / "exit").unlink()
+        (self.stubs / "message").unlink()
+        status, _, answer = self.json_call("POST", "/api/v1/projects/alpha_shop/targets", manager, target)
+        self.assertEqual(status, 200, answer)
+        self.assertEqual((answer["job"]["running"], answer["job"]["exit"], answer["project"]), (False, 0, "alpha_shop"))
+        self.assertEqual(self.sudo_calls("add-project")[-2:], [f"{add} --check {arguments}", f"{add} {arguments}"])
+        job = answer["job"]["id"]
+        (self.tree.projects / "alpha_shop/target.test.env").write_text(
+            "DEPLOY_CONTEXT=setup-alpha_shop-test\nDEPLOY_SSH=tests@192.0.2.7\nDEPLOY_PATH=/srv/tests\n")
+        shown = self.api_call("/api/v1/projects/alpha_shop/targets?fresh=1", viewer)[2]
+        self.assertEqual(shown["test"]["target"], "ssh://tests@192.0.2.7/srv/tests")
+        self.assertEqual(self.api_call(f"/api/v1/projects/alpha_shop/targets/{job}", viewer)[2]["job"]["exit"], 0)
+        self.assertEqual(self.api_call(f"/api/v1/projects/beta_docker/targets/{job}", viewer)[0], 404, "another project's job")
+        self.assertEqual(self.api_call(f"/api/v1/projects/alpha_shop/branch/{job}", viewer)[0], 404, "not a branch change")
+        log = self.log.read_text()
+        self.assertIn("project POST /projects/{project}/targets project=alpha_shop target=ssh://tests@192.0.2.7/srv/tests "
+                      "environment=test (asked)", log)
+        self.assertRegex(log, rf"project project-target project=alpha_shop environment=test "
+                              rf"target=ssh://tests@192.0.2.7/srv/tests job={job} status=200\n")
+        self.assertRegex(log, rf"finished job={job} project-target -> exit 0\n")
+
+    def test_an_agent_moves_a_projects_deploy_branch_through_the_api(self):
+        add = f"-n {self.library}/bin/add-project"
+        manager = self.admin_token("managers", projects="manage")
+        for branch in ("origin/master", "a..b", "", 7):
+            with self.subTest(branch=branch):
+                self.assertEqual(self.json_call("POST", "/api/v1/projects/alpha_shop/branch", manager, {"branch": branch})[0], 400)
+        self.assertEqual(self.api_call("/api/v1/projects/alpha_shop/branch", manager)[0], 405, "POST only")
+        status, _, checked = self.json_call("POST", "/api/v1/projects/alpha_shop/branch", manager, {"branch": "master", "check": True})
+        self.assertEqual((status, checked["changed"]), (200, False), checked)
+        self.assertIn("instead of main", checked["danger"])
+        self.assertEqual(self.sudo_calls("add-project"), [f"{add} --check --deploy-branch master --name alpha_shop"])
+        (self.stubs / "exit").write_text("75\n")
+        (self.stubs / "message").write_text("A deploy of alpha_shop is running (its deploy.lock is held): try again\n")
+        status, headers, busy = self.json_call("POST", "/api/v1/projects/alpha_shop/branch", manager, {"branch": "master"})
+        self.assertEqual((status, busy["reason"], busy["capacity"], headers.get("Retry-After")), (409, "deploy_locked", True, "60"))
+        self.assertIn("A deploy of alpha_shop is running", busy["error"])
+        (self.stubs / "exit").write_text("65\n")
+        (self.stubs / "message").write_text("origin of alpha_shop has no branch nosuch (its branches: main master)\n")
+        status, _, refused = self.json_call("POST", "/api/v1/projects/alpha_shop/branch", manager, {"branch": "nosuch"})
+        self.assertEqual(status, 400, refused)
+        self.assertIn("has no branch nosuch", refused["error"])
+        self.assertEqual(len(self.sudo_calls("add-project")), 3, "only checks ran")
+        (self.stubs / "exit").unlink()
+        (self.stubs / "message").unlink()
+        status, _, answer = self.json_call("POST", "/api/v1/projects/alpha_shop/branch", manager, {"branch": "master"})
+        self.assertEqual((status, answer["job"]["exit"], answer["project"]), (200, 0, "alpha_shop"), answer)
+        self.assertIn("branch", answer)
+        self.assertEqual(self.sudo_calls("add-project")[-1], f"{add} --deploy-branch master --name alpha_shop")
+        shown = self.api_call(f"/api/v1/projects/alpha_shop/branch/{answer['job']['id']}", manager)[2]
+        self.assertEqual((shown["job"]["action"], shown["job"]["exit"]), ("project-branch", 0))
+        self.assertRegex(self.log.read_text(), rf"project project-branch project=alpha_shop branch=master "
+                                               rf"job={answer['job']['id']} status=200\n")
 
     def test_setup_server_updates_to_the_newest_master_with_one_button(self):
         self.library.mkdir(exist_ok=True)
