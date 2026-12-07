@@ -41,7 +41,7 @@ printf '%s\n' "$*" >> "$here/docker.log"
 case "$1 $2" in
   "info --format") case "$*" in *"{{.ID}}"*) echo "FAKE:DAEMON:ID";; *) cat "$here/root.txt";; esac;;
   "version --format") cat "$here/version.txt" 2>/dev/null || echo 29.0.0;;
-  "network ls") echo net1;;
+  "network ls") cat "$here/networks.txt" 2>/dev/null || echo net1;;
   "ps -aq")
     # A Compose project's containers (label filter): stack.ids.
     case "$*" in *label=com.docker.compose.project=*) cat "$here/stack.ids" 2>/dev/null; exit 0;; esac
@@ -53,7 +53,9 @@ case "$1 $2" in
     [ -f "$here/rm.fail" ] && exit 1
     for id; do sed -i "/^$id\$/d" "$here/containers.txt" 2>/dev/null; done
     exit 0;;
-  "network inspect") cat "$here/network.json" 2>/dev/null || echo '[{"Name": "net1", "Internal": true, "Options": {"com.docker.network.bridge.gateway_mode_ipv4": "isolated", "com.docker.network.bridge.gateway_mode_ipv6": "isolated"}, "IPAM": {"Config": [{"Subnet": "10.0.0.0/24"}]}}]';;
+  "network inspect")
+    case "$*" in *".Internal"*) n=$(printf '%s' "$*" | awk '{print $NF}'); cat "$here/internal.$n" 2>/dev/null || echo true; exit 0;; esac
+    cat "$here/network.json" 2>/dev/null || echo '[{"Name": "net1", "Internal": true, "Options": {"com.docker.network.bridge.gateway_mode_ipv4": "isolated", "com.docker.network.bridge.gateway_mode_ipv6": "isolated"}, "IPAM": {"Config": [{"Subnet": "10.0.0.0/24"}]}}]';;
   "ps -a") cat "$here/ps.txt" 2>/dev/null;;
   "image ls") cat "$here/images.txt" 2>/dev/null; exit 0;;
   "image rm")
@@ -1376,6 +1378,14 @@ class WorkersEgressTest(Base):
             self.ts.run_worker(run["id"])
         return self.ts.public_run(self.ts.find_run(run["id"])), [arguments for target, arguments in made if target == "e2e"][0]
 
+    def test_the_egress_proxy_joins_only_the_internal_networks_of_the_session(self):
+        (self.root / "fakebin/networks.txt").write_text("net1\nedge1\n")
+        (self.root / "fakebin/internal.edge1").write_text("false\n")
+        self.make_ready(GOOD_EGRESS)
+        joined = [call.split()[-2] for call in self.docker_calls() if call.startswith("network connect --alias egress ")]
+        self.assertEqual(joined, ["net1"], "not the edge network: setup's stack check allows the proxy on the project "
+                                           "network and its own only")
+
     def test_a_session_with_an_allowlist_gets_its_proxy_and_its_runs_the_env_contract(self):
         session = self.make_ready(GOOD_EGRESS)
         self.assertEqual(session["egress"], ["fonts.googleapis.com:443", "*.gstatic.com:443", "cdn.example.com:80"])
@@ -1388,6 +1398,7 @@ class WorkersEgressTest(Base):
             self.assertIn(part, started)
         self.assertTrue(any(call.startswith("network connect --alias egress ") for call in calls))
         run, arguments = self.run_with(session, {"workers": 3})
+
         self.assertIn("run_env=AUTOTEST_WORKERS=3 AUTOTEST_EGRESS_PROXY=http://egress:3128 "
                       "AUTOTEST_EGRESS_ALLOW=fonts.googleapis.com:443,*.gstatic.com:443,cdn.example.com:80", arguments)
         self.assertIn("memory=2048m", arguments, "1024 MB and 512 MB for each further worker")
@@ -3171,8 +3182,9 @@ class AutotestRunsTest(Base):
         with patch.object(self.ts, "check_kind_selection", lambda kind, chosen: None):
             run = self.run_one(session, self.fake_make(unified=unified, code=1), kind="phpstan", module="x")
         target, arguments = self.made[-1]
-        self.assertEqual((target, arguments), ("test", ("kind=phpstan", "report=new", "module=x")),
-                         "the session's first report: new (setup refuses report=add with nothing to add to)")
+        self.assertEqual((target, arguments), ("test", ("kind=phpstan", "module=x")),
+                         "the session's first report: none asked (make test takes only report=add, refuses it with "
+                         "nothing to add to, and makes the report itself)")
         self.assertNotIn("e2e-install", [item[0] for item in self.made], "no Playwright install for a check kind")
         self.assertEqual((run["status"], run["summary"]["failed"], run["summary"]["passed"], run["workers"]), ("failed", 1, 1, 1))
         failed = run["tests"][0]
