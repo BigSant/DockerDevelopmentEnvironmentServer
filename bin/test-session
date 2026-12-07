@@ -24,8 +24,8 @@ a deploy of it runs; a failed one is replaced. It lives TEST_SESSION_TTL_MINUTES
 TEST_SESSION_MAX_MINUTES (360) from its creation, and is torn down by reconcile when it expires (status expired).
 
 A run is make e2e json=1 with the selection this program builds: the target's tag rule, which the caller can only
-narrow. One run at a time per session and per project's external clone; each in a container named after the run, with
-limits, which a timeout, a cancel or reconcile removes. Results: $ROOT/test-runs/<id>/ (run.json, report.json, the
+narrow. One run at a time per session (its further runs wait in its queue) and per project's external clone; each in
+a container named after the run, with limits, which a timeout, a cancel or reconcile removes. Results: $ROOT/test-runs/<id>/ (run.json, report.json, the
 artifacts of the tests that did not pass); kept TEST_RUN_KEEP_DAYS (7) and within TEST_RUNS_TOTAL_MB.
 
 Usage (as the UI calls it, --OPTION=VALUE; every value is checked again here):
@@ -39,7 +39,9 @@ Usage (as the UI calls it, --OPTION=VALUE; every value is checked again here):
   test-session cancel --id=RUN --by=CALLER     (idempotent: a finished run is returned as it is)
   test-session cancel-key --project=P --client-run-id=K --by=CALLER
                                                (cancel what K names, also before it exists: a tombstone, 48 h)
-  test-session reconcile                       (the timer: expiry, crashed workers, orphans, old runs)
+  test-session run-show --id=RUN [--wait=SECONDS]  (a long poll: answers once the run is final or the time is up)
+  test-session session-report --id=SESSION [--format=json|zip]  (the session's unified run report)
+  test-session reconcile                       (the timer: expiry, crashed workers, orphans, old runs, the queues)
 """
 
 import argparse
@@ -62,8 +64,10 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import zipfile
 
 ROOT = Path(os.environ.get('SETUP_SERVER_ROOT', '/srv/setup-server'))
 ACCOUNT = os.environ.get('SETUP_SERVER_USER', 'setup')
@@ -124,9 +128,29 @@ STATE_LIMIT = 1024 * 1024
 REPORT_LIMIT = 32 * 1024 * 1024
 TESTS_LIMIT, ARTIFACTS_LIMIT, MESSAGE_LIMIT = 20000, 2000, 4000
 RECORD_TESTS, RECORD_ARTIFACTS = 100, 200  # what run.json carries; tests.json and artifacts.json keep every one
-TEST_ORDER = {'failed': 0, 'timedOut': 1, 'interrupted': 2, 'flaky': 3, 'skipped': 4}
+TEST_ORDER = {'failed': 0, 'timedOut': 1, 'interrupted': 2, 'flaky': 3, 'skipped': 4, 'passed': 5}
 TEST_STATUSES = tuple(TEST_ORDER)
 DEFAULT_TEST_STATUSES = ('failed', 'timedOut', 'interrupted', 'flaky')  # a run's page and GET /runs/{id} unless asked
+RERUN_STATUSES = ('failed', 'timedOut', 'interrupted')  # what rerun_failed runs again
+# setup's session-autotest-v1: make autotest-prepare in a session, make e2e projects= report= framework_content=, make test
+# kind= in a session (README "Test environments": runs of the shared framework through the API).
+AUTOTEST_CAPABILITY, AUTOTEST_VERSION = 'session-autotest-v1', '10.4.0'
+AUTOTEST_FIELDS = ('kind', 'projects', 'report', 'rerun_failed', 'tests_ref')  # the run fields that need it
+CHECK_KIND = re.compile(r'[a-z][a-z0-9-]{0,39}')
+SELECTORS = ('area', 'module', 'asana', 'changed', 'suite', 'case')  # make test kind=<kind>'s selection arguments
+SELECTOR_VALUE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._#:@/^~-]{0,199}')
+PLAYWRIGHT_PROJECT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,39}')
+REPORT_MODES = ('add', 'new')
+REPORT_DIRECTORY = 'report'  # the unified run report (tf report), below .generated/test/data/playwright; kept across runs
+FRAMEWORK_CONTENT = ('modules', 'core', 'theme', 'mocks')  # a tests_ref's spec directories (data only)
+CONTAINERS_CHANGED = 'containers changed since make autotest-prepare'
+# workers "auto", the rule of the test hosts' old runner: 3, 4 for the shared suites (project candidate only) or project
+# specs of the front office only; one less when MemAvailable is under AUTO_LOW_MB, or when the session's previous run
+# was OOM-killed or left the host under AUTO_DROP_MB; then as many as the memory gate allows (at least 1).
+AUTO_WORKERS, AUTO_WORKERS_WIDE, AUTO_LOW_MB, AUTO_DROP_MB = 3, 4, 5632, 3072
+WAIT_MAX = 600  # GET /runs/{id}?wait=: seconds at most
+REPORT_ZIP_LIMIT = 512 * 1024 * 1024  # GET /test-sessions/{id}/report.zip: the report directory's files at most
+CODE_ID = re.compile(r'\[CODE\] ([A-Za-z0-9][A-Za-z0-9._:-]{0,99})')  # a test's id in its title ("[CODE] SHOP-12")
 PATTERN_LIMIT = 1000
 DEFAULTS = {'TEST_SESSION_RESERVE_MB': 2048, 'TEST_SESSION_DISK_MB': 5120, 'TEST_SESSION_TTL_MINUTES': 120,
             'TEST_SESSION_MAX_MINUTES': 360, 'TEST_RUN_TIMEOUT_MINUTES': 60, 'TEST_RUN_MEMORY_MB': 1024, 'TEST_RUN_CPUS': 2,
@@ -480,22 +504,27 @@ def session_egress(root, commit):
             'deny': deny, 'commit': commit, 'path': path, 'enabled': enabled}
 
 
-def run_workers(request, root, commit):
-    """A run's Playwright workers: the request's workers (1–8), else the project's AUTOTEST_WORKERS_DEFAULT in
-    env/common.env at the run's trusted commit (1 when it has none)."""
+def run_workers(request, root, commit, auto=False):
+    """A run's Playwright workers: the request's workers (1–8, or "auto" with auto: a session run with setup's
+    session-autotest-v1), else the project's AUTOTEST_WORKERS_DEFAULT in env/common.env at the run's trusted commit,
+    else "auto" with auto, 1 without. "auto" is decided when the run starts (auto_workers)."""
     given = request.get('workers')
+    if given == 'auto':
+        if not auto:
+            raise Refusal(400, 'workers "auto" goes with a run of a session (target test)')
+        return 'auto'
     if given is None:
         path = in_repo(root, f'{docker_directory(root)}/env/common.env')
         text = git(env_repo(root), 'show', f'{commit}:{path}', check=False, raw=True) if commit else ''
         default = env_value_of(text or '', 'AUTOTEST_WORKERS_DEFAULT')
         if default is None:
-            return 1
+            return 'auto' if auto else 1
         if not re.fullmatch(r'[1-8]', default):
             raise Refusal(409, f'AUTOTEST_WORKERS_DEFAULT in {path} at {str(commit)[:12]} is not 1–{WORKERS_MAX}',
                           'project_unconfigured')
         return int(default)
     if not isinstance(given, int) or isinstance(given, bool) or not 1 <= given <= WORKERS_MAX:
-        raise Refusal(400, f'workers: 1–{WORKERS_MAX}')
+        raise Refusal(400, f'workers: 1–{WORKERS_MAX} or "auto"' if auto else f'workers: 1–{WORKERS_MAX}')
     return given
 
 
@@ -1126,9 +1155,11 @@ def sync_down(log, app, fetch):
 
 
 def remote_clear(app, relative):
-    """Empty a directory below .generated on the remote test target (a run's results), as clear_directory does here."""
+    """Empty a directory below .generated on the remote test target (a run's results), as clear_results does here: the
+    unified run report (report/) stays."""
     target = shlex.quote(remote_of(Path(app) / relative))
-    return ssh_answer(f'mkdir -p -- {target} && find {target} -mindepth 1 -delete')[0] == 0
+    return ssh_answer(f'mkdir -p -- {target} && find {target} -mindepth 1 -maxdepth 1 ! -name {REPORT_DIRECTORY} '
+                      '-exec rm -rf -- {} +')[0] == 0
 
 
 def remote_make_script(app, target, values):
@@ -1274,6 +1305,47 @@ def require_setup(capability='test-session-v7', version='5.13.0', what='test ses
     if capability not in result.stdout.split():
         raise Refusal(503, f'setup in {ROOT / "setup"} is too old for {what} (no {capability}, {version}+): '
                            'bin/update-setup', 'gate_unknown')
+
+
+SETUP_CAPABILITIES = {}  # this process's one answer of setup-capabilities
+
+
+def setup_has(capability):
+    """Whether this host's setup says capability (setup-capabilities, asked once per process); False when it cannot."""
+    if 'found' not in SETUP_CAPABILITIES:
+        try:
+            result = subprocess.run(['make', '-s', '-f', str(ROOT / 'setup/docker/project.mk'), 'setup-capabilities'],
+                                    capture_output=True, text=True, env=child_environment(), timeout=60)
+            SETUP_CAPABILITIES['found'] = set(result.stdout.split()) if result.returncode == 0 else set()
+        except (OSError, subprocess.SubprocessError):
+            SETUP_CAPABILITIES['found'] = set()
+    return capability in SETUP_CAPABILITIES['found']
+
+
+def setup_version():
+    """{commit, tag} of this host's setup checkout (what bin/update-setup moved it to); None values when unknown."""
+    directory = ROOT / 'setup'
+    commit = git(directory, 'rev-parse', 'HEAD', check=False) if directory.is_dir() else ''
+    tag = git(directory, 'describe', '--tags', '--exact-match', 'HEAD', check=False) if commit else ''
+    return {'commit': commit if COMMIT.fullmatch(commit or '') else None, 'tag': tag or None}
+
+
+SETUP_BUILT = '.setup-built.json'  # below SESSIONS: {host: the setup commit a session's make build ENV=test last ran with}
+
+
+def setup_changed(host):
+    """The setup version when it differs from the one this host's (or the remote test host's) last session was built
+    with, else None: the next session create runs make build ENV=test first (images of the new fingerprint)."""
+    current = setup_version()
+    built = (read_json(SESSIONS / SETUP_BUILT) or {}).get(host or 'local')
+    return current if current['commit'] and current['commit'] != built else None
+
+
+def setup_built(host, version):
+    with locked(SESSIONS / '.lock'):
+        known = read_json(SESSIONS / SETUP_BUILT) or {}
+        known[host or 'local'] = version['commit']
+        write_json(SESSIONS / SETUP_BUILT, known)
 
 
 # --- Trust -----------------------------------------------------------------------------------------
@@ -1984,7 +2056,9 @@ def public_session(data):
                                             'shop_source',
                                             'shop_dropped', 'step', 'error', 'created_by', 'active_run', 'domain',
                                             'client_run_id', 'memory_mb', 'playwright_memory_mb', 'host_problem',
-                                            'egress', 'egress_source', 'fetch_note', 'media')}
+                                            'egress', 'egress_source', 'fetch_note', 'media', 'setup', 'setup_rebuilt',
+                                            'framework')}
+    shown['autotest_prepared_at'] = iso(data.get('autotest_prepared_at'))
     shown['host'] = data.get('host') or 'local'
     shown.update(created_at=iso(data.get('created_at')), expires_at=iso(data.get('expires_at')),
                  ready_at=iso(data.get('ready_at')), ended_at=iso(data.get('ended_at')),
@@ -2181,7 +2255,7 @@ def create(options):
                 # Its outbound allowlist, fixed at its creation from its trusted commit (empty: fully closed).
                 'egress': egress['entries'] or None, 'egress_deny': egress['deny'] or None,
                 'egress_source': {key: egress[key] for key in ('path', 'commit', 'listed', 'denied', 'enabled')},
-                'fetch_note': '; '.join(fetch_notes) or None}
+                'fetch_note': '; '.join(fetch_notes) or None, 'setup': setup_version()}
         write_json(directory / 'session.json', data)
         data['worker'] = identity(detach('create-worker', f'--id={data["id"]}'))
         write_json(directory / 'session.json', data)
@@ -2372,6 +2446,18 @@ def check_budget(app, limits):
                            f'budget of {memory} MB and {cpus} CPUs: {", ".join(budget.get("services") or [])}')
 
 
+def has_framework(content):
+    """Whether a session's data directory content/framework holds the shared test framework (empty without one)."""
+    with contextlib.suppress(OSError), os.scandir(content / 'framework') as entries:
+        return any(True for _ in entries)
+    return False
+
+
+def autotest_prepare(log, app, run=None):
+    """make autotest-prepare in a session (setup's session-autotest-v1): its exit code."""
+    return make(log, app, 'autotest-prepare', timeout=1800, run=run)
+
+
 def create_worker(identifier):
     data = find_session(identifier)
     project, directory = data['project'], session_dir(data['project'])
@@ -2406,7 +2492,7 @@ def create_worker(identifier):
         # The framework is the trusted commit's (never a caller's env_ref), so it is there before the build: setup reads
         # its stub sets and seeds against tests/project.json from make build on.
         framework_code(root, clone_dir, git_dirs, data['env_commit'], content, log)
-        advance('env', base_name=name, compose_project=f'{session_name(data)}-test', git_dirs=git_dirs,
+        advance('env', framework=has_framework(content), base_name=name, compose_project=f'{session_name(data)}-test', git_dirs=git_dirs,
                 clone=str(clone_dir.relative_to(directory)), spec_prefix=in_repo(root, 'app'))
         # The data directories as make sees them: here, or their copies on the remote test target.
         place = Path(remote_of(content)) if HOST.get('ssh') else content
@@ -2416,6 +2502,17 @@ def create_worker(identifier):
         advance('build')
         if HOST.get('ssh'):
             sync_setup(log)
+        # A setup changed since this host's last session (POST /setup/update, bin/update-setup): ENV=test's images of
+        # its fingerprint first, as a developer does after switching setup (else test-prepare stops on a missing image).
+        changed = setup_changed(data.get('host')) if setup_has(AUTOTEST_CAPABILITY) else None
+        if changed:
+            say(log, f'setup is {changed["tag"] or changed["commit"][:12]} since the last session on this host: '
+                     'make build ENV=test first')
+            advance('setup-build', setup_rebuilt=True)
+            if make(log, app, 'build', 'ENV=test'):
+                raise RuntimeError('make build ENV=test failed after the setup changed (see the session log)')
+            setup_built(data.get('host'), changed)
+            advance('build')
         if make(log, app, 'build'):
             raise RuntimeError('make build failed (see the session log)')
         step = 'specs'
@@ -2445,6 +2542,13 @@ def create_worker(identifier):
             advance(step)
             if make(log, app, target, *arguments):
                 raise RuntimeError(f'make {target} failed (see the session log)')
+        # A project with the shared test framework (its runner contract): the framework's facts, fresh accounts and
+        # warm-up (setup's session-autotest-v1, inside the session's network: TEST_HOST_ROUTE=off); ready only after it.
+        if has_framework(content) and setup_has(AUTOTEST_CAPABILITY):
+            advance('autotest-prepare')
+            if autotest_prepare(log, app):
+                raise RuntimeError('make autotest-prepare failed (see the session log)')
+            advance('autotest-prepare', autotest_prepared_at=now())
         check_networks(f'{session_name(data)}-test')
         # A container that cannot start (nginx-proxy: "could not build server_names_hash") restarts forever while
         # make's up --wait passed: the session is not made ready with a stack that is not steady.
@@ -2563,6 +2667,7 @@ def teardown_here(data, log):
     """Stop a session's run, its worker and its commands, remove its containers (its own, checked by label), networks,
     volumes and images, delete its tree. True only when all of that is confirmed gone (else a retry runs it again)."""
     directory = session_dir(data['project'])
+    cancel_queue(data['id'], 'the session ended')
     run = data.get('active_run')
     if run:
         cancel_run(run, 'the session ended')
@@ -2649,6 +2754,7 @@ def destroy(identifier, by, reason='destroyed', wait=False):
     teardown (in the background, or here with wait, as reconcile does: a worker it left would be killed with the
     timer's unit). One cleaner per session: a destroy while one runs returns the session as it is."""
     data = find_session(identifier)
+    cancel_queue(identifier, f'its session {identifier} was ended', by)  # the runs waiting for it never start
     if data['status'] in ('destroyed', 'expired', 'failed'):
         return public_session(data)
     if data['status'] == 'destroying' and alive(data.get('worker')) and not wait:
@@ -2712,12 +2818,12 @@ def extend(identifier, minutes):
 
 
 # --- Runs ------------------------------------------------------------------------------------------
-def scan_pattern(pattern, label):
+def scan_pattern(pattern, label, limit=PATTERN_LIMIT):
     """A caller's pattern, which is put inside a group of a larger JavaScript regular expression: refused unless its
     parentheses balance outside character classes by JavaScript's rules (so it cannot close that group and widen the
     tag rule) and it compiles. [] and [^] (empty and any-character classes in JavaScript, not in Python) are refused."""
-    if not isinstance(pattern, str) or len(pattern) > PATTERN_LIMIT or any(ord(character) < 32 for character in pattern):
-        raise Refusal(400, f'{label}: a string of at most {PATTERN_LIMIT} characters, no control characters')
+    if not isinstance(pattern, str) or len(pattern) > limit or any(ord(character) < 32 for character in pattern):
+        raise Refusal(400, f'{label}: a string of at most {limit} characters, no control characters')
     depth, index, in_class = 0, 0, False
     while index < len(pattern):
         character = pattern[index]
@@ -2746,7 +2852,7 @@ def scan_pattern(pattern, label):
     return pattern
 
 
-def selection(target, request, manage):
+def selection(target, request, manage, extra=None):
     """(grep, grep_invert) of a run: the target's tag rule (here only) AND the caller's narrowing. A tag counts only as
     a word (tag()). The tags only widen where a test may also run: test runs every test (no tag excludes one); stage runs
     @stage and @live, @stage-write only with stage_write_safe; live runs @live, never @stage-write; deploy_check
@@ -2767,10 +2873,137 @@ def selection(target, request, manage):
     grep, invert = request.get('grep'), request.get('grep_invert')
     if grep:
         required.append(scan_pattern(grep, 'grep'))
+    if extra:  # rerun_failed's cases (built here from a run's report, every title escaped)
+        required.append(scan_pattern(extra, 'rerun_failed', RERUN_PATTERN_LIMIT))
     combined = '^' + ''.join(f'(?=.*(?:{part}))' for part in required) if required else None
     if invert:
         inverted.append(scan_pattern(invert, 'grep_invert'))
     return combined, '|'.join(f'(?:{part})' for part in inverted) or None
+
+
+RERUN_PATTERN_LIMIT = 16000  # rerun_failed's grep of exact titles and ids
+
+
+def js_literal(text):
+    """text as a JavaScript regular expression matches it literally (no Unicode flag: Playwright's grep)."""
+    return re.sub(r'([\\^$.*+?()\[\]{}|/])', r'\\\1', ''.join(character for character in text if ord(character) >= 32))
+
+
+def rerun_selection(identifier, session):
+    """(files, grep, projects) of rerun_failed: the failed, timed-out and interrupted tests of a finished run of the same
+    session (tests.json), as their spec files and a grep of their exact ids ([CODE] <ID>) or titles."""
+    if not isinstance(identifier, str) or not RUN_ID.fullmatch(identifier) or not identifier.startswith('run-'):
+        raise Refusal(400, 'rerun_failed: a run id (run-…) of the same session')
+    previous = read_json(run_dir(identifier) / 'run.json')
+    if not isinstance(previous, dict) or previous.get('session') != session['id']:
+        raise Refusal(400, f'rerun_failed: {identifier} is no run of session {session["id"]}')
+    if previous.get('status') not in TERMINAL:
+        raise Refusal(400, f'rerun_failed: {identifier} has not finished ({previous.get("status")})')
+    tests = read_json(run_dir(identifier) / 'tests.json')
+    tests = tests if isinstance(tests, list) else (previous.get('tests') or [])
+    failed = [item for item in tests if isinstance(item, dict) and item.get('status') in RERUN_STATUSES]
+    if not failed:
+        raise Refusal(400, f'rerun_failed: {identifier} has no failed, timed-out or interrupted test')
+    files, parts, projects = [], [], []
+    for item in failed:
+        file = str(item.get('file') or '')
+        if file and SPEC_FILTER.fullmatch(file) and '..' not in PurePosixPath(file).parts and file not in files:
+            files.append(file)
+        code = item.get('id') if isinstance(item.get('id'), str) and CODE_ID.fullmatch(f'[CODE] {item["id"]}') else None
+        if code:
+            part = rf'\[CODE\] {js_literal(code)}(?![A-Za-z0-9._:-])'
+        else:
+            title = ' '.join(js_literal(segment) for segment in str(item.get('title') or '').split(' › ') if segment)
+            part = rf'(?:^|\s){title}(?=\s|$)' if title else None
+        if part and part not in parts:
+            parts.append(part)
+        project = str(item.get('project') or '')
+        if PLAYWRIGHT_PROJECT.fullmatch(project) and project not in projects:
+            projects.append(project)
+    return (files if len(files) <= 100 else []), '|'.join(parts), projects
+
+
+def check_kind_selection(kind, selection):
+    """setup's own check of a check kind and its selection (check_selection of its docker/project_test_kinds.py, this
+    host's setup, run as this account): its refusal is a 400 now, not a failed run later. Without that function (an
+    older layout) the names and values were checked here only."""
+    directory = ROOT / 'setup/docker'
+    if not (directory / 'project_test_kinds.py').is_file():
+        return
+    script = ('import json, sys\nsys.path.insert(0, sys.argv[1])\nfrom project_test_kinds import check_selection\n'
+              'try:\n    check_selection(sys.argv[2], json.loads(sys.argv[3]))\nexcept ValueError as error:\n'
+              '    print(error)\n    sys.exit(3)\n')
+    try:
+        result = subprocess.run([sys.executable, '-I', '-c', script, str(directory), kind, json.dumps(selection)],
+                                capture_output=True, text=True, timeout=60, env=child_environment(), cwd='/')
+    except (OSError, subprocess.SubprocessError):
+        return
+    if result.returncode == 3:
+        raise Refusal(400, f'setup: {result.stdout.strip()[:500]}')
+
+
+def autotest_fields(request, session):
+    """The fields of a session run that need setup's session-autotest-v1, checked, as its record keeps them: test_kind
+    (e2e or a check kind with its selection), projects, report (add by default: one unified report per session),
+    rerun_failed (with the files, grep and projects it gives), tests_ref. {} when none is asked for and this setup has
+    not got it (a run as before); asked for without it: 503, setup too old."""
+    asked = [key for key in AUTOTEST_FIELDS if request.get(key) is not None] + \
+        [key for key in SELECTORS if request.get(key) is not None] + (['workers "auto"'] if request.get('workers') == 'auto' else [])
+    if not setup_has(AUTOTEST_CAPABILITY):
+        if asked:
+            require_setup(AUTOTEST_CAPABILITY, AUTOTEST_VERSION, f'{", ".join(asked)} of a run')
+        if not setup_has(AUTOTEST_CAPABILITY):
+            return {}
+    kind = request.get('kind', 'e2e')
+    if not isinstance(kind, str) or not CHECK_KIND.fullmatch(kind):
+        raise Refusal(400, 'kind: e2e (default) or a check kind of the shared test framework (phpstan, psalm-taint, '
+                           'php-compat, smarty, deps-audit, exposed-files, leaks, unit-ts, phpunit, migrations, integrity)')
+    report = request.get('report', 'add')
+    if report not in REPORT_MODES:
+        raise Refusal(400, 'report: add (default: the session\'s unified report) or new (start it again)')
+    chosen = {}
+    for name in SELECTORS:
+        value = request.get(name)
+        if value is None:
+            continue
+        if not isinstance(value, str) or not SELECTOR_VALUE.fullmatch(value):
+            raise Refusal(400, f'{name}: letters, digits and . _ # : @ / ^ ~ - (at most 200)')
+        chosen[name] = value
+    if kind != 'e2e':
+        for key in ('grep', 'grep_invert', 'files', 'patch', 'projects', 'rerun_failed', 'tests_ref', 'storage_states',
+                    'workers'):
+            if request.get(key) is not None:
+                raise Refusal(400, f'{key} goes with kind e2e; a check kind is narrowed by '
+                                   f'{", ".join(SELECTORS)}')
+        check_kind_selection(kind, chosen)
+        return {'test_kind': kind, 'selection': chosen or None, 'report': report}
+    if chosen:
+        raise Refusal(400, f'{", ".join(chosen)}: a check kind\'s selection; an e2e run is narrowed by grep, files and projects')
+    fields = {'test_kind': 'e2e', 'report': report}
+    projects = request.get('projects')
+    if projects is not None:
+        if not isinstance(projects, list) or not 1 <= len(projects) <= 10 or len(set(map(str, projects))) != len(projects) or \
+                any(not isinstance(name, str) or not PLAYWRIGHT_PROJECT.fullmatch(name) for name in projects):
+            raise Refusal(400, 'projects: a list of 1–10 Playwright project names (candidate, project, project-alone, …)')
+        fields['projects'] = projects
+    rerun = request.get('rerun_failed')
+    if rerun is not None:
+        if request.get('report') == 'new':
+            raise Refusal(400, 'rerun_failed adds to the session\'s report (report add)')
+        if request.get('files') is not None:
+            raise Refusal(400, 'rerun_failed chooses the files itself (the failed tests\' spec files)')
+        files, grep, projects = rerun_selection(rerun, session)
+        fields.update(rerun_failed=rerun, report='add', rerun_files=files or None, rerun_grep=grep)
+        if 'projects' not in fields and projects:
+            fields['projects'] = projects
+    ref = request.get('tests_ref')
+    if ref is not None:
+        if not isinstance(ref, str) or not REF.fullmatch(ref):
+            raise Refusal(400, 'tests_ref: a branch, tag or commit of the shared test framework\'s repository')
+        if not (session.get('framework') or has_framework(session_dir(session['project']) / 'content')):
+            raise Refusal(400, f'tests_ref: {session["project"]} has no shared test framework (app/tests/test-framework)')
+        fields['tests_ref'] = ref
+    return fields
 
 
 def check_files(files):
@@ -2829,19 +3062,26 @@ def run_dir(identifier):
 
 # What "view" sees of a run that used storage states: its outcome in numbers, never text a page could have put there.
 VIEW_ONLY = ('id', 'kind', 'status', 'target', 'project', 'environment', 'session', 'client_run_id', 'summary', 'roles',
-             'created_at', 'started_at', 'finished_at', 'executed', 'env_commit', 'tests_commit', 'workers')
+             'created_at', 'started_at', 'finished_at', 'executed', 'env_commit', 'tests_commit', 'workers', 'test_kind',
+             'position', 'report')
 
 
-def public_run(data, full=True):
+def public_run(data, full=True, positions=None):
     """A run as the API shows it; with full false (the caller has only "view") a run with storage states shows only
-    VIEW_ONLY."""
+    VIEW_ONLY. A run waiting in its session's queue has its position (positions: the session's, when known)."""
     shown = {key: data.get(key) for key in ('id', 'kind', 'status', 'target', 'project', 'environment', 'session', 'url',
                                             'env_ref', 'env_commit', 'tests_commit', 'shop_commit', 'grep', 'grep_invert',
                                             'files', 'deploy_check', 'stage_write_safe', 'patch_sha256', 'patch_files', 'oom',
                                             'client_run_id', 'step', 'error', 'errors', 'summary', 'tests', 'artifacts',
                                             'created_by', 'roles', 'path', 'snapshot', 'workers', 'memory_mb', 'egress',
-                                            'tests_counts', 'artifacts_total', 'resources', 'note')}
+                                            'tests_counts', 'artifacts_total', 'resources', 'note', 'test_kind',
+                                            'selection', 'projects', 'report', 'rerun_failed', 'tests_ref', 'tests_source',
+                                            'specs_commit', 'workers_auto', 'queue_note', 'memory_available_min_mb',
+                                            'autotest_retried')}
     shown['host'] = data.get('host') or 'local'
+    if data.get('waiting') and data.get('status') == 'queued' and data.get('session'):
+        shown['position'] = (positions if positions is not None else queue_positions(data['session'])).get(data['id'])
+        shown['queued'] = True
     executed = data.get('executed')
     if executed is None and data.get('status') in TERMINAL:
         executed = data.get('status') in ('passed', 'failed', 'done')
@@ -2898,6 +3138,7 @@ def runs(session=None, limit=200, full=True, project=None, offset=0, more=None):
         with contextlib.suppress(OSError):
             entries.append((path.stat().st_mtime, path))
     skipped = 0
+    positions = {}
     for _, path in sorted(entries, reverse=True):
         data = read_json(path)
         if data and (session is None or data.get('session') == session) and (project is None or data.get('project') == project):
@@ -2908,7 +3149,9 @@ def runs(session=None, limit=200, full=True, project=None, offset=0, more=None):
                 if more is not None:
                     more.append(True)
                 break
-            found.append(summary_of(public_run(data, full=full)))
+            if data.get('waiting') and data.get('session') and data['session'] not in positions:
+                positions[data['session']] = queue_positions(data['session'])
+            found.append(summary_of(public_run(data, full=full, positions=positions.get(data.get('session')))))
     return found
 
 
@@ -3345,6 +3588,170 @@ def release_scope(data):
             path.unlink()
 
 
+# --- A session's queue ---------------------------------------------------------------------------------
+# POST /runs while the session's run is active: the run waits (status queued, waiting) and starts in order once the
+# slot is free (start_queued: when a run ends, after a refusal by the gates on the next reconcile). Its gates and its
+# workers ("auto") are decided when it starts. A cancel removes a waiting run at once; the session's end cancels them.
+def waiting_runs(session_id):
+    """The runs waiting in a session's queue, first first."""
+    found = []
+    for path in RUNS.glob('*/run.json') if RUNS.is_dir() else []:
+        data = read_json(path)
+        if isinstance(data, dict) and data.get('session') == session_id and data.get('waiting') and \
+                data.get('status') == 'queued' and RUN_ID.fullmatch(str(data.get('id'))):
+            found.append(data)
+    return sorted(found, key=lambda item: (float(item.get('queued_at') or 0), item['id']))
+
+
+def queue_positions(session_id):
+    """{run id: its place in the session's queue, from 1}."""
+    return {item['id']: number for number, item in enumerate(waiting_runs(session_id), 1)}
+
+
+def slot_holder(session_id):
+    """The active run holding a session's slot, or None."""
+    holder = read_json(RUNS / 'active' / session_id) or {}
+    held = read_json(run_dir(str(holder.get('run'))) / 'run.json') if RUN_ID.fullmatch(str(holder.get('run'))) else None
+    return held if held and held.get('status') in ACTIVE else None
+
+
+def previous_run(session_id, exclude=None):
+    """The session's newest finished run of tests (not a snapshot), other than exclude."""
+    found = []
+    for path in RUNS.glob('*/run.json') if RUNS.is_dir() else []:
+        data = read_json(path)
+        if isinstance(data, dict) and data.get('session') == session_id and data.get('kind') == 'run' and \
+                data.get('id') != exclude and data.get('status') in TERMINAL and data.get('started_at'):
+            found.append(data)
+    return max(found, key=lambda item: (item.get('started_at') or 0, float(item.get('queued_at') or 0), item['id'])) \
+        if found else None
+
+
+def auto_workers(data, session):
+    """(workers, why) of workers "auto": AUTO_WORKERS, AUTO_WORKERS_WIDE for the shared suites (project candidate only)
+    or front-office project specs only; one less when MemAvailable of the session's host is under AUTO_LOW_MB or the
+    session's previous run was OOM-killed or left the host under AUTO_DROP_MB (the old runner's memory guard)."""
+    projects, files = data.get('projects') or [], data.get('files') or []
+    wide = None
+    if projects and set(projects) == {'candidate'}:
+        wide = 'the shared suites (project candidate)'
+    elif files and all('FO' in PurePosixPath(name.split(':')[0]).parts[:2] for name in files):
+        wide = 'front-office project specs only'
+    base = AUTO_WORKERS_WIDE if wide else AUTO_WORKERS
+    less = []
+    available = available_mb()
+    where = session.get('host') or 'local'
+    if available < AUTO_LOW_MB:
+        less.append(f'MemAvailable {available} MB on {where} is under {AUTO_LOW_MB} MB')
+    previous = previous_run(session['id'], data.get('id'))
+    if previous and previous.get('oom'):
+        less.append(f'the previous run {previous["id"]} was OOM-killed')
+    elif previous and isinstance(previous.get('memory_available_min_mb'), (int, float)) and \
+            previous['memory_available_min_mb'] < AUTO_DROP_MB:
+        less.append(f'the previous run {previous["id"]} left {where} {int(previous["memory_available_min_mb"])} MB '
+                    f'(under {AUTO_DROP_MB} MB)')
+    chosen = max(1, base - (1 if less else 0))
+    return chosen, {'base': base, 'base_for': wide or 'project specs', 'less': less or None, 'available_mb': available,
+                    'chosen': chosen}
+
+
+def run_sizing(data, session, limits):
+    """(workers, memory MB, how "auto" chose or None) of a session's run about to start, its gates checked on the
+    session's host: "auto" takes as many of its workers as the memory gate allows (at least 1)."""
+    workers = data.get('workers')
+    if workers == 'auto':
+        chosen, why = auto_workers(data, session)
+        for count in range(chosen, 0, -1):
+            try:
+                run_gates(limits, run_memory_mb(limits, count), count)
+            except Refusal as refusal:
+                if refusal.answer.get('reason') == 'memory' and count > 1:
+                    continue
+                raise
+            if count < chosen:
+                why['gate'] = f'{count} of {chosen}: the memory gate (TEST_SESSION_RESERVE_MB)'
+            why['workers'] = count
+            return count, run_memory_mb(limits, count), why
+    workers = int(workers or 1)
+    run_gates(limits, run_memory_mb(limits, workers), workers)
+    return workers, run_memory_mb(limits, workers), None
+
+
+def start_queued(session_id, new=None):
+    """Start the first run waiting in a session's queue when the session's slot is free and it is prepared: its gates
+    (on the session's host) and workers now, the slot, its worker. A refusal of the gates leaves it waiting (queue_note
+    says why; reconcile tries again) - except for new, the run just asked for when it is first in line: then the
+    refusal is the request's answer and nothing is created. A session no longer ready cancels its queue."""
+    with locked(RUNS / '.lock'):
+        queue = waiting_runs(session_id)
+        if not queue or queue[0].get('preparing') or slot_holder(session_id):
+            return None
+        head = queue[0]
+    try:
+        session = find_session(session_id)
+    except Refusal:
+        session = None
+    if not session or session.get('status') != 'ready':
+        why = f'its session {session_id} is {session["status"] if session else "gone"}'
+        cancel_queue(session_id, why)
+        if head['id'] == new:
+            raise Refusal(409, f'session {session_id} is {session["status"] if session else "gone"}', 'session_not_ready')
+        return None
+    limits = settings()
+    try:
+        with on_host(session.get('remote')):
+            workers, memory, why = run_sizing(head, session, limits)
+    except Refusal as refusal:
+        if head['id'] == new:
+            raise
+        update_run(head['id'], ('queued',), queue_note=refusal.answer['error'])
+        return None
+    with locked(RUNS / '.lock'):
+        queue = waiting_runs(session_id)
+        if not queue or queue[0]['id'] != head['id'] or slot_holder(session_id):
+            return None
+        try:  # again, after the gates (they take a while): the session may have ended meanwhile
+            ended = find_session(session_id).get('status') != 'ready'
+        except Refusal:
+            ended = True
+        if not ended:
+            path = run_dir(head['id']) / 'run.json'
+            data = read_json(path) or {}
+            for key in ('waiting', 'preparing', 'queue_note'):
+                data.pop(key, None)
+            data.update(workers=workers, memory_mb=memory, workers_auto=why, step='queued', dequeued_at=now())
+            write_json(path, data)
+            write_json(RUNS / 'active' / session_id, {'run': head['id']})
+    if ended:
+        cancel_queue(session_id, f'its session {session_id} has ended')
+        if head['id'] == new:
+            raise Refusal(409, f'session {session_id} has ended', 'session_not_ready')
+        return None
+    update_session(session['project'], session_id, active_run=head['id'])
+    update_run(head['id'], ('queued',), worker=identity(detach('run-worker', f'--id={head["id"]}')))
+    return head['id']
+
+
+def cancel_waiting(identifier, why, by=None, final='cancelled'):
+    """A run still waiting in its session's queue ended at once (it has no worker, slot or container yet): True; False
+    when it is not waiting (any more)."""
+    path = run_dir(identifier) / 'run.json'
+    with locked(RUNS / '.lock'):
+        data = read_json(path)
+        if not isinstance(data, dict) or not data.get('waiting') or data.get('status') != 'queued':
+            return False
+        for key in ('waiting', 'preparing'):
+            data.pop(key, None)
+        data.update(status=final, error=why, cancelled_by=by, finished_at=now(), executed=False, step=None)
+        write_json(path, data)
+    return True
+
+
+def cancel_queue(session_id, why, by=None):
+    """Every run waiting in a session's queue cancelled: their ids."""
+    return [item['id'] for item in waiting_runs(session_id) if cancel_waiting(item['id'], why, by)]
+
+
 def start_run(request, by, manage, states, kind='run'):
     """Check a run request, record it and start its worker; the existing run for a client_run_id given again."""
     if not isinstance(request, dict):
@@ -3410,9 +3817,20 @@ def start_run(request, by, manage, states, kind='run'):
         if session.get('remote') and states:
             raise Refusal(400, 'storage_states are not supported on a remote test target (Vault\'s handoff is on this '
                                'host); run without them, or against stage/live', 'storage_state_unsupported')
+        if kind == 'run':
+            fields = autotest_fields(request, session)
+            if fields.get('rerun_grep'):
+                data['grep'], _ = selection(target, request, manage, extra=fields['rerun_grep'])
+            if fields.get('rerun_files'):
+                data['files'] = fields['rerun_files']
+            data.update({key: value for key, value in fields.items() if key not in ('rerun_grep', 'rerun_files')})
+            data['specs_commit'] = session.get('tests_commit')
     else:
         if request.get('session'):
             raise Refusal(400, 'session goes with target test only')
+        for key in (*AUTOTEST_FIELDS, *SELECTORS):
+            if request.get(key) is not None:
+                raise Refusal(400, f'{key} goes with target test (a session\'s run)')
         ref = request.get('env_ref')
         if ref is not None and not REF.fullmatch(str(ref)):
             raise Refusal(400, 'env_ref: a branch, tag or commit')
@@ -3423,10 +3841,18 @@ def start_run(request, by, manage, states, kind='run'):
         environment = TARGETS[target]
         data.update(environment=environment, url=environment_url(root, environment, commit), env_ref=ref or branch,
                     env_commit=commit, tests_commit=commit)
-    workers = 1 if kind == 'snapshot' else run_workers(request, root, data.get('env_commit'))
-    data.update(workers=workers, memory_mb=run_memory_mb(limits, workers))
-    with on_host(data.get('remote')):  # a run's memory and disk: where its Playwright container runs
-        run_gates(limits, data['memory_mb'], workers)
+    # A session's run waits in its queue (and is started from it: start_queued checks its gates then); a snapshot and
+    # a stage/live run start now or are refused.
+    queued = kind == 'run' and target == 'test'
+    if data.get('test_kind') not in (None, 'e2e'):
+        workers = 1  # a check kind runs no Playwright workers
+    else:
+        workers = 1 if kind == 'snapshot' else run_workers(request, root, data.get('env_commit'), auto=bool(data.get('test_kind')))
+    data['workers'] = workers
+    if not queued:
+        data['memory_mb'] = run_memory_mb(limits, workers)
+        with on_host(data.get('remote')):  # a run's memory and disk: where its Playwright container runs
+            run_gates(limits, data['memory_mb'], workers)
     if kind == 'snapshot' and target != 'test' and not playwright_image():
         raise Refusal(503, 'no Playwright image on this host yet: a session or a stage/live run builds it', 'gate_unknown')
     identifier = ('run-' if kind == 'run' else 'snap-') + secrets.token_hex(6)
@@ -3441,14 +3867,19 @@ def start_run(request, by, manage, states, kind='run'):
         if target == 'test':
             usable_session(data['session'], root.name, end_old=False)  # again, under the lock: still ready
         slot = scope_path(data)
-        holder = read_json(slot) or {}
-        held = read_json(run_dir(str(holder.get('run'))) / 'run.json') if RUN_ID.fullmatch(str(holder.get('run'))) else None
-        if held and held.get('status') in ACTIVE:
-            raise Refusal(409, f'run {held["id"]} is still {held["status"]} there; one run at a time', 'run_active',
-                          run=held['id'])
+        if queued:
+            # In the session's queue, not startable while it is prepared (its patch); its slot comes when it starts.
+            data.update(waiting=True, preparing=True, queued_at=time.time())
+        else:
+            holder = read_json(slot) or {}
+            held = read_json(run_dir(str(holder.get('run'))) / 'run.json') if RUN_ID.fullmatch(str(holder.get('run'))) else None
+            if held and held.get('status') in ACTIVE:
+                raise Refusal(409, f'run {held["id"]} is still {held["status"]} there; one run at a time', 'run_active',
+                              run=held['id'])
         directory.mkdir(mode=0o750)
         write_json(directory / 'run.json', data)
-        write_json(slot, {'run': identifier})
+        if not queued:
+            write_json(slot, {'run': identifier})
     try:
         if patch is not None:
             specs = session_specs(find_session(data['session']), directory / 'log')
@@ -3468,11 +3899,28 @@ def start_run(request, by, manage, states, kind='run'):
                 if (read_json(slot) or {}).get('run') == identifier:
                     slot.unlink()
             remove_tree(directory)
+        if queued:  # a run behind it no longer waits for it
+            with contextlib.suppress(Refusal, OSError, RuntimeError, subprocess.SubprocessError):
+                start_queued(data['session'])
         raise
-    update_run(identifier, step='queued')
+    if queued:
+        update_run(identifier, ('queued',), preparing=None, step='queued')
+    else:
+        update_run(identifier, step='queued')
     with locked(RUNS / '.lock'):
         if client is not None:
             write_json(project_key_path('clients', root.name, client), {'run': identifier})
+    if queued:
+        try:
+            start_queued(data['session'], new=identifier)
+        except Refusal:
+            # First in line and refused by its gates (no room now): nothing was created, as before the queue.
+            with locked(RUNS / '.lock'):
+                if client is not None and (read_json(project_key_path('clients', root.name, client)) or {}).get('run') == identifier:
+                    project_key_path('clients', root.name, client).unlink(missing_ok=True)
+                remove_tree(directory)
+            raise
+        return public_run(find_run(identifier), full=manage), True
     if target == 'test':
         update_session(data['project'], data['session'], active_run=identifier)
     if kind == 'snapshot':
@@ -3551,6 +3999,171 @@ def message_of(error):
     return redact(ANSI.sub('', str((error or {}).get('message') or (error or {}).get('value') or '')))[:MESSAGE_LIMIT] or None
 
 
+def clear_results(path):
+    """A session's results directory emptied for a run, except the unified run report (report/: kept across runs, the
+    session's one report that report=add adds to)."""
+    real_directory_below(path.parent, path.name)
+    for entry in os.listdir(path):
+        if entry != REPORT_DIRECTORY:
+            remove_tree(path / entry)
+
+
+def log_size(log):
+    try:
+        return os.path.getsize(log)
+    except OSError:
+        return 0
+
+
+def log_since(log, offset, limit=4 * 1024 * 1024):
+    """What a log got from offset on (at most limit bytes of its end), as text."""
+    try:
+        with open(log, 'rb') as handle:
+            handle.seek(max(offset, log_size(log) - limit))
+            return handle.read(limit).decode(errors='replace')
+    except OSError:
+        return ''
+
+
+def framework_origin(root):
+    """The shared test framework's own remote (the build root's submodule's origin, else .gitmodules'), for a
+    tests_ref; None when there is none that can be fetched from (a relative URL)."""
+    url = git(root / FRAMEWORK, 'config', '--get', 'remote.origin.url', check=False) if (root / FRAMEWORK).exists() else ''
+    if not url:
+        name = in_repo(root, FRAMEWORK)
+        url = git(env_repo(root), 'config', '-f', '.gitmodules', '--get', f'submodule.{name}.url', check=False)
+    return url if url and (url.startswith('/') or ':' in url) else None
+
+
+def framework_content(session, ref, log):
+    """content/framework-ref: the spec directories (FRAMEWORK_CONTENT) of the shared test framework at tests_ref,
+    fetched by this program from the framework's remote into the session's own copy of it (never the build root's),
+    written as regular files only - data that setup mounts read-only over the trusted framework's (make e2e
+    framework_content=); its runner, kit and tf stay the trusted commit's. (commit, where it came from)."""
+    root = build_root(session['project'])
+    directory = session_dir(session['project'])
+    repository = directory / (session.get('clone') or 'repo') / in_repo(root, FRAMEWORK)
+    if not (repository / '.git').exists():
+        raise Refusal(400, f'tests_ref: the session has no shared test framework ({FRAMEWORK})')
+    commit, source = fetch_ref(repository, ref, framework_origin(root), log)
+    if not commit:
+        raise Refusal(400, f'tests_ref {ref} is not a commit, tag or branch of the shared test framework\'s repository')
+    target = directory / 'content/framework-ref'
+    remove_tree(target)
+    real_directory_below(target.parent, target.name)
+    for part in FRAMEWORK_CONTENT:
+        if git(repository, 'ls-tree', '-d', commit, '--', part, check=False):
+            export_tree(repository, {}, commit, part, target / part, log)
+    return commit, source
+
+
+CASE_STATUS = {'passed': 'passed', 'failed': 'failed', 'timedOut': 'timedOut', 'interrupted': 'interrupted',
+               'flaky': 'flaky', 'skipped': 'skipped', 'n/a': 'skipped', 'fixme': 'skipped'}
+
+
+def annotations_of(items):
+    """[{type, description}] of a report's annotations (defect, question, environment, …), each cut."""
+    found = []
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, dict) and item.get('type'):
+            found.append({'type': str(item['type'])[:60],
+                          'description': redact(str(item['description']))[:MESSAGE_LIMIT] if item.get('description') else None})
+        if len(found) >= 50:
+            break
+    return found
+
+
+def code_of(title):
+    found = CODE_ID.search(title or '')
+    return found[1] if found else None
+
+
+def unified_report(results):
+    """The session's unified run report (report/report.json of tf report) as a dict, or None."""
+    data = read_inside(results, 'report.json', REPORT_LIMIT, parents=(REPORT_DIRECTORY,))
+    try:
+        report = json.loads(data) if data is not None else None
+    except (ValueError, RecursionError):
+        return None
+    return report if isinstance(report, dict) else None
+
+
+def report_cases(report):
+    cases = report.get('cases') if isinstance(report, dict) else None
+    cases = list(cases.values()) if isinstance(cases, dict) else cases if isinstance(cases, list) else []
+    return [item for item in cases if isinstance(item, dict)]
+
+
+def case_test(case):
+    """A test entry (as GET /runs/{id} shows every test) of a case of the unified report."""
+    error = case.get('error')
+    message = message_of(error) if isinstance(error, dict) else (redact(ANSI.sub('', str(error)))[:MESSAGE_LIMIT] if error else None)
+    location = error.get('location') if isinstance(error, dict) and isinstance(error.get('location'), (str, dict)) else None
+    if isinstance(location, dict):
+        location = f'{location.get("file", "")}:{location.get("line", "")}' if location.get('line') else None
+    title = str(case.get('title') or case.get('id') or '')[:500]
+    file = str(case.get('file') or '')[:300] or None
+    line = case.get('line') if isinstance(case.get('line'), int) and not isinstance(case.get('line'), bool) else None
+    status = CASE_STATUS.get(str(case.get('outcome') or case.get('status') or ''), 'failed')
+    return {'test_id': f'{file} › {title}'[:800] if file else title[:800], 'id': code_of(title) or (str(case['id'])[:100]
+                                                                                                    if case.get('id') else None),
+            'file': file, 'line': line, 'title': title, 'status': status, 'attempts': 1, 'error': message,
+            'step': (str(case.get('step'))[:300] if case.get('step') else str(location)[:300] if location else None),
+            'annotations': annotations_of(case.get('annotations')), 'artifacts': [],
+            'project': str(case.get('project') or '')[:100] or None, 'kind': str(case.get('kind') or '')[:40] or None}
+
+
+def recorded_outcome(directory, status, error, errors, summary, tests, artifacts, executed):
+    """A finished run's record fields; every test and artifact beside it (GET /runs/{id} pages them), the record keeping
+    the first ones (failures first) and the counts."""
+    tests.sort(key=lambda item: TEST_ORDER.get(item['status'], 9))
+    write_private(directory / 'tests.json', json.dumps(tests))
+    write_private(directory / 'artifacts.json', json.dumps(artifacts))
+    counts = {name: sum(1 for item in tests if item['status'] == name) for name in TEST_STATUSES}
+    outcome = {'status': status, 'error': error, 'errors': errors or None, 'summary': summary, 'tests': tests[:RECORD_TESTS],
+               'artifacts': artifacts[:RECORD_ARTIFACTS], 'executed': executed, 'tests_counts': counts,
+               'artifacts_total': len(artifacts)}
+    while outcome['tests'] and len(json.dumps(outcome)) > RECORD_LIMIT:
+        del outcome['tests'][len(outcome['tests']) // 2:]  # the summary keeps the counts
+        outcome['tests_truncated'] = True
+    return outcome
+
+
+def last_words(log, offset):
+    """The last line of what a command wrote to the log from offset on that says something (setup's refusal)."""
+    for line in reversed(log_since(log, offset, 65536).splitlines()):
+        text = TERMINAL_CODES.sub('', line).strip()
+        text = re.sub(r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ', '', text)
+        if text and not text.startswith(('make', '$ ')):
+            return redact(text)[:500]
+    return None
+
+
+def check_outcome(code, results, directory, data, log, offset, started, limits):
+    """The outcome of make test kind=<kind>: its cases of the session's unified report written since the run started
+    (the kind's; the report keeps the latest result per case), its exit code (0 passed, 1 failed, else it could not run:
+    setup's or the framework's words from the log)."""
+    since = (iso(started) or '')[:19]
+    cases = [item for item in report_cases(unified_report(results))
+             if str(item.get('kind') or data['test_kind']) == data['test_kind'] and str(item.get('started') or since)[:19] >= since]
+    tests = [case_test(item) for item in cases[:TESTS_LIMIT]]
+    summary = {'passed': sum(1 for item in tests if item['status'] == 'passed'),
+               'failed': sum(1 for item in tests if item['status'] in RERUN_STATUSES),
+               'flaky': sum(1 for item in tests if item['status'] == 'flaky'),
+               'skipped': sum(1 for item in tests if item['status'] == 'skipped'),
+               'duration_s': round(time.time() - started, 1)}
+    executed = bool(tests) or code in (0, 1)
+    if code == 124:
+        status, error = 'timed_out', f'the run reached TEST_RUN_TIMEOUT_MINUTES ({limits["TEST_RUN_TIMEOUT_MINUTES"]}) and was stopped'
+    elif code == 0 and not summary['failed']:
+        status, error = 'passed', None
+    elif code in (0, 1):
+        status, error = 'failed', None
+    else:
+        status, error = 'error', last_words(log, offset) or f'make test kind={data["test_kind"]} ended with exit {code}'
+    return recorded_outcome(directory, status, error, None, summary, tests, [], executed)
+
+
 def run_worker(identifier):
     data = update_run(identifier, ('queued',), status='running', started_at=now(), worker=identity(os.getpid()))
     if not data:
@@ -3567,12 +4180,13 @@ def run_worker(identifier):
 
     try:
         advance(step)
+        framework_place = None
         if data['target'] == 'test':
             session = usable_session(data['session'], data['project'], end_old=False)
             HOST.update(session.get('remote') or {})  # the session's host: its make, Docker and results are there
             app = session_app(session)
             results = app / '.generated/test/data/playwright'
-            clear_directory(results)
+            clear_results(results)
             if HOST.get('ssh') and not remote_clear(app, '.generated/test/data/playwright'):
                 raise RuntimeError(f'the remote test host {HOST["host"]} cannot be reached')
             step = 'specs'
@@ -3580,13 +4194,38 @@ def run_worker(identifier):
             specs = session_specs(session, log)
             if (directory / 'patch.diff').is_file():
                 specs = apply_patch(specs, (directory / 'patch.diff').read_text(), directory)
-            write_specs(session_dir(session['project']) / 'content', specs)
+            content = session_dir(session['project']) / 'content'
+            write_specs(content, specs)
+            remove_tree(content / 'framework-ref')
+            if data.get('tests_ref'):
+                step = 'tests-ref'
+                advance(step)
+                commit, source = framework_content(session, data['tests_ref'], log)
+                update_run(identifier, tests_commit=commit, tests_source=source)
+                framework_place = Path(remote_of(content / 'framework-ref')) if HOST.get('ssh') else content / 'framework-ref'
         else:
             step = 'clone'
             advance(step)
             app = external_app(data, log)
             results = directory / 'data'
             clear_directory(results)
+        if data.get('test_kind') not in (None, 'e2e'):
+            # A check kind of the shared framework (setup's make test kind=, session-autotest-v1) into the session's
+            # unified report; its result is that report's cases of the kind.
+            step = 'check'
+            advance(step)
+            arguments = [f'kind={data["test_kind"]}', f'report={data.get("report") or "add"}',
+                         *[f'{key}={value}' for key, value in sorted((data.get('selection') or {}).items())]]
+            offset, started = log_size(log), time.time()
+            code = make(log, app, 'test', *arguments, timeout=limits['TEST_RUN_TIMEOUT_MINUTES'] * 60, run=identifier,
+                        quota=(results, limits['TEST_RUN_DISK_MB'] * 1024 * 1024),
+                        record=lambda recorded: recorded and update_run(identifier, suite_started=True),
+                        fetch=('.generated/test/data/playwright/',))
+            if code == 130:
+                raise Cancelled()
+            outcome = check_outcome(code, results, directory, data, log, offset, started, limits)
+            update_run(identifier, ('running',), step=None, finished_at=now(), worker=None, **outcome)
+            return
         step = 'e2e-install'
         advance(step)
         if make(log, app, 'e2e-install', f'container={identifier}', timeout=900, run=identifier, fetch=()):
@@ -3600,6 +4239,13 @@ def run_worker(identifier):
             arguments.append(f'grep_invert={data["grep_invert"]}')
         if data.get('files'):
             arguments.append('files=' + ' '.join(data['files']))
+        # setup's session-autotest-v1: Playwright's projects, the session's unified report, a tests_ref's spec directories.
+        if data.get('projects'):
+            arguments.append('projects=' + ' '.join(data['projects']))
+        if data.get('report'):
+            arguments.append(f'report={data["report"]}')
+        if framework_place:
+            arguments.append(f'framework_content={framework_place}')
         auth = directory / 'auth'
         if auth.is_dir() and not auth.is_symlink():
             arguments.append('storage_states=' + ' '.join(f'{path.stem}={path}' for path in sorted(auth.glob('*.json'))))
@@ -3615,11 +4261,31 @@ def run_worker(identifier):
         arguments.append('run_env=' + ' '.join(settings_for_run))
         # Launched once make e2e runs (recorded by the process itself): from then on some tests may have run.
         prefix = f'{session_name(session)}-test-' if data['target'] == 'test' and session.get('base_name') else None
-        with oom_watch(identifier, directory) as killed, resource_watch(identifier, prefix) as resources:
-            code = make(log, app, 'e2e', *arguments, timeout=limits['TEST_RUN_TIMEOUT_MINUTES'] * 60, run=identifier,
-                        quota=(results, limits['TEST_RUN_DISK_MB'] * 1024 * 1024),
-                        record=lambda recorded: recorded and update_run(identifier, suite_started=True),
-                        fetch=('.generated/test/data/playwright/',), interrupt=True)
+
+        def e2e():
+            with oom_watch(identifier, directory) as watched, resource_watch(identifier, prefix) as sampled:
+                result = make(log, app, 'e2e', *arguments, timeout=limits['TEST_RUN_TIMEOUT_MINUTES'] * 60, run=identifier,
+                              quota=(results, limits['TEST_RUN_DISK_MB'] * 1024 * 1024),
+                              record=lambda recorded: recorded and update_run(identifier, suite_started=True),
+                              fetch=('.generated/test/data/playwright/',), interrupt=True)
+            return result, watched, sampled
+        offset = log_size(log)
+        code, killed, resources = e2e()
+        if data['target'] == 'test' and data.get('test_kind') and code not in (0, 124, 125, 130) and \
+                CONTAINERS_CHANGED in log_since(log, offset):
+            # setup's runner refuses a suite on containers changed since make autotest-prepare: prepared once more, then
+            # the suite again (as the old runner did).
+            say(log, f'make e2e was refused ({CONTAINERS_CHANGED}): make autotest-prepare, then the suite once more')
+            update_run(identifier, autotest_retried=True)
+            prepared = autotest_prepare(log, app, run=identifier)
+            if prepared == 130:
+                raise Cancelled()
+            if prepared:
+                raise RuntimeError('make autotest-prepare failed after make e2e was refused (containers changed)')
+            clear_results(results)
+            if HOST.get('ssh') and not remote_clear(app, '.generated/test/data/playwright'):
+                raise RuntimeError(f'the remote test host {HOST["host"]} cannot be reached')
+            code, killed, resources = e2e()
         if code == 130:
             # Cancelled: what the interrupted Playwright reported stays with the run (its status is the cancel's).
             partial = outcome_of(code, results, directory, limits, launched=True)
@@ -3633,6 +4299,8 @@ def run_worker(identifier):
         with contextlib.suppress(OSError):
             run_progress(identifier, final=True)  # the last of its log counted: kept beside the report
         outcome['resources'] = resources if resources['samples'] else None
+        # The lowest MemAvailable of its host while it ran: a run under AUTO_DROP_MB makes the next "auto" one smaller.
+        outcome['memory_available_min_mb'] = resources.get('host_available_min_mb')
         if data['target'] == 'test' and session.get('egress'):
             outcome['egress'] = egress_counts(session, data.get('started_at'))
         if killed():
@@ -3782,7 +4450,7 @@ def sample_resources(run_name, prefix):
 def resource_watch(identifier, prefix):
     """While a run runs: its Playwright container's and its session's containers' memory and CPU, now and at their
     highest so far (sampled every RESOURCE_EVERY s), in resources.json; the final one goes into the run."""
-    state = {'run': None, 'session': {}, 'samples': 0, 'every_s': RESOURCE_EVERY}
+    state = {'run': None, 'session': {}, 'samples': 0, 'every_s': RESOURCE_EVERY, 'host_available_min_mb': None}
     stop = threading.Event()
 
     def merge(entry, memory, cpu):
@@ -3805,6 +4473,11 @@ def resource_watch(identifier, prefix):
                     state['run'] = merge(state['run'], memory, cpu)
                 else:
                     state['session'][name] = merge(state['session'].get(name), memory, cpu)
+            # The host's MemAvailable at its lowest (the session's host): what workers "auto" of the next run reads.
+            with contextlib.suppress(Refusal, OSError, subprocess.SubprocessError):
+                available = available_mb()
+                if state['host_available_min_mb'] is None or available < state['host_available_min_mb']:
+                    state['host_available_min_mb'] = available
             state['samples'] += 1
             with contextlib.suppress(OSError):
                 write_json(run_dir(identifier) / 'resources.json', state)
@@ -3890,6 +4563,9 @@ def finish_run_here(identifier):
                 session = find_session(data['session'])
                 if session.get('active_run') == identifier:
                     update_session(session['project'], session['id'], active_run=None)
+            # The next run of the session's queue (its gates on the session's host).
+            with contextlib.suppress(Refusal, OSError, RuntimeError, subprocess.SubprocessError):
+                start_queued(data['session'])
 
 
 RECORD_LIMIT = 2 * 1024 * 1024  # a run's record at most (its tests are cut to fit, tests_truncated says so)
@@ -3979,14 +4655,16 @@ def number(value):
 
 
 def digest(report, results, target, limit_mb):
-    """(summary, the tests that did not pass (at most TESTS_LIMIT), the artifacts copied) of a Playwright JSON report.
+    """(summary, every test (at most TESTS_LIMIT, the ones that did not pass first), the artifacts copied of the tests
+    that did not pass) of a Playwright JSON report. Each test: test_id, id (the [CODE] <ID> of its title), file, line,
+    title, status, attempts, error, step, annotations [{type, description}], artifacts, project.
     An attachment is copied only from inside the results directory (/e2e/data/… there), a regular file reached without
     a symlink, within ARTIFACTS_LIMIT files and limit_mb MB in all."""
     stats = report.get('stats') if isinstance(report.get('stats'), dict) else {}
     summary = {'passed': number(stats.get('expected')), 'failed': number(stats.get('unexpected')),
                'flaky': number(stats.get('flaky')), 'skipped': number(stats.get('skipped')),
                'duration_s': round(number(stats.get('duration')) / 1000, 1)}
-    tests, artifacts, budget = [], [], limit_mb * 1024 * 1024
+    tests, passed, artifacts, budget = [], [], [], limit_mb * 1024 * 1024
     target.mkdir(exist_ok=True)
     try:
         results_fd = open_directory(results, ())
@@ -3999,10 +4677,12 @@ def digest(report, results, target, limit_mb):
                 continue
             for spec, titles, file in walk_specs(suite, [], suite.get('file') or suite.get('title')):
                 for test in spec.get('tests') or []:
-                    if not isinstance(test, dict) or len(tests) >= TESTS_LIMIT:
+                    if not isinstance(test, dict):
                         continue
-                    status = {'unexpected': 'failed', 'flaky': 'flaky', 'skipped': 'skipped'}.get(test.get('status'))
-                    if not status:
+                    status = {'unexpected': 'failed', 'flaky': 'flaky', 'skipped': 'skipped',
+                              'expected': 'passed'}.get(test.get('status'))
+                    # The passed ones apart: they never crowd out one that did not pass (each list at most TESTS_LIMIT).
+                    if not status or len(passed if status == 'passed' else tests) >= TESTS_LIMIT:
                         continue
                     results_list = [item for item in (test.get('results') or []) if isinstance(item, dict)]
                     last = results_list[-1] if results_list else {}
@@ -4011,7 +4691,7 @@ def digest(report, results, target, limit_mb):
                     error = last.get('error') or next((item.get('error') for item in results_list if item.get('error')), None)
                     error = error if isinstance(error, dict) else {}
                     names = []
-                    for result in results_list:
+                    for result in results_list if status != 'passed' else ():  # a passed test's artifacts are not kept
                         for attachment in result.get('attachments') or []:
                             if results_fd is None or len(artifacts) >= ARTIFACTS_LIMIT or not isinstance(attachment, dict):
                                 continue
@@ -4028,17 +4708,23 @@ def digest(report, results, target, limit_mb):
                         item['test_id'] = test_id
                     location = error.get('location') if isinstance(error.get('location'), dict) else {}
                     line = location.get('line') if isinstance(location.get('line'), int) else None
-                    tests.append({'test_id': test_id, 'file': file, 'title': title, 'status': status,
-                                  'attempts': max(1, len(results_list)), 'error': message_of(error),
-                                  'step': failed_step(last.get('steps')) or (
-                                      f'{str(location.get("file", file))[:300].removeprefix("/e2e/tests/")}:{line}' if line else None),
-                                  'artifacts': names, 'project': str(test.get('projectName') or '')[:100] or None})
+                    # Its annotations (test.info().annotations: defect, question, environment, …) of the test, else of
+                    # its last attempt (where newer Playwright versions also put them).
+                    notes = test.get('annotations') if test.get('annotations') else last.get('annotations')
+                    spec_line = spec.get('line') if isinstance(spec.get('line'), int) and not isinstance(spec.get('line'), bool) else None
+                    (passed if status == 'passed' else tests).append({
+                        'test_id': test_id, 'id': code_of(title), 'file': file, 'line': spec_line, 'title': title,
+                        'status': status, 'attempts': max(1, len(results_list)), 'error': message_of(error),
+                        'step': failed_step(last.get('steps')) or (
+                            f'{str(location.get("file", file))[:300].removeprefix("/e2e/tests/")}:{line}' if line else None),
+                        'annotations': annotations_of(notes), 'artifacts': names,
+                        'project': str(test.get('projectName') or '')[:100] or None})
     finally:
         os.close(output_fd)
         if results_fd is not None:
             os.close(results_fd)
     tests.sort(key=lambda item: TEST_ORDER.get(item['status'], 9))  # failures first: never crowded out by skipped ones
-    return summary, tests, artifacts
+    return summary, (tests + passed)[:TESTS_LIMIT], artifacts
 
 
 def copy_attachment(results_fd, output_fd, attachment, index, budget):
@@ -4082,7 +4768,10 @@ def cancel_run_here(identifier, why, by=None, final='cancelled'):
     has not within STOP_GRACE + 15 s, killed, the record read again and the command it recorded last stopped, its
     containers removed. Only when the processes and containers are confirmed gone: status cancelled, the slot freed
     (under the lock, by its owner); otherwise it stays cancelling and the timer tries again. executed: whether the suite
-    had been launched (some tests may have run). Idempotent. The run as it is afterwards."""
+    had been launched (some tests may have run). Idempotent. The run as it is afterwards. A run still waiting in its
+    session's queue is simply taken out of it."""
+    if cancel_waiting(identifier, why, by, final):
+        return read_json(run_dir(identifier) / 'run.json')
     data = update_run(identifier, ('queued', 'running'), status='cancelling', error=why, cancelled_by=by,
                       cancel_asked_at=now(), final_status=final)
     if not data:
@@ -4105,6 +4794,69 @@ def cancel_run_here(identifier, why, by=None, final='cancelled'):
                command=None, executed=bool(fresh.get('suite_started') or fresh.get('executed')), cleanup=None)
     finish_run(identifier)
     return read_json(run_dir(identifier) / 'run.json')
+
+
+def report_place(identifier, manage):
+    """The directory of a session's unified run report (its results' report/: on a remote test target the copy fetched
+    after each run). Its cases' titles, errors and steps are page text: of a session where a run used storage states,
+    only "manage" reads it."""
+    session = find_session(identifier)
+    if not manage and any(item.get('roles') for item in runs(session['id'], limit=200)):
+        raise Refusal(403, 'a run of this session used storage states: its report needs the permission "manage" of Test '
+                           'environments')
+    directory = session_dir(session['project']) / (session.get('clone') or 'repo')
+    for relative in ('app', 'app/docker', '.'):
+        if (directory / relative / 'Makefile').is_file():
+            return session, directory / relative / '.generated/test/data/playwright'
+    raise Refusal(404, f'session {identifier} has no report (its clone is gone)')
+
+
+def session_report(identifier, manage, kind):
+    """GET /test-sessions/{id}/report: the unified run report's JSON (report/report.json of tf report: every case of
+    every kind with its outcome and annotations); report.zip: the report directory (its HTML report) as a zip, streamed as
+    an artifact is (a JSON line {"artifact": {"size"}}, then the bytes). Regular files only, no symlink followed."""
+    session, results = report_place(identifier, manage)
+    if kind == 'json':
+        report = unified_report(results)
+        if report is None:
+            raise Refusal(404, f'session {identifier} has no unified report yet (a run with report add or new writes it)')
+        return answer({'session': session['id'], 'report': report})
+    try:
+        base = open_directory(results, (REPORT_DIRECTORY,))
+    except OSError:
+        raise Refusal(404, f'session {identifier} has no unified report yet (a run with report add or new writes it)') from None
+    total, pending = 0, [(base, '')]
+    with tempfile.TemporaryFile() as handle:
+        try:
+            with zipfile.ZipFile(handle, 'w', zipfile.ZIP_DEFLATED) as archive:
+                while pending:
+                    descriptor, prefix = pending.pop()
+                    try:
+                        for name in sorted(os.listdir(descriptor)):
+                            details = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                            if stat.S_ISDIR(details.st_mode):
+                                inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                                dir_fd=descriptor)
+                                pending.append((inner, f'{prefix}{name}/'))
+                            elif stat.S_ISREG(details.st_mode):
+                                total += details.st_size
+                                if total > REPORT_ZIP_LIMIT:
+                                    raise Refusal(413, f'the report is larger than {REPORT_ZIP_LIMIT} bytes')
+                                source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=descriptor)
+                                with os.fdopen(source, 'rb') as file, archive.open(f'{prefix}{name}', 'w') as entry:
+                                    shutil.copyfileobj(file, entry, 1024 * 1024)
+                    finally:
+                        os.close(descriptor)
+        finally:
+            for descriptor, _ in pending:
+                with contextlib.suppress(OSError):
+                    os.close(descriptor)
+        size = handle.tell()
+        handle.seek(0)
+        sys.stdout.buffer.write(json.dumps({'artifact': {'size': size, 'name': 'report.zip'}}).encode() + b'\n')
+        shutil.copyfileobj(handle, sys.stdout.buffer, 65536)
+    sys.stdout.buffer.flush()
+    return 0
 
 
 # --- Egress -----------------------------------------------------------------------------------------
@@ -4550,6 +5302,17 @@ def reconcile():
             if remove_container(container):
                 done.append(f'removed container {container}')
     done += remove_half_made_runs()
+    # The sessions' queues: a run whose gates refused it before, or whose predecessor's worker died, starts now.
+    queues = {(read_json(path) or {}).get('session') for path in RUNS.glob('*/run.json')} if RUNS.is_dir() else set()
+    for session_id in sorted(item for item in queues if SESSION_ID.fullmatch(str(item))):
+        if waiting_runs(session_id):
+            try:
+                started = start_queued(session_id)
+            except (Refusal, RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
+                done.append(f'queue of {session_id}: {error}')
+            else:
+                if started:
+                    done.append(f'started {started} (queue of {session_id})')
     done += prune_runs(limits['TEST_RUNS_TOTAL_MB'] * 1024 * 1024)
     with locked(RUNS / '.lock'):  # the indexes, tombstones and slots: read and removed under the writers' lock
         for kind in ('clients', 'tombstones'):
@@ -4638,6 +5401,12 @@ def reconcile_run(path, limits, containers):
         if moment - int(data.get('cancel_asked_at') or moment) > STOP_GRACE + 60:
             final = cancel_run(data['id'], data.get('error') or 'cancelled', data.get('cancelled_by')) or {}
             return [f'{final.get("status")} {data["id"]} (finished its stop)']
+        return []
+    if data.get('waiting') and data.get('status') == 'queued':
+        # Waiting in its session's queue (no worker yet); one whose preparation was killed would block the queue.
+        if data.get('preparing') and moment - int(data.get('created_at') or moment) > 600:
+            cancel_waiting(data['id'], 'its preparation ended without a result', final='error')
+            return [f'ended {data["id"]} (its preparation died)']
         return []
     if data.get('status') in ACTIVE:
         if not alive(data.get('worker')) and moment - data.get('created_at', moment) > 60:
@@ -4967,7 +5736,7 @@ def session_media(project, dataset, content, place, log):
 # --- Entry -----------------------------------------------------------------------------------------
 PUBLIC = ('create', 'list', 'show', 'extend', 'destroy', 'run', 'run-show', 'runs', 'artifact', 'snapshot', 'cancel',
           'cancel-key', 'reconcile', 'run-log', 'session-log', 'settings', 'settings-set', 'check-host', 'egress', 'origin',
-          'fetch', 'media', 'media-refresh')
+          'fetch', 'media', 'media-refresh', 'session-report')
 INTERNAL = ('create-worker', 'destroy-worker', 'run-worker', 'media-worker')
 
 
@@ -4987,6 +5756,8 @@ def parser(internal):
     found.add_argument('--offset', type=int)
     found.add_argument('--limit', type=int)
     found.add_argument('--at', type=int)
+    found.add_argument('--wait', type=int)
+    found.add_argument('--format', choices=('json', 'zip'))
     found.add_argument('--status')
     found.add_argument('--test-id')
     found.add_argument('--artifacts-offset', type=int)
@@ -5044,7 +5815,7 @@ def normalized(options):
     """The options as --OPTION=VALUE arguments (a value such as --help stays a value)."""
     given = [options.command]
     for key in ('project', 'db', 'env_ref', 'shop_ref', 'id', 'session', 'name', 'client_run_id', 'ttl', 'minutes', 'by',
-                'offset', 'limit', 'at', 'status', 'test_id', 'artifacts_offset', 'artifacts_limit'):
+                'offset', 'limit', 'at', 'status', 'test_id', 'artifacts_offset', 'artifacts_limit', 'wait', 'format'):
         value = getattr(options, key)
         if value is not None:
             given.append(f'--{key.replace("_", "-")}={value}')
@@ -5128,6 +5899,14 @@ def dispatch(options):
         return answer(cancel_by_key(options.project, options.client_run_id, options.by))
     if command == 'run-show':
         data = find_run(options.id)
+        if options.wait is not None:
+            # A long poll: the answer once the run is final, or when the time is up (as it is then).
+            if not 0 <= options.wait <= WAIT_MAX:
+                raise Refusal(400, f'wait: 0–{WAIT_MAX} seconds')
+            deadline = time.monotonic() + options.wait
+            while data.get('status') not in TERMINAL and time.monotonic() < deadline:
+                time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+                data = find_run(options.id)
         shown = public_run(data, full=options.manage)
         # Its progress (titles of tests): to whoever sees the run's tests (view sees no text of a run with storage states).
         if data.get('kind') == 'run' and ('tests' in shown or not data.get('roles')):
@@ -5217,6 +5996,8 @@ def dispatch(options):
                 remaining -= len(chunk)
         sys.stdout.buffer.flush()
         return 0
+    if command == 'session-report':
+        return session_report(options.id, options.manage, options.format or 'json')
     if command == 'reconcile':
         return answer(reconcile())
     if command == 'create-worker':

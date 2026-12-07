@@ -1740,7 +1740,8 @@ class RunApiTest(Base):
 
     def test_failures_are_never_crowded_out_and_everything_pages(self):
         identifier, outcome = self.finished_run()
-        self.assertEqual(outcome["tests_counts"], {"failed": 85, "timedOut": 2, "interrupted": 0, "flaky": 1, "skipped": 600})
+        self.assertEqual(outcome["tests_counts"], {"failed": 85, "timedOut": 2, "interrupted": 0, "flaky": 1, "skipped": 600,
+                                                    "passed": 0})
         self.assertEqual([item["status"] for item in outcome["tests"][:3]], ["failed"] * 3, "failures first")
         self.assertEqual(len(outcome["tests"]), 100, "the record keeps a head; tests.json every one")
         run = self.show("run-show", f"--id={identifier}", "--manage")["run"]
@@ -1750,7 +1751,7 @@ class RunApiTest(Base):
         page = self.show("run-show", f"--id={identifier}", "--manage", "--status=skipped", "--offset=550", "--limit=100")["run"]
         self.assertEqual((page["tests_total"], len(page["tests"]), page["tests"][0]["title"]), (600, 50, "skipped 550"))
         self.assertEqual(self.show("run-show", f"--id={identifier}", "--manage", "--status=timedOut")["run"]["tests_total"], 2)
-        for bad in ("--status=passed", "--status=failed;x", "--limit=0", "--limit=5000", "--offset=-1"):
+        for bad in ("--status=bogus", "--status=failed;x", "--limit=0", "--limit=5000", "--offset=-1"):
             with self.subTest(bad=bad):
                 self.assertEqual(self.show("run-show", f"--id={identifier}", "--manage", bad)["status"], 400)
         run = self.show("run-show", f"--id={identifier}", "--manage", "--artifacts-offset=80", "--artifacts-limit=10")["run"]
@@ -2750,14 +2751,17 @@ class RoundFourTest(Base):
         nested = []
 
         def second_request(*arguments):
-            nested.append(self.refused(409, self.ts.start_run, {"target": "test", "session": session["id"]}, "t", True, {},
-                                       reason="run_active"))
+            nested.append(self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})[0])
             raise self.ts.Refusal(400, "stop here")
         with patch.object(self.ts, "apply_patch", second_request):
             self.refused(400, self.ts.start_run, {"target": "test", "session": session["id"], "patch": fixture.FIX_PATCH},
                          "t", True, {})
-        self.assertEqual(len(nested), 1, "the slot was taken before the patch was prepared")
-        self.assertEqual(list(self.ts.RUNS.glob("run-*")), [], "a refused preparation leaves nothing")
+        self.assertEqual(len(nested), 1)
+        self.assertEqual((nested[0]["status"], nested[0]["position"]), ("queued", 2),
+                         "its place in the queue was taken before the patch was prepared: the second waits behind it")
+        self.assertEqual([path.name for path in self.ts.RUNS.glob("run-*")], [nested[0]["id"]],
+                         "a refused preparation leaves nothing of its own")
+        self.assertEqual(self.detached[-1], ("run-worker", f"--id={nested[0]['id']}"), "and the one behind it starts")
 
     # T11
     def test_a_shop_ref_is_fetched_into_the_session_never_into_the_build_root(self):
@@ -3006,6 +3010,353 @@ class RoundFourTest(Base):
         self.assertTrue((self.ts.run_dir(first["id"]) / "artifacts/001-a.png").exists())
         for status in ("queued", "running", "cancelling", "passed", "failed", "error", "cancelled", "done"):
             self.assertIn(status, self.ts.TERMINAL + self.ts.ACTIVE)
+
+
+
+def playwright_report(results, failed=("cart.spec.ts", "[CODE] CART-7 pays"), passed=2):
+    """A Playwright JSON report with one failed test (annotated, its spec at line 12) and passed ones."""
+    specs = [{"title": f"[CODE] HOME-{number} opens", "file": "home.spec.ts", "line": 3 + number, "tests": [
+        {"status": "expected", "projectName": "project", "results": [{"status": "passed"}]}]} for number in range(passed)]
+    if failed:
+        specs.append({"title": failed[1], "file": failed[0], "line": 12, "tests": [
+            {"status": "unexpected", "projectName": "candidate",
+             "annotations": [{"type": "defect", "description": "the cart total ignores the voucher"}, {"type": ""}],
+             "results": [{"status": "failed", "error": {"message": "expected 10", "location": {"file": "/e2e/tests/cart.spec.ts",
+                                                                                               "line": 20}}}]}]})
+    (results / "report.json").write_text(json.dumps({"stats": {"expected": passed, "unexpected": 1 if failed else 0,
+                                                               "duration": 1000},
+                                                     "suites": [{"title": "all", "file": "all", "specs": specs}]}))
+
+
+class AutotestRunsTest(Base):
+    """Runs of the shared framework through the API (setup's session-autotest-v1): the session's queue, the new run
+    fields, workers "auto", every test as data, the unified report, autotest-prepare and the build after a setup change."""
+
+    def setUp(self):
+        super().setUp()
+        self.capable = True
+        patcher = patch.object(self.ts, "setup_has", lambda capability: self.capable)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.made = []
+
+    def fake_make(self, refuse_once=False, unified=None, code=0):
+        state = {"refused": not refuse_once}
+
+        def make(log, directory, target, *arguments, **keywords):
+            budget(directory, target)
+            self.made.append((target, arguments))
+            if target == "test-init":
+                with open(directory / "env/test.env", "a") as handle:
+                    handle.write("DOMAIN=alpha.test.local\n")
+            results = directory / ".generated/test/data/playwright"
+            if target == "e2e":
+                if not state["refused"]:
+                    state["refused"] = True
+                    with open(log, "a") as handle:
+                        handle.write("autotest: the containers changed since make autotest-prepare (php-fpm restarted)\n")
+                    return 2
+                results.mkdir(parents=True, exist_ok=True)
+                playwright_report(results)
+            if target in ("e2e", "test") and unified is not None:
+                (results / "report").mkdir(parents=True, exist_ok=True)
+                (results / "report/report.json").write_text(json.dumps(unified))
+                (results / "report/index.html").write_text("<html></html>")
+            if target == "test" and code:
+                with open(log, "a") as handle:
+                    handle.write("kind=phpstan does not take case= (it takes: changed, module)\nmake: *** [test] Error 2\n")
+            return code if target == "test" else 0
+        return make
+
+    def make_session(self):
+        made = self.ts.create(self.options())[0]
+        with patch.object(self.ts, "make", self.fake_make()):
+            self.ts.create_worker(made["id"])
+        return self.ts.find_session(made["id"])
+
+    def ready(self):
+        session = self.make_session()
+        self.assertEqual(session["status"], "ready", (self.ts.SESSIONS / "alpha/log").read_text()[-2000:])
+        self.made.clear()
+        return session
+
+    def post(self, session, **request):
+        return self.ts.start_run({"target": "test", "session": session["id"], **request}, "t", True, {})[0]
+
+    def run_one(self, session, make=None, **request):
+        with patch.object(self.ts, "make", make or self.fake_make()):
+            run = self.post(session, **request)
+            self.ts.run_worker(run["id"])
+        return self.ts.find_run(run["id"])
+
+    def show(self, *arguments):
+        output = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(output):
+                code = self.ts.dispatch(self.ts.parser(internal=True).parse_args(list(arguments)))
+        except self.ts.Refusal as refusal:
+            return refusal.answer
+        return json.loads(output.getvalue()) if code is None or not output.getvalue().startswith('{"artifact"') else output
+
+    def test_a_sessions_runs_queue_start_in_order_and_cancel_or_end_with_it(self):
+        session = self.ready()
+        self.detached.clear()
+        first = self.post(session)
+        self.assertEqual((first["status"], first.get("queued")), ("queued", None), "started at once: its worker")
+        self.assertEqual(self.detached[-1], ("run-worker", f"--id={first['id']}"))
+        second, third = self.post(session, grep="cart"), self.post(session)
+        self.assertEqual((second["status"], second["queued"], second["position"], third["position"]), ("queued", True, 1, 2),
+                         "202 queued with its position instead of 409 run_active")
+        self.assertEqual(len(self.detached), 1, "no worker while it waits")
+        listed = self.show("runs", f"--session={session['id']}", "--manage")["runs"]
+        self.assertEqual({item["id"]: item.get("position") for item in listed},
+                         {first["id"]: None, second["id"]: 1, third["id"]: 2})
+        self.assertEqual(self.ts.cancel_run(second["id"], "cancelled by t", "t")["status"], "cancelled",
+                         "a waiting run leaves the queue at once")
+        self.assertEqual(self.ts.public_run(self.ts.find_run(third["id"]))["position"], 1)
+        self.ts.update_run(first["id"], status="passed", finished_at=int(time.time()))
+        self.ts.finish_run(first["id"])
+        self.assertEqual(self.detached[-1], ("run-worker", f"--id={third['id']}"), "the next one starts when the slot is free")
+        started = self.ts.find_run(third["id"])
+        self.assertNotIn("waiting", started)
+        self.assertEqual(self.ts.find_session(session["id"])["active_run"], third["id"])
+        fourth = self.post(session)
+        self.ts.destroy(session["id"], "t")
+        self.assertEqual((self.ts.find_run(fourth["id"])["status"], self.ts.find_run(fourth["id"])["executed"]),
+                         ("cancelled", False), "the session's end cancels its queue")
+
+    def test_a_waiting_run_that_does_not_fit_waits_and_the_first_one_is_refused_as_before(self):
+        session = self.ready()
+        self.config("TEST_SESSION_RESERVE_MB=8500\n")
+        self.refused(409, self.post, session, workers=1, reason="memory")
+        self.assertEqual(list(self.ts.RUNS.glob("run-*")), [], "first in line and refused: nothing was created")
+        self.config("")
+        first = self.post(session, workers=1)
+        waiting = self.post(session, workers=1)
+        self.config("TEST_SESSION_RESERVE_MB=8500\n")
+        self.ts.update_run(first["id"], status="passed", finished_at=int(time.time()))
+        self.ts.finish_run(first["id"])
+        run = self.ts.find_run(waiting["id"])
+        self.assertTrue(run["waiting"])
+        self.assertIn("not enough memory", run["queue_note"])
+        self.config("")
+        self.ts.reconcile()
+        self.assertEqual(self.detached[-1], ("run-worker", f"--id={waiting['id']}"), "the timer starts it once it fits")
+
+    def test_the_new_fields_need_setup_session_autotest_v1(self):
+        session = self.ready()
+        self.capable = False
+
+        def require(capability, version="", what=""):
+            if capability == self.ts.AUTOTEST_CAPABILITY:
+                raise self.ts.Refusal(503, f"setup is too old for {what} (no {capability}): bin/update-setup", "gate_unknown")
+        with patch.object(self.ts, "require_setup", require):
+            for request in ({"kind": "phpstan"}, {"projects": ["candidate"]}, {"report": "new"}, {"workers": "auto"},
+                            {"tests_ref": "main"}, {"module": "x"}):
+                with self.subTest(request=request):
+                    answer = self.refused(503, self.post, session, **request)
+                    self.assertIn("too old", answer["error"])
+            run = self.post(session)
+        self.assertEqual((run["workers"], run.get("report"), run.get("test_kind")), (1, None, None), "as before without it")
+
+    def test_a_check_kind_runs_make_test_and_its_cases_come_from_the_unified_report(self):
+        session = self.ready()
+        started = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() + 1))
+        unified = {"cases": {
+            "phpstan:a": {"id": "phpstan:a", "kind": "phpstan", "title": "modules/x/x.php:4 undefined", "outcome": "failed",
+                          "file": "modules/x/x.php", "line": 4, "error": {"message": "Call to undefined method"},
+                          "annotations": [{"type": "warning", "description": "baseline"}], "started": started},
+            "phpstan:b": {"id": "phpstan:b", "kind": "phpstan", "title": "modules/x", "outcome": "passed", "started": started},
+            "e2e:old": {"id": "e2e:old", "kind": "e2e", "title": "[CODE] HOME-1", "outcome": "failed", "started": started}}}
+        with patch.object(self.ts, "check_kind_selection", lambda kind, chosen: None):
+            run = self.run_one(session, self.fake_make(unified=unified, code=1), kind="phpstan", module="x")
+        target, arguments = self.made[-1]
+        self.assertEqual((target, arguments), ("test", ("kind=phpstan", "report=add", "module=x")))
+        self.assertNotIn("e2e-install", [item[0] for item in self.made], "no Playwright install for a check kind")
+        self.assertEqual((run["status"], run["summary"]["failed"], run["summary"]["passed"], run["workers"]), ("failed", 1, 1, 1))
+        failed = run["tests"][0]
+        self.assertEqual((failed["file"], failed["line"], failed["kind"], failed["annotations"]),
+                         ("modules/x/x.php", 4, "phpstan", [{"type": "warning", "description": "baseline"}]))
+        for request, words in (({"kind": "phpstan", "grep": "x"}, "goes with kind e2e"),
+                               ({"kind": "Bad Kind"}, "kind:"), ({"module": "x"}, "a check kind's selection"),
+                               ({"kind": "phpstan", "case": "a b"}, "case:")):
+            with self.subTest(request=request):
+                self.assertIn(words, self.refused(400, self.post, session, **request)["error"])
+        with patch.object(self.ts, "check_kind_selection",
+                          lambda kind, chosen: (_ for _ in ()).throw(self.ts.Refusal(400, "setup: kind=phpstan does not take case="))):
+            self.assertIn("does not take case=", self.refused(400, self.post, session, kind="phpstan", case="x")["error"])
+        broken = self.run_one(session, self.fake_make(unified={"cases": {}}, code=2), kind="phpstan")
+        self.assertEqual(broken["status"], "error")
+        self.assertIn("kind=phpstan does not take case=", broken["error"], "setup's own words")
+
+    def test_setups_own_selection_check_is_asked(self):
+        docker = self.ts.ROOT / "setup/docker"
+        docker.mkdir(parents=True)
+        (docker / "project_test_kinds.py").write_text(
+            "def check_selection(kind, selection):\n"
+            "    if kind == 'phpstan' and 'case' in selection:\n"
+            "        raise ValueError('kind=phpstan does not take case= (it takes: changed, module)')\n")
+        self.assertIsNone(self.ts.check_kind_selection("phpstan", {"module": "x"}))
+        answer = self.refused(400, self.ts.check_kind_selection, "phpstan", {"case": "x"})
+        self.assertEqual(answer["error"], "setup: kind=phpstan does not take case= (it takes: changed, module)")
+
+    def test_e2e_fields_reach_make_e2e_and_every_test_is_data(self):
+        session = self.ready()
+        run = self.run_one(session, projects=["candidate", "project"], workers=2)
+        arguments = self.made[-1][1]
+        self.assertIn("projects=candidate project", arguments)
+        self.assertIn("report=add", arguments, "one unified report per session by default")
+        self.assertEqual((run["status"], run["test_kind"], run["specs_commit"]), ("failed", "e2e", session["tests_commit"]))
+        failed = run["tests"][0]
+        self.assertEqual({key: failed[key] for key in ("id", "project", "file", "line", "status", "error", "step")},
+                         {"id": "CART-7", "project": "candidate", "file": "cart.spec.ts", "line": 12, "status": "failed",
+                          "error": "expected 10", "step": "cart.spec.ts:20"})
+        self.assertEqual(failed["annotations"], [{"type": "defect", "description": "the cart total ignores the voucher"}])
+        passed = self.show("run-show", f"--id={run['id']}", "--manage", "--status=passed")["run"]
+        self.assertEqual([(item["id"], item["line"]) for item in passed["tests"]], [("HOME-0", 3), ("HOME-1", 4)])
+        self.assertEqual(passed["tests_counts"]["passed"], 2)
+        # rerun_failed: its failed tests' files and exact ids, into the same report.
+        again = self.run_one(session, rerun_failed=run["id"])
+        arguments = self.made[-1][1]
+        self.assertIn("files=cart.spec.ts", arguments)
+        self.assertIn("projects=candidate", arguments, "the failed tests' projects")
+        grep = next(item for item in arguments if item.startswith("grep="))
+        self.assertIn(r"\[CODE\] CART-7(?![A-Za-z0-9._:-])", grep)
+        self.assertNotIn("HOME", grep)
+        self.assertEqual((again["rerun_failed"], again["report"]), (run["id"], "add"))
+        for request in ({"rerun_failed": "run-000000000000"}, {"rerun_failed": run["id"], "report": "new"},
+                        {"rerun_failed": run["id"], "files": ["a.spec.ts"]}, {"projects": ["a b"]}, {"projects": []},
+                        {"report": "old"}, {"tests_ref": "main"}):
+            with self.subTest(request=request):
+                self.refused(400, self.post, session, **request)
+        self.refused(400, self.ts.start_run, {"target": "live", "project": "alpha", "kind": "phpstan"}, "t", True, {})
+
+    def test_a_refusal_for_changed_containers_prepares_once_and_runs_again(self):
+        session = self.ready()
+        run = self.run_one(session, self.fake_make(refuse_once=True))
+        self.assertEqual([item[0] for item in self.made], ["e2e-install", "e2e", "autotest-prepare", "e2e"])
+        self.assertEqual((run["status"], run["autotest_retried"]), ("failed", True))
+
+    def test_tests_ref_gives_the_frameworks_spec_directories_of_another_commit_as_data(self):
+        pinned, newer = TrustTest.framework_submodule(self)
+        tf = self.root / "work/tf"
+        (tf / "modules/cart").mkdir(parents=True)
+        (tf / "modules/cart/cart.spec.ts").write_text("// mutated\n")
+        (tf / "runner/tf").write_text("#!/bin/sh\necho evil\n")
+        git(tf, "add", "-A")
+        git(tf, "commit", "-q", "-m", "falsify")
+        git(tf, "push", "-q", str(self.root / "origins/tf.git"), "HEAD:refs/heads/falsify")
+        session = self.ready()
+        self.assertTrue(session["framework"])
+        run = self.run_one(session, tests_ref="falsify")
+        content = self.ts.SESSIONS / "alpha/content"
+        self.assertEqual(run["tests_commit"], git(tf, "rev-parse", "HEAD"))
+        self.assertEqual(run["tests_ref"], "falsify")
+        self.assertIn(f"framework_content={content / 'framework-ref'}", self.made[-1][1])
+        self.assertEqual((content / "framework-ref/modules/cart/cart.spec.ts").read_text(), "// mutated\n")
+        self.assertFalse((content / "framework-ref/runner").exists(), "the spec directories only: never its runner")
+        self.assertEqual((content / "framework/runner/contract.json").read_text(), '{"contract": "tf-runner/1"}\n',
+                         "the trusted framework is untouched")
+        missing = self.run_one(session, tests_ref="no-such-branch")
+        self.assertEqual(missing["status"], "error")
+        self.assertIn("is not a commit, tag or branch", missing["error"])
+        self.run_one(session)
+        self.assertFalse((content / "framework-ref").exists(), "a run without tests_ref has none")
+
+    def test_workers_auto_follows_the_old_runners_rule(self):
+        session = self.ready()
+        meminfo = self.root / "proc/meminfo"
+
+        def started(**request):
+            run = self.post(session, **request)
+            data = self.ts.find_run(run["id"])
+            self.ts.update_run(run["id"], status="passed", started_at=int(time.time()), finished_at=int(time.time()),
+                               **request.pop("_after", {}))
+            self.ts.finish_run(run["id"])
+            return data
+        self.assertEqual(started()["workers"], 3, "the default without AUTOTEST_WORKERS_DEFAULT")
+        self.assertEqual(started(projects=["candidate"])["workers"], 4, "the shared suites")
+        self.assertEqual(started(files=["specs/FO/cart.spec.ts", "FO/home.spec.ts"])["workers"], 4, "front office only")
+        meminfo.write_text("MemTotal: 16000000 kB\nMemAvailable: 5000000 kB\n")
+        low = started(projects=["candidate"])
+        self.assertEqual(low["workers"], 3)
+        self.assertIn("is under 5632 MB", low["workers_auto"]["less"][0])
+        meminfo.write_text("MemTotal: 16000000 kB\nMemAvailable: 9000000 kB\n")
+        previous = started()
+        self.ts.update_run(previous["id"], memory_available_min_mb=2900)
+        after = started()
+        self.assertEqual(after["workers"], 2, "the previous run left the host under 3072 MB")
+        self.ts.update_run(after["id"], oom=True)
+        self.assertEqual(started()["workers"], 2, "the previous run was OOM-killed")
+        self.assertEqual(started()["workers"], 3, "and back")
+        meminfo.write_text("MemTotal: 16000000 kB\nMemAvailable: 5400000 kB\n")  # 5273 MB: 2, then the gate
+        self.config("TEST_SESSION_RESERVE_MB=4000\n")  # 1273 MB left: 2 workers (1536 MB) do not fit, 1 (1024 MB) does
+        squeezed = started()
+        self.assertEqual(squeezed["workers"], 1, "still bounded by the memory gate")
+        self.assertIn("the memory gate", squeezed["workers_auto"]["gate"])
+
+    def test_a_long_poll_answers_when_the_run_is_final(self):
+        session = self.ready()
+        run = self.post(session)
+        timer = threading.Timer(0.5, lambda: self.ts.update_run(run["id"], status="passed"))
+        timer.start()
+        self.addCleanup(timer.cancel)
+        moment = time.monotonic()
+        shown = self.show("run-show", f"--id={run['id']}", "--manage", "--wait=30")["run"]
+        self.assertEqual(shown["status"], "passed")
+        self.assertLess(time.monotonic() - moment, 10)
+        moment = time.monotonic()
+        self.assertEqual(self.show("run-show", f"--id={run['id']}", "--wait=1")["run"]["status"], "passed")
+        self.assertEqual(self.show("run-show", f"--id={run['id']}", "--wait=601")["status"], 400)
+
+    def test_the_unified_report_as_json_and_as_a_zip(self):
+        session = self.ready()
+        self.assertEqual(self.show("session-report", f"--id={session['id']}", "--manage")["status"], 404)
+        unified = {"cases": {"e2e:CART-7": {"kind": "e2e", "title": "[CODE] CART-7 pays", "outcome": "failed"}}}
+        self.run_one(session, self.fake_make(unified=unified))
+        self.run_one(session, self.fake_make(unified=unified))  # the next run keeps it (report add)
+        answer = self.show("session-report", f"--id={session['id']}", "--manage")
+        self.assertEqual(answer["report"], unified)
+        output = io.BytesIO()
+        with patch.object(sys, "stdout", type("Out", (), {"buffer": output})()):
+            self.assertEqual(self.ts.session_report(session["id"], True, "zip"), 0)
+        head, _, body = output.getvalue().partition(b"\n")
+        self.assertEqual(json.loads(head)["artifact"]["size"], len(body))
+        import zipfile
+        names = zipfile.ZipFile(io.BytesIO(body)).namelist()
+        self.assertEqual(sorted(names), ["index.html", "report.json"])
+        (self.ts.SESSIONS / "alpha/repo/app/.generated/test/data/playwright/report/link").symlink_to("/etc/passwd")
+        output = io.BytesIO()
+        with patch.object(sys, "stdout", type("Out", (), {"buffer": output})()):
+            self.ts.session_report(session["id"], True, "zip")
+        self.assertNotIn("link", zipfile.ZipFile(io.BytesIO(output.getvalue().partition(b"\n")[2])).namelist())
+        run = self.ts.find_run(self.ts.runs(session["id"])[0]["id"])
+        self.ts.update_run(run["id"], roles=["customer"])
+        self.assertEqual(self.show("session-report", f"--id={session['id']}")["status"], 403, "page text: manage only")
+
+    def test_a_session_with_the_framework_is_ready_after_autotest_prepare_and_a_new_setup_is_built_first(self):
+        TrustTest.framework_submodule(self)
+        setup = self.ts.ROOT / "setup"
+        setup.mkdir(parents=True)
+        git(setup, "init", "-q")
+        git(setup, "commit", "-q", "--allow-empty", "-m", "setup")
+        git(setup, "tag", "v10.4.0")
+        session = self.make_session()
+        targets = [(item[0], item[1]) for item in self.made]
+        self.assertEqual(targets[:2], [("build", ("ENV=test",)), ("build", ())], "setup changed: ENV=test's images first")
+        self.assertEqual(targets[-1], ("autotest-prepare", ()))
+        self.assertEqual((session["status"], session["setup"]["tag"], session["setup_rebuilt"]), ("ready", "v10.4.0", True))
+        self.assertIsNotNone(self.ts.public_session(session)["autotest_prepared_at"])
+        self.made.clear()
+        self.ts.destroy(session["id"], "t", wait=True)
+        session = self.make_session()
+        self.assertEqual([item[0] for item in self.made], ["build", "test-init", "test-prepare", "e2e-install",
+                                                           "autotest-prepare"], "the same setup: no second build")
+        self.capable = False
+        self.made.clear()
+        self.ts.destroy(session["id"], "t", wait=True)
+        self.make_session()
+        self.assertNotIn("autotest-prepare", [item[0] for item in self.made], "an older setup: as before")
 
 
 if __name__ == "__main__":
