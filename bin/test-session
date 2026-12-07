@@ -3998,6 +3998,14 @@ def message_of(error):
     return redact(ANSI.sub('', str((error or {}).get('message') or (error or {}).get('value') or '')))[:MESSAGE_LIMIT] or None
 
 
+def run_report(requested, results):
+    """The report= a run passes to setup: `add` (the default inside a session) becomes `new` while the session has no
+    unified report yet - setup refuses report=add with nothing to add to ("no report to add to")."""
+    if requested == 'add' and not (results / REPORT_DIRECTORY / 'report.json').is_file():
+        return 'new'
+    return requested
+
+
 def clear_results(path):
     """A session's results directory emptied for a run, except the unified run report (report/: kept across runs, the
     session's one report that report=add adds to)."""
@@ -4213,7 +4221,7 @@ def run_worker(identifier):
             # unified report; its result is that report's cases of the kind.
             step = 'check'
             advance(step)
-            arguments = [f'kind={data["test_kind"]}', f'report={data.get("report") or "add"}',
+            arguments = [f'kind={data["test_kind"]}', f'report={run_report(data.get("report") or "add", results)}',
                          *[f'{key}={value}' for key, value in sorted((data.get('selection') or {}).items())]]
             offset, started = log_size(log), time.time()
             code = make(log, app, 'test', *arguments, timeout=limits['TEST_RUN_TIMEOUT_MINUTES'] * 60, run=identifier,
@@ -4242,7 +4250,7 @@ def run_worker(identifier):
         if data.get('projects'):
             arguments.append('projects=' + ' '.join(data['projects']))
         if data.get('report'):
-            arguments.append(f'report={data["report"]}')
+            arguments.append(f'report={run_report(data["report"], results)}')
         if framework_place:
             arguments.append(f'framework_content={framework_place}')
         auth = directory / 'auth'

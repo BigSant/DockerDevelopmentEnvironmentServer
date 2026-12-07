@@ -2050,7 +2050,8 @@ with `503` "setup … is too old … bin/update-setup", and a run is as before).
 - *`projects`*: Playwright projects (`["candidate", "project", "project-alone"]`) → `make e2e projects="…"`; the kit runs
   the shared suites in `candidate`.
 - *`report`*: `add` (default) adds the run to the session's **one unified run report** (`tf report`, kept in its
-  results' `report/` from run to run: the latest result per case); `new` starts it again. `GET
+  results' `report/` from run to run: the latest result per case; the session's first run, with no report yet, starts
+  it as `new`, since setup refuses `add` with nothing to add to); `new` starts it again. `GET
   /test-sessions/{id}/report` gives its JSON, `…/report.zip` its directory (the HTML report).
 - *`rerun_failed`*: a run id of the same session → its `failed`, `timedOut` and `interrupted` tests run again: their
   spec files as `files` (none when more than 100) and a `grep` of their exact ids (`\[CODE\] <ID>`, not a longer id) or
