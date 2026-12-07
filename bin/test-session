@@ -4006,6 +4006,12 @@ def run_report(requested, results):
     return requested
 
 
+def check_report(requested, results):
+    """make test kind=…'s report argument, or None to leave it out: setup's make test takes only report=add, and makes
+    the session's unified report itself when none is asked for - so the first run (no report yet) and a `new` pass none."""
+    return 'add' if run_report(requested, results) == 'add' else None
+
+
 def clear_results(path):
     """A session's results directory emptied for a run, except the unified run report (report/: kept across runs, the
     session's one report that report=add adds to)."""
@@ -4221,7 +4227,8 @@ def run_worker(identifier):
             # unified report; its result is that report's cases of the kind.
             step = 'check'
             advance(step)
-            arguments = [f'kind={data["test_kind"]}', f'report={run_report(data.get("report") or "add", results)}',
+            report = check_report(data.get('report') or 'add', results)
+            arguments = [f'kind={data["test_kind"]}', *([f'report={report}'] if report else []),
                          *[f'{key}={value}' for key, value in sorted((data.get('selection') or {}).items())]]
             offset, started = log_size(log), time.time()
             code = make(log, app, 'test', *arguments, timeout=limits['TEST_RUN_TIMEOUT_MINUTES'] * 60, run=identifier,
@@ -5025,6 +5032,11 @@ def start_egress(data, log):
     networks = subprocess.run(['docker', 'network', 'ls', '-q', '--filter',
                                f'label=com.docker.compose.project={session_name(data)}-test'],
                               capture_output=True, text=True, timeout=60, env=child_environment()).stdout.split()
+    # Only the internal ones: the edge network (nginx-proxy's published side) is not the proxy's to join, and setup's
+    # stack check allows the proxy on exactly the project network and its own (a third network is refused).
+    networks = [network for network in networks if subprocess.run(
+        ['docker', 'network', 'inspect', '--format', '{{.Internal}}', network], capture_output=True, text=True,
+        timeout=60, env=child_environment()).stdout.strip() == 'true']
     if not networks:
         raise RuntimeError('the session has no network for its egress proxy')
     for network in networks:
