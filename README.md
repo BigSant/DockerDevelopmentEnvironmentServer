@@ -1619,7 +1619,8 @@ status – never the token. Past about 10 000 lines (1.5 MB) it keeps the newest
 sudo tail -n 20 /var/lib/setup-server-ui/api-access.log
 ```
 
-The API also runs test environments (below); everything else in it changes nothing.
+The API also runs test environments (below) and moves setup to a release (`POST /api/v1/setup/update`, below); everything
+else in it changes nothing.
 
 ### Test environments (sessions, runs, snapshots)
 
@@ -1627,7 +1628,7 @@ An agent gets an isolated ENV=test of a project on this server (a **session**), 
 or against the real STAGE/LIVE site (a **run**), and looks at a page without a browser of its own (a **snapshot**). The
 work is done by `bin/test-session`, which the UI runs as root through its sudo rule. As root it accepts only the public
 commands (`create`, `list`, `show`, `extend`, `destroy`, `run`, `snapshot`, `run-show`, `runs`, `artifact`, `cancel`,
-`cancel-key`, `reconcile`; a run's request only on stdin, at most 2 MiB), reads the storage states only root may read,
+`cancel-key`, `session-report`, `reconcile`; a run's request only on stdin, at most 2 MiB), reads the storage states only root may read,
 and runs itself again as the `setup` account; on a systemd host every command runs in a transient scope of the slice
 `setup_server_tests.slice` with `MemoryMax=TEST_WORKER_MEMORY_MB` (1536), no swap and at most 1024 tasks, which its
 background workers stay in; root makes the scope and `setpriv --init-groups` drops to `setup` inside it (its own groups,
@@ -1882,12 +1883,18 @@ only as a word of Playwright's grep text. The caller's `grep` (a JavaScript regu
 characters, its parentheses balanced) is ANDed in, `grep_invert` ORed into the exclusions and `files` (spec paths,
 `FILE[:LINE]`, at most 100) passed as filters: they only narrow. `test` runs in a ready session (its specs rebuilt from
 `tests_commit` before every run, then the patch); `stage`/`live` from `$WORK/test-external/<project>/` (the trusted
-commit; its dependency install kept between runs; `env_ref` only a trusted ref). One run at a time per session, and per
-project for stage/live (`409 run_active`).
+commit; its dependency install kept between runs; `env_ref` only a trusted ref). One run at a time per session: a
+session's next runs **wait in its queue** (below); one at a time per project for stage/live (`409 run_active`).
 - **Everything of a run through the API** (what a runner reads; the pages show the same). `GET /runs/{id}` carries a
-  page of the tests that did not pass – every one is kept (`tests.json` beside the run), failures first:
-  `?status=failed,timedOut,interrupted,flaky,skipped` (default all but `skipped`), `?offset=&limit=` (default 100, at
-  most 1000), with `tests_total` (of that filter) and `tests_counts` (per status) – and of its artifacts
+  page of its tests – every one is kept (`tests.json` beside the run, the passed ones too), failures first:
+  `?status=failed,timedOut,interrupted,flaky,skipped,passed` (default the ones that did not pass, not `skipped`),
+  `?offset=&limit=` (default 100, at most 1000), with `tests_total` (of that filter) and `tests_counts` (per status).
+  Each test is data: `id` (the `[CODE] <ID>` of its title, null without one), `project`, `file`, `line` (its spec's),
+  `title`, `status`, `error`, `step` (the failed step, else the error's `file:line`), `annotations` (`[{type,
+  description}]` – `defect`, `question`, `environment`, `config-dependent`, `data-conditional`, `warning`, … as the
+  test recorded them) and `artifacts` (the names of its traces, screenshots and videos; only of a test that did not
+  pass). `?wait=<seconds>` (at most 600) is a long poll: the answer comes when the run is final or the time is up (a
+  reverse proxy in front of the UI needs a read timeout above that, e.g. nginx `proxy_read_timeout 660s`) – and of its artifacts
   (`?artifacts_offset=&artifacts_limit=`, default 200; `?test_id=` for one test's; each artifact names its `test_id`,
   each test its artifacts), with `artifacts_total`. `GET /runs/{id}/log?offset=&limit=` ("manage", as the log on the
   page): a page of bytes (default 64 KiB, at most 1 MiB) cut to whole lines, terminal codes removed, credentials
@@ -1920,7 +1927,7 @@ project for stage/live (`409 run_active`).
   not resolve in the run's container (`EAI_AGAIN`).
 - **Workers.** A run says how many Playwright workers it wants: `workers` (1–8) in `POST /runs` and the *Run the suite*
   form; without it the project's `AUTOTEST_WORKERS_DEFAULT` in `env/common.env` at the trusted commit, else 1 (it lives
-  in git, like the specs). The run's container gets `AUTOTEST_WORKERS=<n>` as its own environment (setup 5.12.0+, `make
+  in git, like the specs) – a session's run with setup's `session-autotest-v1` gets `"auto"` instead of 1 (below). The run's container gets `AUTOTEST_WORKERS=<n>` as its own environment (setup 5.12.0+, `make
   e2e run_env=`; never in an env file) and a memory limit of `TEST_RUN_MEMORY_MB` + (n−1) × `TEST_RUN_WORKER_MEMORY_MB`
   (512), checked on the session's host when the run starts: `409 memory` ("a run of 8 workers (4608 MB)") instead of an
   OOM later. A session's own gate counts one worker. `workers` and `memory_mb` are in the run (API, list, page).
@@ -1996,6 +2003,57 @@ project for stage/live (`409 run_active`).
   whatever the outcome. Finished runs are kept `TEST_RUN_KEEP_DAYS` (7) and within `TEST_RUNS_TOTAL_MB` (2048), and at
   least 24 h after they finished whatever the budget; a run outlives its session (its record and artifacts stay).
 
+**A session's queue.** A `POST /runs` to a session whose run is still going is no longer refused: it answers `202`
+with the run `queued` (`queued: true`, `position`: 1 is next) and the run starts by itself, in order, once the one
+before it has ended (its worker starts the next; the timer looks every minute too). Its gates (memory, disk) and its
+workers are decided when it starts, not when it was asked for: a run waiting for room stays first with `queue_note`
+saying why. A run first in line that does not fit is still refused at once (`409 memory`, nothing created), as before.
+`POST /runs/{id}/cancel` and `POST /runs/cancel` take a waiting run out of the queue (`cancelled`, `executed: false`);
+`DELETE` of the session, its expiry or a teardown cancel the whole queue. `GET /runs?session=` and the session's
+`runs` list the waiting ones with their position. Runs against stage/live and snapshots have no queue (`409
+run_active`).
+
+**Runs of the shared test framework** (setup 10.4.0+, `session-autotest-v1`; without it every field below is refused
+with `503` "setup … is too old … bin/update-setup", and a run is as before). What a test host's own runner script did
+(prepare, retry, choose workers, keep one report, rerun what failed) is the API's, so an agent needs nothing but it:
+- *The session.* A project with the shared test framework (`app/tests/test-framework`, its runner contract) gets
+  `make autotest-prepare` after `make test-prepare` and `make e2e-install` (the framework's facts for `tf resolve`, fresh
+  accounts, the warm-up – inside the session's network, `TEST_HOST_ROUTE=off`); the session is `ready` only after it
+  (`autotest_prepared_at`). A run that setup refuses with "containers changed since make autotest-prepare" runs `make
+  autotest-prepare` once and the suite again (`autotest_retried: true`).
+- *`kind`*: `e2e` (default: `make e2e` as before, with the fields below) or a check kind – `phpstan`, `psalm-taint`,
+  `php-compat`, `smarty`, `deps-audit`, `exposed-files`, `leaks`, `unit-ts` (code only) or `phpunit`, `migrations`,
+  `integrity` (ENV=test) – which runs `make test kind=<kind> report=add` with its selection `area`, `module`, `asana`,
+  `changed`, `suite`, `case`. setup's own check (its `check_selection`) is asked when the run is: a selection argument
+  the kind does not take is a `400` with setup's words. A check kind takes no `grep`, `files`, `patch`, `projects`,
+  `workers`; its `tests` are its cases of the unified report written during the run, its status from `make test`'s exit
+  (0 passed, 1 failed, else `error` with setup's or the framework's last words).
+- *`projects`*: Playwright projects (`["candidate", "project", "project-alone"]`) → `make e2e projects="…"`; the kit runs
+  the shared suites in `candidate`.
+- *`report`*: `add` (default) adds the run to the session's **one unified run report** (`tf report`, kept in its
+  results' `report/` from run to run: the latest result per case); `new` starts it again. `GET
+  /test-sessions/{id}/report` gives its JSON, `…/report.zip` its directory (the HTML report).
+- *`rerun_failed`*: a run id of the same session → its `failed`, `timedOut` and `interrupted` tests run again: their
+  spec files as `files` (none when more than 100) and a `grep` of their exact ids (`\[CODE\] <ID>`, not a longer id) or
+  titles, their projects unless `projects` is given; `report` is `add`. A run without such tests is a `400`.
+- *`tests_ref`*: a branch, tag or commit of the test framework's repository (any, trusted or not). This program fetches it
+  from the framework's remote into the session's own copy of the framework (never the build root's) and writes its spec
+  directories (`modules/`, `core/`, `theme/`, `mocks/`) as regular files to `content/framework-ref`; setup mounts them
+  read-only over the trusted framework's (`make e2e framework_content=<dir>`), while the runner, the kit and `tf` stay the
+  trusted commit's. The run records `tests_ref` and `tests_commit` (that framework commit; the project's own specs'
+  commit is `specs_commit`). A ref that is none is the run's `error`.
+- *`workers: "auto"`* (the default of a session run without `AUTOTEST_WORKERS_DEFAULT`): 3; 4 for the shared suites
+  (`projects` only `candidate`) or front-office project specs only (every `files` entry under `FO/` or `specs/FO/`); one
+  less when MemAvailable of the session's host is under 5632 MB or the session's previous run was OOM-killed or left that
+  host under 3072 MB (`memory_available_min_mb`, its lowest MemAvailable while it ran); then as many as the memory gate
+  allows, at least 1. `workers_auto` says how it chose (`base`, `less`, `available_mb`, `gate`).
+
+**Moving setup** (`POST /setup/update {"tag": "vX.Y.Z"}`, the section *Update*: manage) runs `bin/update-setup` as the
+Update page does (one action at a time: `409 job_running`); `GET /setup/update/{job}` and `GET /overview` show the
+version. The next session create on each host (this one, a remote test target) runs `make build ENV=test` before its
+`make build` when setup's commit differs from the one the last session there was built with (`setup_rebuilt: true`;
+`$WORK/test-sessions/.setup-built.json`), so ENV=test's images of the new fingerprint exist before `make test-prepare`.
+
 **A snapshot** (synchronous, up to `TEST_SNAPSHOT_TIMEOUT`, 240 s): one GET navigation to `path` (one leading `/`, never
 `//`) in a fresh browser context confined as above; then the page's ARIA snapshot, its DOM without scripts, styles,
 comments, `style`/`on…` attributes and SVG contents (at most 200 000 characters, `dom_truncated`), a full-page screenshot
@@ -2006,7 +2064,8 @@ image directly (nothing is cloned or installed; `503 gate_unknown` when this hos
 above) tears expired and oversized sessions down itself, retries failed teardowns, fails a session whose creating
 process died, finishes cancels, ends runs whose process died, cancels runs past their timeout, removes run containers
 without an active run and the Compose projects under the sessions' directory that no live session owns (a live
-session's `-test` and `-local` projects are its own), and deletes old runs and tombstones.
+session's `-test` and `-local` projects are its own), starts the first run of a session's queue when there is room, and
+deletes old runs and tombstones.
 
 **Endpoints** (`/api/v1`; JSON bodies, `Content-Type: application/json`, at most 2 MiB; `/api/v1/openapi.json` has the
 schemas):
@@ -2023,19 +2082,24 @@ schemas):
 | `POST /snapshots` | testenv: manage | the same of a real site; body `{"project", "environment": "stage"\|"live", "path"}` |
 | `GET /media-sets[?project=NAME]` | testenv: view | `{"media_sets": [MediaSet…]}`: `set`, `kind` (`data_set`: made from LIVE; `environment`: named after a server environment and made from it - the one `TEST_DB_DEFAULT` names and those with a DB backup), `from` (the environment it is made from), `from_label` (`LIVE`, `STAGE`, …), `status` (`missing`, `ready`, `refreshing`, `failed`), `created_at`, `age_s`, `bytes`, `files`, `data_set` (false: the named paths alone), `images`, `categories`, `manufacturers`, `languages`, `paths`, `refresh {status, started_at, finished_at, by, error}` |
 | `POST /media-sets/refresh` | testenv: manage | `202 {"media_set": MediaSet, "started": true}` (`false`: one is running); body `{"project", "set": "dev"}` (a data set's, from LIVE) or `{"project", "set": "stage"}` (an environment's, from it; setup 7.1.0+ `media-set-v2`, else `503`) |
-| `GET /runs[?session=ID]` | testenv: view | `{"runs": [Run…]}` (newest 200; summaries: no `tests`, `artifacts`, `snapshot`, `errors`) |
-| `POST /runs` | testenv: manage | `202 {"run": Run, "created": true}`; `200 … "created": false` for a known `client_run_id` |
+| `GET /test-sessions/{id}/report` | testenv: view (manage after a run with roles) | `{"session", "report"}`: the session's unified run report (tf report's `report.json`: every case of every run and check kind with `outcome`, `annotations`, `kind`); `404` until a run wrote one |
+| `GET /test-sessions/{id}/report.zip` | testenv: view (manage after a run with roles) | the report's directory (its HTML report) as a zip; regular files only, at most 512 MiB |
+| `GET /runs[?session=ID]` | testenv: view | `{"runs": [Run…]}` (newest 200, the ones waiting in a queue too; summaries: no `tests`, `artifacts`, `snapshot`, `errors`) |
+| `POST /runs` | testenv: manage | `202 {"run": Run, "created": true}` (a session's run while another runs there: `status: "queued"`, `queued: true`, `position`); `200 … "created": false` for a known `client_run_id` |
 | `POST /runs/cancel` | testenv: manage | `200 {"cancelled": true, "run": Run\|null}`; body `{"project", "client_run_id"}`; idempotent |
-| `GET /runs/{id}` | testenv: view | `{"run": Run}` |
+| `GET /runs/{id}[?wait=S]` | testenv: view | `{"run": Run}`; `?wait=` (≤ 600 s) answers once the run is final or the time is up (a long poll) |
 | `POST /runs/{id}/cancel` | testenv: manage | `200 {"run": Run}` (no body): `cancelled` (or `cancelling` while the stop completes); a finished run unchanged |
 | `GET /runs/{id}/artifacts/{name}` | testenv: view (manage with roles) | the file |
+| `POST /setup/update` | update: manage | `202 {"job", "setup"}`: `bin/update-setup <tag>` in the background (body `{"tag": "vX.Y.Z"}`; without it the newest of setup's MAJOR version), as the Update page's form; `409 job_running` while another action runs |
+| `GET /setup/update/{job}` | update: view | `{"job": {id, running, exit, started_at, finished_at, ui}, "setup": {describe, commit, tag}}` |
 
 **What the API guarantees** (the runner relies on these):
 - A Session always has `id`, `project`, `status`, `db` (as given), `env_ref` (as given, else the deploy branch),
   `shop_ref` (as given, or null), `env_commit` and `tests_commit` (40 hex), `created_at`, `expires_at`,
   `max_expires_at`; once ready `url`. Statuses: `creating` → `ready`, then `destroying` → `destroyed` | `expired`, or
   `failed`. Final: `destroyed`, `expired`, `failed`.
-- A Run always has `id`, `kind`, `status`, `target`, `project`, `created_at`; `env_commit` (40 hex). Statuses: `queued`,
+- A Run always has `id`, `kind`, `status`, `target`, `project`, `created_at`; `env_commit` (40 hex). Statuses: `queued`
+  (with `queued: true` and `position` while it waits in its session's queue),
   `running`, `cancelling` (not final); `passed`, `failed`, `error`, `cancelled`, `done` (a snapshot) (final). **Every
   final run carries `executed`**: `true` when tests ran and were reported (some may have failed; also an `error`
   after a global timeout), or for a `cancelled` run when its suite had been started (some tests may have run, so a
@@ -2043,8 +2107,9 @@ schemas):
   list.
 - `POST /runs` takes `target` (`test`|`stage`|`live`), `project` (or `session` for `test`), `session`, `grep`,
   `grep_invert`, `files`, `patch` (test), `deploy_check`, `stage_write_safe` (stage, "manage"), `client_run_id`,
-  `env_ref` (stage/live: a trusted ref only; test: refused, it belongs to the session), `storage_states`; it answers
-  `{run, created}`.
+  `env_ref` (stage/live: a trusted ref only; test: refused, it belongs to the session), `storage_states`, `workers`; for
+  `test` with setup's `session-autotest-v1` also `kind`, `area`, `module`, `asana`, `changed`, `suite`, `case`,
+  `projects`, `report`, `rerun_failed`, `tests_ref` (below); it answers `{run, created}`.
 - **Nothing was created** when the answer is `400`, `401`, `403`, `404`, `405`, `409`, `413`, or `503` with `reason`
   (`gate_unknown`, `cleanup_pending`); a retry of the same request is then safe. `429` (too many wrong logins) also
   creates nothing. A `503` **without** `reason` (the helper failed or timed out) or a lost connection leaves it open:
@@ -2059,14 +2124,19 @@ Session fields beyond those: `step`, `error` (credentials redacted), `env_branch
 `client_run_id`, `ready_at`, `ended_at`, `created_by`, `active_run`, `domain` (from `make test-init` on, so a session
 that failed after it says it too), `reachable`, `shop_ref_used` (the ref the shop code came from: `shop_ref`, else, in
 one repository, the deploy branch, with a code repository of its own that repository's current branch in the build
-root – its `HEAD` as `git symbolic-ref` reads it, the commit when detached; never assumed). Run fields beyond those:
+root – its `HEAD` as `git symbolic-ref` reads it, the commit when detached; never assumed), `framework`,
+`autotest_prepared_at`, `setup` (`commit`, `tag` it was created with), `setup_rebuilt`. Run fields beyond those:
 `step`, `session`/`environment`, `url`, `tests_commit`, `shop_commit`, `cancelled_by`, `grep`/`grep_invert` (what
 Playwright got), `files`, `deploy_check`, `stage_write_safe`, `patch_sha256`, `patch_files`, `client_run_id`, `roles`,
-`created_by`, `started_at`, `finished_at`, and when done `summary` `{passed, failed, flaky, skipped, duration_s}`,
-`tests` (each that did not pass: `test_id`, `file`, `title`, `status`, `attempts`, `error`, `step`, `artifacts`,
-`project`), `artifacts` (`name`, `size`, `content_type`, `test_id`), `snapshot`.
+`created_by`, `started_at`, `finished_at`, `workers`, `memory_mb`, and when done `summary` `{passed, failed, flaky,
+skipped, duration_s}`, `tests` (each: `test_id`, `id`, `file`, `line`, `title`, `status`, `attempts`, `error`, `step`,
+`annotations`, `artifacts`, `project`; a check kind's also `kind`), `artifacts` (`name`, `size`, `content_type`,
+`test_id`), `snapshot`, `memory_available_min_mb`; a session run with setup's `session-autotest-v1` also `test_kind`,
+`selection`, `projects`, `report`, `rerun_failed`, `tests_ref`, `tests_source`, `specs_commit`, `workers_auto`,
+`queued`/`position`/`queue_note` while it waits, `autotest_retried`.
 
-Refusals are `{"error", "status", "reason"?, "capacity"?}`: `409` reasons `memory`, `disk`, `run_active`,
+Refusals are `{"error", "status", "reason"?, "capacity"?}`: `409` reasons `memory`, `disk`, `run_active` (stage/live, a
+snapshot), `job_running` (POST /setup/update),
 `deploy_locked` carry `"capacity": true` (no room now, retry later); `session_exists`, `session_not_ready`,
 `session_ended`, `storage_state_missing`, `storage_state_expired`, `cancelled`, `client_run_id_conflict`,
 `tombstones_full` do not; `400 content_too_large` (a branch's specs or shop code over the limits).

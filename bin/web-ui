@@ -5758,8 +5758,13 @@ class Page:
     def testenv_selection(self, run):
         shown = [f'{int(run["workers"])} worker{"s" if int(run["workers"]) > 1 else ""}'
                  + (f' · {int(run["memory_mb"])} MB' if isinstance(run.get('memory_mb'), int) else '')] \
-            if isinstance(run.get('workers'), int) else []
-        for key, label in (('grep', 'grep'), ('grep_invert', 'skip'), ('files', 'files')):
+            if isinstance(run.get('workers'), int) else ['workers auto'] if run.get('workers') == 'auto' else []
+        if run.get('queued'):
+            shown.append(f'queued: position {int(run.get("position") or 0)}')
+        if run.get('test_kind') and run['test_kind'] != 'e2e':
+            shown.append(f'kind: <code>{e(run["test_kind"])}</code>')
+        for key, label in (('grep', 'grep'), ('grep_invert', 'skip'), ('files', 'files'), ('projects', 'projects'),
+                           ('tests_ref', 'tests_ref'), ('rerun_failed', 'rerun of')):
             given = run.get(key)
             if given:
                 shown.append(f'{label}: <code>{e(" ".join(given) if isinstance(given, list) else given)}</code>')
@@ -6925,10 +6930,12 @@ def api_answer(path, query, kind, name, permissions):
                      'permissions': {key: level for key, level in permissions.items() if level},
                      'endpoints': [{'path': API_PREFIX + route, 'method': 'GET', 'needs': f'{key}: view' if key else None,
                                     'allowed': key is None or can(key), 'description': text} for route, key, text in API_ROUTES] +
-                                  [{'path': API_PREFIX + route, 'method': method, 'needs': f'testenv: {level}',
-                                    'allowed': PERMISSION_LEVELS.index(permissions.get('testenv', '')) >= PERMISSION_LEVELS.index(level),
+                                  [{'path': API_PREFIX + route, 'method': method,
+                                    'needs': f'{ROUTE_SECTIONS.get(route, "testenv")}: {level}',
+                                    'allowed': PERMISSION_LEVELS.index(permissions.get(ROUTE_SECTIONS.get(route, 'testenv'), ''))
+                                    >= PERMISSION_LEVELS.index(level),
                                     'description': text} for method, route, level, text, _ in TESTENV_ROUTES],
-                     'notes': 'Read-only, except the test environments (testenv: manage). Timestamps are ISO 8601 UTC, ages in seconds; "ui" fields are paths of the web UI. '
+                     'notes': 'Read-only, except the test environments (testenv: manage) and POST /setup/update (update: manage). Timestamps are ISO 8601 UTC, ages in seconds; "ui" fields are paths of the web UI. '
                               'state: ok, bad (problems lists why) or idle (not deployed from here). ?fresh=1 reads again now '
                               '(the status is cached for a few seconds, Bitbucket for a minute).'}
     if route == '/openapi.json':
@@ -6985,8 +6992,19 @@ TESTENV_ROUTES = (
                                           'untrusted env_ref gives only its tests/playwright and config/playwright. 409 with '
                                           'reason memory, disk or deploy_locked (capacity: retry later), session_exists or '
                                           'cancelled (no capacity). The same client_run_id again: 200 with the session it '
-                                          'made ("created": false).', (200, 202, 400, 404, 409, 413, 500, 503)),
-    ('GET', '/test-sessions/{session}', 'view', 'One session and its runs.', (200, 400, 404, 503)),
+                                          'made ("created": false). With setup session-autotest-v1 a project with the shared '
+                                          'test framework is ready only after make autotest-prepare; after a change of setup '
+                                          'the create builds its images first (make build ENV=test).',
+     (200, 202, 400, 404, 409, 413, 500, 503)),
+    ('GET', '/test-sessions/{session}', 'view', 'One session and its runs (queued ones with their position).',
+     (200, 400, 404, 503)),
+    ('GET', '/test-sessions/{session}/report', 'view', 'The session\'s unified run report (tf report; setup '
+                                                       'session-autotest-v1): every case its runs with report add/new and its '
+                                                       'check kinds wrote, with outcome, annotations and kind → {session, '
+                                                       'report}. 404 until a run wrote it; of a session where a run used '
+                                                       'storage states only with "manage".', (200, 400, 403, 404, 503)),
+    ('GET', '/test-sessions/{session}/report.zip', 'view', 'The same report\'s directory (its HTML report) as a zip.',
+     (200, 400, 403, 404, 413, 503)),
     ('GET', '/test-sessions/{session}/log', 'manage', 'A session\'s log (what its create did step by step: clone, build, '
                                                       'test-init, test-prepare with the data set, the media set and the '
                                                       'after-load scripts\' output, e2e-install; why it failed; its '
@@ -6997,7 +7015,8 @@ TESTENV_ROUTES = (
      (200, 400, 403, 404, 503)),
     ('POST', '/test-sessions/{session}/extend', 'manage', 'Extend a session: {minutes?} (default 120), never past 6 h from '
                                                           'its creation.', (200, 400, 404, 409, 413, 500, 503)),
-    ('DELETE', '/test-sessions/{session}', 'manage', 'Destroy a session (its run is cancelled): 202, status destroying.',
+    ('DELETE', '/test-sessions/{session}', 'manage', 'Destroy a session (its run is cancelled, its queue too): 202, status '
+                                                     'destroying.',
      (202, 400, 404, 500, 503)),
     ('POST', '/test-sessions/{session}/snapshot', 'manage', 'A page of the session as an agent needs it: {path, role?: '
                                                             '"guest"} → its ARIA snapshot, trimmed DOM and a screenshot artifact. '
@@ -7020,7 +7039,8 @@ TESTENV_ROUTES = (
                                               'media-set-v2): {project, set?} (default dev) → 202 {media_set, started} '
                                               '(started false: a refresh is already running; poll GET /media-sets).',
      (200, 202, 400, 403, 404, 413, 503)),
-    ('GET', '/runs', 'view', 'The newest runs (?session=<id> for one session\'s).', (200, 400, 503)),
+    ('GET', '/runs', 'view', 'The newest runs (?session=<id> for one session\'s), the ones waiting in a session\'s queue '
+                             'too (status queued, queued: true, position).', (200, 400, 503)),
     ('POST', '/runs', 'manage', 'Start a Playwright run (tag rule: test runs every test; stage runs @stage and @live, '
                                 '@stage-write only with stage_write_safe; live runs @live, never @stage-write; '
                                 'deploy_check also requires @deploy; grep, grep_invert and files only narrow; error names '
@@ -7028,32 +7048,55 @@ TESTENV_ROUTES = (
                                 'grep_invert?, files?, workers? (1–8; default: AUTOTEST_WORKERS_DEFAULT of env/common.env at the '
                                 'trusted commit, else 1; the run\'s memory follows), patch? (test only), deploy_check?, '
                                 'stage_write_safe?, client_run_id?, '
-                                'env_ref? (stage/live: a trusted commit only), storage_states?} → 202 {run, created} (200 with '
-                                'the existing run for a client_run_id given again; 409 reason cancelled when that '
-                                'client_run_id was cancelled first).', (200, 202, 400, 403, 404, 409, 413, 500, 503)),
+                                'env_ref? (stage/live: a trusted commit only), storage_states?; test with setup '
+                                'session-autotest-v1 (else 503, setup too old): kind? (e2e, default; or a check kind: make '
+                                'test kind=<kind> with area?, module?, asana?, changed?, suite?, case?; setup\'s refusal of '
+                                'one a kind does not take is a 400), projects? (Playwright projects), report? (add, default: '
+                                'the session\'s one unified report; new), rerun_failed? (a run id of the session: its failed, '
+                                'timed-out and interrupted tests), tests_ref? (a test-framework branch, tag or commit: its '
+                                'spec directories as data), workers? also "auto" (the default without '
+                                'AUTOTEST_WORKERS_DEFAULT)} → 202 {run, created}: a session\'s run while another runs '
+                                'there waits in its queue (status queued, position) and starts in order. 200 with the '
+                                'existing run for a client_run_id given again; 409 reason cancelled when that '
+                                'client_run_id was cancelled first.', (200, 202, 400, 403, 404, 409, 413, 500, 503)),
     ('POST', '/runs/cancel', 'manage', 'Cancel by {project, client_run_id}, also before the run exists: OPS keeps the key '
                                        'cancelled for 48 h and refuses a later POST /runs (or POST /test-sessions) with it '
-                                       '(409, reason cancelled). → 200 {cancelled: true, run: {…}|null}; idempotent. 409 '
-                                       'tombstones_full only for a key that names no work yet.',
+                                       '(409, reason cancelled); a run waiting in a queue leaves it. → 200 {cancelled: true, '
+                                       'run: {…}|null}; idempotent. 409 tombstones_full only for a key that names no work yet.',
      (200, 400, 404, 409, 413, 503)),
     ('GET', '/runs/{run}', 'view', 'A run: status, summary {passed, failed, flaky, skipped, duration_s}, executed, errors, '
-                                   'progress, resources, and a page of the tests that did not pass – ?status= (failed, timedOut, '
-                                   'interrupted, flaky, skipped, comma-separated; default all but skipped), failures first, '
+                                   'progress, resources, and a page of its tests (each: id – the [CODE] <ID> of its title –, '
+                                   'project, file, line, title, status, error, step, annotations [{type, description}], '
+                                   'artifacts) – ?status= (failed, timedOut, interrupted, flaky, skipped, passed, '
+                                   'comma-separated; default the ones that did not pass, not skipped), failures first, '
                                    '?offset= &limit= (default 100, at most 1000): tests, tests_total, tests_counts – and of its '
                                    'artifacts (?artifacts_offset= &artifacts_limit=, default 200; ?test_id= for one test\'s): '
-                                   'artifacts, artifacts_total.', (200, 400, 404, 503)),
+                                   'artifacts, artifacts_total. ?wait=<seconds> (at most 600): a long poll, answered when '
+                                   'the run is final or the time is up.', (200, 400, 404, 503)),
     ('GET', '/runs/{run}/log', 'manage', 'A run\'s log, a page of bytes: ?offset= (default 0) &limit= (default 65536, at most '
                                           '1048576), cut to whole lines, terminal codes removed, credentials redacted → {log, '
                                           'offset, next_offset, size, eof}. Follow a running run with offset=next_offset.',
      (200, 400, 404, 503)),
-    ('POST', '/runs/{run}/cancel', 'manage', 'Stop a run: 200 {run} with status cancelled, or cancelling while its '
+    ('POST', '/runs/{run}/cancel', 'manage', 'Stop a run (one waiting in its session\'s queue leaves it): 200 {run} with '
+                                             'status cancelled, or cancelling while its '
                                              'processes and containers are not confirmed gone (the timer finishes it). '
                                              'Idempotent: a final or cancelling run is returned as it is, 200; never 409. '
                                              'No body.', (200, 400, 404, 503)),
     ('GET', '/runs/{run}/artifacts/{name}', 'view', 'One artifact of a run (trace, screenshot, video, error context); of a run '
                                                     'with storage states (roles) only with "manage".', (200, 400, 403, 404, 503)),
+    ('POST', '/setup/update', 'manage', 'Move this host\'s setup to a release: {tag?} (vX.Y.Z; default the newest of its MAJOR '
+                                        'version) → 202 {job} (bin/update-setup in the background, as Update does; GET '
+                                        '/setup/update/{job} or /overview for the version). The next session create builds '
+                                        'that setup\'s images first (make build ENV=test). 409 while another action runs. '
+                                        'Needs the section Update.', (202, 400, 409, 500, 503)),
+    ('GET', '/setup/update/{job}', 'view', 'An update of setup started through the API: {job: {id, running, exit, '
+                                           'finished_at}, setup}. Needs the section Update.', (200, 400, 404)),
 )
-TESTENV_PLACES = {'{session}': TESTENV_SESSION, '{run}': TESTENV_RUN, '{name}': TESTENV_ARTIFACT}
+# The section a test-environment API route needs (TESTENV_ROUTES' level of it); every other one: Test environments.
+ROUTE_SECTIONS = {'/setup/update': 'update', '/setup/update/{job}': 'update'}
+TESTENV_JOB = r'\d{8}T\d{6}Z-[0-9a-f]{6}'
+TESTENV_PLACES = {'{session}': TESTENV_SESSION, '{run}': TESTENV_RUN, '{name}': TESTENV_ARTIFACT, '{job}': TESTENV_JOB}
+TESTENV_WAIT_MAX = 600  # GET /runs/{id}?wait=: seconds at most (bin/test-session's WAIT_MAX)
 ARTIFACT_TYPES = {'.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webm': 'video/webm',
                   '.zip': 'application/zip', '.json': 'application/json', '.txt': 'text/plain; charset=utf-8',
                   '.md': 'text/markdown; charset=utf-8', '.html': 'application/octet-stream'}
@@ -7129,7 +7172,7 @@ def testenv_intent(method, route, places, body):
     """The audit line of a change before it is made (what is asked; never a patch or a storage state)."""
     body = body if isinstance(body, dict) else {}
     keys = ('project', 'db', 'set', 'env_ref', 'shop_ref', 'target', 'environment', 'session', 'client_run_id', 'path',
-            'minutes')
+            'minutes', 'kind', 'rerun_failed', 'tests_ref', 'report', 'tag')
     # A page path without its query string (it may carry a token); nothing else free-form is logged.
     shown = ' '.join(f'{key}={(str(body[key]).split("?")[0] if key == "path" else str(body[key]))[:100]}' for key in keys
                      if isinstance(body.get(key), (str, int)) and not isinstance(body.get(key), bool))
@@ -7177,7 +7220,14 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
                 if text:
                     given.append((f'--{key}', text))
             return (*test_session_helper(['run-log', ('--id', run), *(given or [('--offset', '0')]), '--manage']), None)
-        return (*test_session_helper(['run-show', ('--id', run), *level, *run_page_options(query)]), None)
+        if route in ('/test-sessions/{session}/report', '/test-sessions/{session}/report.zip'):
+            return (*test_session_helper(['session-report', ('--id', session), ('--format', 'json'), *level]), None)
+        wait = query.get('wait', [''])[0]
+        if wait and (not wait.isdigit() or len(wait) > 4 or int(wait) > TESTENV_WAIT_MAX):
+            return 400, {'error': f'wait: 0–{TESTENV_WAIT_MAX} seconds', 'status': 400}, None
+        given = [('--wait', wait)] if wait else []
+        return (*test_session_helper(['run-show', ('--id', run), *level, *run_page_options(query), *given],
+                                     timeout=TESTENV_TIMEOUT + (int(wait) if wait else 0)), None)
     if route == '/runs/{run}/cancel':
         status, data = test_session_helper(['cancel', ('--id', run), ('--by', caller)])
         return status, data, f'cancel id={run} result={(data.get("run") or {}).get("status", "-")} status={status}'
@@ -7249,6 +7299,58 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
     return 404, {'error': 'no such endpoint', 'status': 404}, None
 
 
+SETUP_TAG = re.compile(r'v[0-9]+\.[0-9]+\.[0-9]+')
+
+
+def setup_update_request(route, places, body, caller, client):
+    """(HTTP status, JSON, audit text or None) of POST /setup/update (bin/update-setup as a job, as the Update page's
+    form runs it) and GET /setup/update/{job}."""
+    if route == '/setup/update/{job}':
+        directory = JOBS / places['{job}']
+        try:
+            meta, result, running = job_state(directory)
+        except (OSError, ValueError, KeyError):
+            return 404, {'error': f'there is no job {places["{job}"]}', 'status': 404}, None
+        if meta.get('action') != 'update-setup':
+            return 404, {'error': f'job {places["{job}"]} is no update of setup', 'status': 404}, None
+        return 200, {'job': {'id': directory.name, 'running': running, 'exit': (result or {}).get('exit'),
+                             'started_at': iso(meta.get('started')), 'finished_at': iso((result or {}).get('finished')),
+                             'ui': f'/job/{directory.name}'}, 'setup': setup_state(read=not running)}, None
+    body = body if isinstance(body, dict) else {}
+    tag = body.get('tag')
+    if tag is not None and (not isinstance(tag, str) or not SETUP_TAG.fullmatch(tag)):
+        return 400, {'error': 'tag: a setup release tag vX.Y.Z (or none: the newest of its MAJOR version)', 'status': 400}, None
+    plan = plan_update_setup({'setup_tag': tag} if tag else {}, None)
+    try:
+        jobs(strict=True)
+    except OSError as error:
+        return 500, {'error': f'the jobs in {JOBS} cannot be read ({error.strerror}): nothing was run', 'status': 500}, None
+    busy = running_job()
+    if busy:
+        return 409, {'error': f'another action is still running (job {busy}); try again when it has finished',
+                     'status': 409, 'reason': 'job_running', 'capacity': True, 'job': busy}, None
+    identifier = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + secrets.token_hex(3)
+    try:
+        record(caller, client, 'run', f'job={identifier} {plan.action}: {shlex.join(plan.run)}')
+    except OSError as error:
+        return 500, {'error': f'the action log cannot be written ({error.strerror}): nothing was run', 'status': 500}, None
+    start_job(plan, identifier, caller, client)
+    return 202, {'job': {'id': identifier, 'running': True, 'ui': f'/job/{identifier}'}, 'setup': setup_state()}, \
+        f'setup-update tag={tag or "newest"} job={identifier} status=202'
+
+
+def setup_state(read=False):
+    """setup's version as the Overview shows it ({describe, commit, tag}; read: the status read now, if older than its
+    cache), or None when it is not known."""
+    stored = status() if read else CACHE.peek('status')
+    data = stored[0] if isinstance(stored, tuple) else None
+    if not isinstance(data, dict):
+        return None
+    versions = data.get('versions') or {}
+    git = versions.get('setup_git') or {}
+    return {'describe': versions.get('setup'), 'commit': git.get('commit'), 'tag': git.get('tag')}
+
+
 TESTENV_SCHEMAS = {
     'Error': {'type': 'object', 'required': ['error', 'status'], 'properties': {
         'error': {'type': 'string', 'description': 'what went wrong, in words'},
@@ -7258,7 +7360,7 @@ TESTENV_SCHEMAS = {
                                               'storage_state_expired', 'gate_unknown', 'cancelled', 'cleanup_pending',
                                               'content_too_large', 'client_run_id_conflict', 'tombstones_full',
                                               'host_unconfigured', 'project_unconfigured', 'no_test_target',
-                                              'storage_state_unsupported', 'egress_invalid', 'fetch_failed'],
+                                              'storage_state_unsupported', 'egress_invalid', 'fetch_failed', 'job_running'],
                    'description': 'a 409/503 the client can act on'},
         'capacity': {'type': 'boolean', 'description': 'true: no room now (memory, disk, run_active, deploy_locked); retry '
                                                        'later. Absent otherwise: retrying the same request does not help.'},
@@ -7284,12 +7386,19 @@ TESTENV_SCHEMAS = {
         'host_problem': {'type': ['string', 'null'], 'description': 'set while its remote test host cannot be reached'},
         'egress': {'type': ['array', 'null'], 'items': {'type': 'string'},
                    'description': 'outbound host:port its browser reaches through AUTOTEST_EGRESS_PROXY (null: none)'},
-        'egress_source': {'type': ['object', 'null'], 'description': 'path and commit of the egress-allow.txt it came from'}}},
+        'egress_source': {'type': ['object', 'null'], 'description': 'path and commit of the egress-allow.txt it came from'},
+        'framework': {'type': ['boolean', 'null'], 'description': 'the project has the shared test framework'},
+        'autotest_prepared_at': {'type': ['string', 'null'], 'format': 'date-time',
+                                 'description': 'when make autotest-prepare made it ready (setup session-autotest-v1)'},
+        'setup': {'type': ['object', 'null'], 'description': 'the setup it was created with: commit, tag'},
+        'setup_rebuilt': {'type': ['boolean', 'null'], 'description': 'its create ran make build ENV=test first: setup had '
+                                                                      'changed since the last session on its host'}}},
     'Run': {'type': 'object', 'required': ['id', 'kind', 'status', 'target', 'project'], 'properties': {
         'id': {'type': 'string', 'pattern': f'^{TESTENV_RUN}$'}, 'kind': {'type': 'string', 'enum': ['run', 'snapshot']},
         'status': {'type': 'string', 'enum': ['queued', 'running', 'cancelling', 'passed', 'failed', 'error', 'cancelled', 'done',
                                               'timed_out'],
-                   'description': 'final: passed, failed, error, cancelled, timed_out (TEST_RUN_TIMEOUT_MINUTES; its results are '
+                   'description': 'queued with queued: true and position: waiting in its session\'s queue. '
+                                  'final: passed, failed, error, cancelled, timed_out (TEST_RUN_TIMEOUT_MINUTES; its results are '
                                   'of the tests that had run, as a cancelled run\'s), done (a snapshot); not final: queued, running, '
                                   'cancelling (a cancel is stopping its processes and container; the run keeps its slot)'},
         'executed': {'type': 'boolean', 'description': 'present on every final run: true when tests ran (they were '
@@ -7300,25 +7409,74 @@ TESTENV_SCHEMAS = {
                                                 'description': 'Playwright\'s own errors (no test found, a config or TypeScript error)'},
         'summary': {'type': 'object', 'properties': {key: {'type': 'number'} for key in
                                                      ('passed', 'failed', 'flaky', 'skipped', 'duration_s')}},
-        'tests': {'type': 'array', 'items': {'type': 'object'}}, 'artifacts': {'type': 'array', 'items': {'type': 'object'}},
+        'tests': {'type': 'array', 'items': {'$ref': '#/components/schemas/Test'}},
+        'artifacts': {'type': 'array', 'items': {'type': 'object'}},
         'client_run_id': {'type': 'string'}, 'env_commit': {'type': 'string', 'pattern': '^[0-9a-f]{40}$'},
         'tests_commit': {'type': 'string', 'pattern': '^[0-9a-f]{40}$'}, 'shop_commit': {'type': 'string', 'pattern': '^[0-9a-f]{40}$'},
         'roles': {'type': 'array', 'items': {'type': 'string'}}, 'snapshot': {'type': 'object'},
         'host': {'type': 'string', 'description': 'where it ran: local, or its session\'s remote test host'},
-        'workers': {'type': 'integer', 'description': 'Playwright workers (AUTOTEST_WORKERS)'},
+        'workers': {'type': ['integer', 'string'], 'description': 'Playwright workers (AUTOTEST_WORKERS); "auto" while it '
+                                                                   'waits, decided when it starts (workers_auto says how)'},
+        'workers_auto': {'type': ['object', 'null'], 'description': 'how workers "auto" chose: base, base_for, less (why one '
+                                                                    'less), available_mb, chosen, gate, workers'},
+        'queued': {'type': 'boolean', 'description': 'waiting in its session\'s queue'},
+        'position': {'type': 'integer', 'description': 'its place in the session\'s queue (1: next)'},
+        'queue_note': {'type': 'string', 'description': 'why the first run of the queue has not started (its gates)'},
+        'test_kind': {'type': 'string', 'description': 'e2e or the check kind (make test kind=<kind>)'},
+        'selection': {'type': ['object', 'null'], 'description': 'a check kind\'s area, module, asana, changed, suite, case'},
+        'projects': {'type': 'array', 'items': {'type': 'string'}, 'description': 'Playwright projects'},
+        'report': {'type': 'string', 'enum': ['add', 'new'], 'description': 'how it wrote the session\'s unified report'},
+        'rerun_failed': {'type': 'string', 'description': 'the run whose failed tests it runs again'},
+        'tests_ref': {'type': 'string', 'description': 'the test-framework ref its spec directories came from; tests_commit '
+                                                       'is then that commit'},
+        'specs_commit': {'type': 'string', 'description': 'where the project\'s own specs came from (its session\'s tests_commit)'},
+        'memory_available_min_mb': {'type': ['integer', 'null'], 'description': 'the lowest MemAvailable of its host while it ran'},
+        'autotest_retried': {'type': 'boolean', 'description': 'make e2e was refused (containers changed since make '
+                                                               'autotest-prepare): prepared once more and run again'},
         'memory_mb': {'type': 'integer', 'description': 'its Playwright container\'s memory limit'},
         'egress': {'type': 'object', 'description': 'what its session\'s egress proxy allowed and refused during it'},
         'progress': {'type': 'object', 'description': 'from Playwright\'s list reporter in its log, while it runs and after: '
                                                       'phases [{total, workers, done, passed, failed, skipped, flaky, finished, '
                                                       'eta_s, running}], total, done, failed, eta_s, last and failures '
                                                       '[{status, title, at (its byte offset in the log), phase}], final'}}},
+    'Test': {'type': 'object', 'required': ['test_id', 'title', 'status'], 'properties': {
+        'test_id': {'type': 'string', 'description': 'file › title: the artifacts\' test_id'},
+        'id': {'type': ['string', 'null'], 'description': 'the [CODE] <ID> of its title'},
+        'project': {'type': ['string', 'null']}, 'file': {'type': ['string', 'null']}, 'line': {'type': ['integer', 'null']},
+        'title': {'type': 'string'},
+        'status': {'type': 'string', 'enum': ['failed', 'timedOut', 'interrupted', 'flaky', 'skipped', 'passed']},
+        'attempts': {'type': 'integer'}, 'error': {'type': ['string', 'null']}, 'step': {'type': ['string', 'null']},
+        'annotations': {'type': 'array', 'items': {'type': 'object', 'properties': {
+            'type': {'type': 'string', 'description': 'defect, question, environment, config-dependent, data-conditional, '
+                                                      'warning, …'},
+            'description': {'type': ['string', 'null']}}}},
+        'artifacts': {'type': 'array', 'items': {'type': 'string'}, 'description': 'its artifacts\' names'},
+        'kind': {'type': ['string', 'null'], 'description': 'a check kind\'s case: its kind'}}},
+    'RunRequest': {'type': 'object', 'required': ['target'], 'properties': {
+        'target': {'type': 'string', 'enum': ['test', 'stage', 'live']}, 'project': {'type': 'string'},
+        'session': {'type': 'string', 'pattern': f'^{TESTENV_SESSION}$'}, 'grep': {'type': 'string', 'maxLength': 1000},
+        'grep_invert': {'type': 'string', 'maxLength': 1000},
+        'files': {'type': 'array', 'items': {'type': 'string'}, 'maxItems': 100},
+        'workers': {'oneOf': [{'type': 'integer', 'minimum': 1, 'maximum': 8}, {'const': 'auto'}]},
+        'patch': {'type': 'string'}, 'deploy_check': {'type': 'boolean'}, 'stage_write_safe': {'type': 'boolean'},
+        'client_run_id': {'type': 'string', 'pattern': '^[A-Za-z0-9._:-]{1,100}$'}, 'env_ref': {'type': 'string'},
+        'storage_states': {'type': 'object', 'additionalProperties': {'type': 'string'}},
+        'kind': {'type': 'string', 'description': 'e2e (default) or a check kind: phpstan, psalm-taint, php-compat, smarty, '
+                                                  'deps-audit, exposed-files, leaks, unit-ts, phpunit, migrations, integrity'},
+        **{name: {'type': 'string', 'description': 'a check kind\'s selection (setup refuses one the kind does not take)'}
+           for name in ('area', 'module', 'asana', 'changed', 'suite', 'case')},
+        'projects': {'type': 'array', 'items': {'type': 'string'}, 'maxItems': 10},
+        'report': {'type': 'string', 'enum': ['add', 'new']},
+        'rerun_failed': {'type': 'string', 'pattern': '^run-[0-9a-f]{12}$'},
+        'tests_ref': {'type': 'string', 'description': 'a test-framework branch, tag or commit'}}},
 }
 
 
 def testenv_openapi():
     """The OpenAPI paths of TESTENV_ROUTES."""
     error = {'description': 'error', 'content': {'application/json': {'schema': {'$ref': '#/components/schemas/Error'}}}}
-    places = {'{session}': ('session', TESTENV_SESSION), '{run}': ('run', TESTENV_RUN), '{name}': ('name', TESTENV_ARTIFACT)}
+    places = {'{session}': ('session', TESTENV_SESSION), '{run}': ('run', TESTENV_RUN), '{name}': ('name', TESTENV_ARTIFACT),
+              '{job}': ('job', TESTENV_JOB)}
     envelopes = {'/test-sessions': {'sessions': {'type': 'array', 'items': {'$ref': '#/components/schemas/Session'}}},
                  '/runs': {'runs': {'type': 'array', 'items': {'$ref': '#/components/schemas/Run'}}}}
     paths = {}
@@ -7331,11 +7489,26 @@ def testenv_openapi():
         if route == '/runs/{run}' and method == 'GET':
             parameters += [{'name': name, 'in': 'query', 'required': False, 'schema': {'type': 'string', 'pattern': f'^{pattern.pattern}$'}}
                            for name, pattern in RUN_PAGE_OPTIONS.items()]
+            parameters.append({'name': 'wait', 'in': 'query', 'required': False,
+                               'description': 'a long poll: answer when the run is final or after this many seconds',
+                               'schema': {'type': 'integer', 'minimum': 0, 'maximum': TESTENV_WAIT_MAX}})
         if route == '/runs/{run}/log':
             parameters += [{'name': name, 'in': 'query', 'required': False, 'schema': {'type': 'integer', 'minimum': 0}}
                            for name in ('offset', 'limit')]
         if '{name}' in route:
             ok = {'application/octet-stream': {'schema': {'type': 'string', 'format': 'binary'}}}
+        elif route.endswith('/report.zip'):
+            ok = {'application/zip': {'schema': {'type': 'string', 'format': 'binary'}}}
+        elif route.endswith('/report'):
+            ok = {'application/json': {'schema': {'type': 'object', 'required': ['session', 'report'], 'properties': {
+                'session': {'type': 'string'}, 'report': {'type': 'object', 'description': 'tf report\'s report.json: '
+                                                                                         'cases {id: {title, kind, outcome, '
+                                                                                         'annotations, file, line, error, '
+                                                                                         'project, started}}'}}}}}
+        elif route.startswith('/setup/'):
+            ok = {'application/json': {'schema': {'type': 'object', 'required': ['job'], 'properties': {
+                'job': {'type': 'object', 'description': 'id, running, exit, started_at, finished_at, ui'},
+                'setup': {'type': ['object', 'null'], 'description': 'describe, commit, tag (as /overview shows it)'}}}}}
         elif route == '/runs/{run}/log':
             ok = {'application/json': {'schema': {'type': 'object', 'required': ['log', 'offset', 'next_offset', 'size', 'eof'],
                                                   'properties': {'log': {'type': 'string'}, 'offset': {'type': 'integer'},
@@ -7362,11 +7535,13 @@ def testenv_openapi():
         responses['403'] = error  # every route: the token's groups may not give the section
         operation = {'summary': text, 'operationId': method.lower() + ''.join(
             part.title() for part in re.split(r'[^a-z]+', route) if part),
-            'description': f'Needs the permission "{level}" of the section Test environments.', 'parameters': parameters,
+            'description': f'Needs the permission "{level}" of the section {SECTION_TITLES[ROUTE_SECTIONS.get(route, "testenv")]}.',
+            'parameters': parameters,
             'responses': dict(sorted(responses.items()))}
         if method == 'POST' and route != '/runs/{run}/cancel':
-            operation['requestBody'] = {'required': route != '/test-sessions/{session}/extend',
-                                        'content': {'application/json': {'schema': {'type': 'object'}}}}
+            schema = {'$ref': '#/components/schemas/RunRequest'} if route == '/runs' else {'type': 'object'}
+            operation['requestBody'] = {'required': route not in ('/test-sessions/{session}/extend', '/setup/update'),
+                                        'content': {'application/json': {'schema': schema}}}
         paths.setdefault(API_PREFIX + route, {})[method.lower()] = operation
     return paths
 
@@ -7568,10 +7743,11 @@ def handler(accounts):
                 return
             kind, name = found
             permissions = accounts.permissions(name, 'tokens' if kind == 'token' else 'users')
-            if PERMISSION_LEVELS.index(permissions.get('testenv', '')) < PERMISSION_LEVELS.index(level):
+            section = ROUTE_SECTIONS.get(route, 'testenv')
+            if PERMISSION_LEVELS.index(permissions.get(section, '')) < PERMISSION_LEVELS.index(level):
                 self.api_logged(kind, name, 403)
-                return self.json_reply(403, {'error': f'the section "Test environments" needs the permission "{level}"; groups '
-                                                      'give it (Users)', 'status': 403})
+                return self.json_reply(403, {'error': f'the section "{SECTION_TITLES[section]}" needs the permission "{level}"; '
+                                                      'groups give it (Users)', 'status': 403})
             body = None
             if method in ('POST', 'DELETE'):
                 length = self.headers.get('Content-Length', '0') or '0'
@@ -7590,10 +7766,16 @@ def handler(accounts):
             if route == '/runs/{run}/artifacts/{name}':
                 manage = PERMISSION_LEVELS.index(permissions.get('testenv', '')) >= PERMISSION_LEVELS.index('manage')
                 return self.api_artifact(kind, name, places['{run}'], places['{name}'], manage)
+            if route == '/test-sessions/{session}/report.zip':
+                manage = PERMISSION_LEVELS.index(permissions.get('testenv', '')) >= PERMISSION_LEVELS.index('manage')
+                argv = ['sudo', '-n', str(LIBRARY / 'bin/test-session'), 'session-report', f'--id={places["{session}"]}',
+                        '--format=zip', *(['--manage'] if manage else [])]
+                return self.api_stream(kind, name, argv, f'{places["{session}"]}-report.zip')
             caller = f'{kind}:{name}'
+            audit_kind = 'setup' if section == 'update' else 'testenv'
             if method != 'GET':
                 try:
-                    record(caller, self.caller(), 'testenv', testenv_intent(method, route, places, body))
+                    record(caller, self.caller(), audit_kind, testenv_intent(method, route, places, body))
                 except OSError as error:
                     # Stopping work frees resources (a full disk is when it matters most): a destroy and a cancel go on
                     # without their first audit line, everything else is refused before anything is done.
@@ -7603,10 +7785,13 @@ def handler(accounts):
                                                               'was done', 'status': 500})
                     log(f'ui-actions.log: {error.strerror}; {method} {route} goes on without its audit line')
             manage = PERMISSION_LEVELS.index(permissions.get('testenv', '')) >= PERMISSION_LEVELS.index('manage')
-            code, data, audit = testenv_request(method, route, places, query, body, caller, manage)
+            if section == 'update':
+                code, data, audit = setup_update_request(route, places, body, caller, self.caller())
+            else:
+                code, data, audit = testenv_request(method, route, places, query, body, caller, manage)
             if audit:
                 try:
-                    record(caller, self.caller(), 'testenv', audit)
+                    record(caller, self.caller(), audit_kind, audit)
                 except OSError as error:
                     log(f'ui-actions.log: {error}')
             self.api_logged(kind, name, code)
@@ -7629,6 +7814,11 @@ def handler(accounts):
                 return self.json_reply(code, data if code != 404 or 'error' in data else
                                        {'error': f'run {run} has no artifact {artifact}', 'status': 404})
             argv = ['sudo', '-n', str(LIBRARY / 'bin/test-session'), 'artifact', f'--id={run}', f'--name={artifact}']
+            return self.api_stream(kind, name, argv, artifact)
+
+        def api_stream(self, kind, name, argv, artifact):
+            """A file streamed from bin/test-session (an artifact, a session's report.zip): its first line says the size it
+            opened (or the error), so the status is sent only once the file is open."""
             try:
                 process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                            env=child_environment())

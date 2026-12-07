@@ -2490,7 +2490,13 @@ class WebUiTest(Worker):
         status, _, body = self.api_call("/api/v1/runs/run-0123456789ab?artifacts_offset=80", reader)
         self.assertEqual((body["run"]["artifacts_total"], len(body["run"]["artifacts"])), (85, 5))
         status, _, body = self.api_call("/api/v1/runs/run-0123456789ab?status=passed", reader)
-        self.assertEqual(status, 400)
+        self.assertEqual((status, body["run"]["tests_status"]), (200, ["passed"]), "the passed ones are data too")
+        self.assertEqual(self.api_call("/api/v1/runs/run-0123456789ab?status=bogus", reader)[0], 400)
+        self.assertEqual(self.api_call("/api/v1/runs/run-0123456789ab?wait=601", reader)[0], 400)
+        moment = time.monotonic()
+        status, _, body = self.api_call("/api/v1/runs/run-0123456789ab?wait=30", reader)
+        self.assertEqual(status, 200)
+        self.assertLess(time.monotonic() - moment, 10, "a final run answers a long poll at once")
         self.assertEqual(self.api_call("/api/v1/runs/run-0123456789ab/log", reader)[0], 403, "the log needs manage")
         status, _, body = self.api_call("/api/v1/runs/run-0123456789ab/log?offset=0&limit=8", runner)
         self.assertEqual((status, body["log"], body["next_offset"], body["eof"]), (200, "start\n", 6, False))
@@ -2666,6 +2672,38 @@ class WebUiTest(Worker):
         for tag in ("master", "v2.7", "v2.7.0; rm -rf /"):
             with self.subTest(tag=tag):
                 self.assertEqual(self.preview("update-setup", setup_tag=tag)[0], 400)
+
+    def test_an_agent_moves_setup_to_a_release_through_the_api_with_update_manage(self):
+        command = f"-n {self.library}/bin/update-setup"
+        reader, _ = self.new_token("reader", [self.agents_group(testenv="manage", update="view")])
+        index = self.api_call("/api/v1/", reader)[2]
+        entry = next(item for item in index["endpoints"] if item["path"] == "/api/v1/setup/update" and item["method"] == "POST")
+        self.assertEqual((entry["needs"], entry["allowed"]), ("update: manage", False))
+        status, _, answer = self.json_call("POST", "/api/v1/setup/update", reader, {"tag": "v10.4.0"})
+        self.assertEqual((status, answer["error"][:28]), (403, 'the section "Update" needs t'), answer)
+        form = {"csrf": self.csrf(), "group": "", "title": "Updaters", "level:update": "manage"}
+        self.assertEqual(self.request("POST", "/groups/save", form)[0], 303)
+        updater, _ = self.new_token("updater", ["updaters"])
+        for tag in ("master", "v10.4", 7):
+            with self.subTest(tag=tag):
+                self.assertEqual(self.json_call("POST", "/api/v1/setup/update", updater, {"tag": tag})[0], 400)
+        (self.stubs / "sleep").write_text("2\n")
+        status, _, answer = self.json_call("POST", "/api/v1/setup/update", updater, {"tag": "v10.4.0"})
+        self.assertEqual(status, 202, answer)
+        job = answer["job"]["id"]
+        status, _, busy = self.json_call("POST", "/api/v1/setup/update", updater, {})
+        self.assertEqual((status, busy["reason"], busy["job"]), (409, "job_running", job), "one action at a time")
+        for _ in range(100):
+            shown = self.api_call(f"/api/v1/setup/update/{job}", updater)[2]
+            if not shown["job"]["running"]:
+                break
+            time.sleep(0.1)
+        self.assertEqual((shown["job"]["running"], shown["job"]["exit"]), (False, 0), shown)
+        self.assertIn(f"{command} v10.4.0", self.sudo_calls("update-setup"), "bin/update-setup <tag>, as the Update page runs it")
+        self.assertEqual(self.api_call("/api/v1/setup/update/20260101T000000Z-abcdef", updater)[0], 404)
+        log = self.log.read_text()
+        self.assertIn("setup POST /setup/update tag=v10.4.0 (asked)", log)
+        self.assertRegex(log, rf"setup setup-update tag=v10.4.0 job={job} status=202")
 
     def test_setup_server_updates_to_the_newest_master_with_one_button(self):
         self.library.mkdir(exist_ok=True)
