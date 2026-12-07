@@ -3343,7 +3343,9 @@ class AutotestRunsTest(Base):
         git(setup, "tag", "v10.4.0")
         session = self.make_session()
         targets = [(item[0], item[1]) for item in self.made]
-        self.assertEqual(targets[:2], [("build", ("ENV=test",)), ("build", ())], "setup changed: ENV=test's images first")
+        self.assertEqual(targets[:2], [("build", ()), ("test-init", ())],
+                         "setup changed: the session's own build makes the new images (env/test.env has no database "
+                         "password before test-init, so no separate make build ENV=test)")
         self.assertEqual(targets[-1], ("autotest-prepare", ()))
         self.assertEqual((session["status"], session["setup"]["tag"], session["setup_rebuilt"]), ("ready", "v10.4.0", True))
         self.assertIsNotNone(self.ts.public_session(session)["autotest_prepared_at"])

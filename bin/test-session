@@ -1335,7 +1335,7 @@ SETUP_BUILT = '.setup-built.json'  # below SESSIONS: {host: the setup commit a s
 
 def setup_changed(host):
     """The setup version when it differs from the one this host's (or the remote test host's) last session was built
-    with, else None: the next session create runs make build ENV=test first (images of the new fingerprint)."""
+    with, else None: the next session create says so and its make build makes the images of the new fingerprint."""
     current = setup_version()
     built = (read_json(SESSIONS / SETUP_BUILT) or {}).get(host or 'local')
     return current if current['commit'] and current['commit'] != built else None
@@ -2502,19 +2502,18 @@ def create_worker(identifier):
         advance('build')
         if HOST.get('ssh'):
             sync_setup(log)
-        # A setup changed since this host's last session (POST /setup/update, bin/update-setup): ENV=test's images of
-        # its fingerprint first, as a developer does after switching setup (else test-prepare stops on a missing image).
+        # A setup changed since this host's last session (POST /setup/update, bin/update-setup): the session's make build
+        # below builds the images of its fingerprint (test-prepare would stop on a missing one). A separate
+        # `make build ENV=test` cannot run here: env/test.env has no DATABASE_ROOT_PASSWORD before make test-init.
         changed = setup_changed(data.get('host')) if setup_has(AUTOTEST_CAPABILITY) else None
         if changed:
             say(log, f'setup is {changed["tag"] or changed["commit"][:12]} since the last session on this host: '
-                     'make build ENV=test first')
-            advance('setup-build', setup_rebuilt=True)
-            if make(log, app, 'build', 'ENV=test'):
-                raise RuntimeError('make build ENV=test failed after the setup changed (see the session log)')
-            setup_built(data.get('host'), changed)
-            advance('build')
+                     'its images are built now')
+            advance('build', setup_rebuilt=True)
         if make(log, app, 'build'):
             raise RuntimeError('make build failed (see the session log)')
+        if changed:
+            setup_built(data.get('host'), changed)
         step = 'specs'
         origin = git(env_repo(root), 'config', '--get', 'remote.origin.url', check=False)
         tests, source = data['env_commit'], None
