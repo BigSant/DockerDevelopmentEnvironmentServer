@@ -282,6 +282,16 @@ and change nothing. Run them with `--check` first.
      The shared `target.env` is never removed this way, and the command refuses when there is no shared `target.env` (the environment
      would have no target – register another with `--target ENV=…` first), when the environment has no file of its own, or when it is
      a symlink. `--check` shows the file with its `DEPLOY_*` values and the shared target that takes over; the UI's project page offers it too.
+   - **The deploy branch moves** with `sudo bin/add-project [--check] --deploy-branch BRANCH --name NAME` (or `… BRANCH NAME`;
+     no URLs, not with `--target`/`--remove-target`/`--shared-key`/`--monorepo`): the environment clone's `origin/HEAD`
+     (`app/`, or the build directory itself for a monorepo) becomes `refs/remotes/origin/BRANCH`. That is the branch the UI's
+     deploy forms default to, the one test sessions trust (a session's `env_ref` defaults to it) and the `branch` the
+     project page and `GET /api/v1/projects/NAME` show; the clone gets it once (`git clone`) and nothing moves it later, so a
+     project whose working branch changed keeps testing the old one until this is run. As the `setup` account it fetches
+     that branch from `origin`, then runs `git remote set-head origin BRANCH`; `--check` asks `origin` (`git ls-remote`) and
+     says what would move. It refuses (code 65) a branch `origin` does not have (listing those it has), `origin/BRANCH` or
+     `refs/…` (give the name as `origin` has it), and (code 75) while a deploy of the project holds its
+     `.generated/release/<env>/deploy.lock` (read from `/proc/locks`, never taken). The API: `POST /api/v1/projects/NAME/branch`.
 
    **GitHub project:**
 
@@ -867,6 +877,10 @@ bin/update --server-ref v0.2.0 --setup-ref v2.0.0           # updates, checks, r
   it cannot ask for the sudo password, so its calls are then `sudo -n`. If the owner is not allowed sudo without a password,
   `bin/update` refuses right away (code 77, nothing changed) – update in a terminal. The clone must also be able to
   fetch (`git fetch`) without a passphrase. During the update the UI restarts into the new copy, and the action continues.
+- **From the API** (*update: manage*): `POST /api/v1/server/update {"ref": "origin/master"}` (the default) runs the same
+  `bin/update --server-ref` and `POST /api/v1/setup/update {"ref": …}` `bin/update --setup-ref`, each after its `--check`
+  (refused: `409`/`400` with its words, nothing run); `202` with the job, `GET …/update/{job}` until `running` is false
+  (see "API for agents"). The restart in the middle is expected: retry a `502`/`503`/`504` or a refused connection.
 - **Ref** – a tag (preferred), an `origin` branch (`master` or `origin/master`) or a commit id. Server OPS may also be off a tag
   (there are no tags yet). setup off a `vX.Y.Z` tag is fine **for stage only**: for a prod release setup must be on a
   release tag – the preview shows this as a note.
@@ -1029,6 +1043,10 @@ sudo bin/update-setup v2.6.0           # or to the given release tag
 - **The deploy also does this by itself:** when the deployed commit's `SETUP_MIN_VERSION` is newer than the server's setup, setup 2.7.0+
   `pipeline-deploy` switches setup to the newest release of the same MAJOR and restarts the step.
 - A full update (Server OPS and setup together, with the health check) – `bin/update`, below.
+- **Off a tag.** When merged setup changes have no release tag yet (its CI, which tags them, is offline), setup goes to
+  the branch or commit itself with `bin/update --setup-ref origin/master` (or a commit id) – the UI's "A specific version or
+  ref", or `POST /api/v1/setup/update {"ref": "origin/master"}`. Overview and *Update* then say setup is off a tag; for a
+  prod release go back to a tag ("Update to the newest") once there is one.
 
 ### Manual recovery
 
@@ -1246,7 +1264,7 @@ user's name; the browser's pop-up dialog is gone.
   Metrics, Users), "none", "view" (the section is shown) or "manage" (its actions as well: preview and run; Instructions,
   Logs and Metrics are only shown). An action is allowed if the user manages at least one section that contains its form
   (e.g. "Backup now" – Overview, Projects, Files or Actions; starting, stopping, restarting a runner – Overview or
-  Runners; adding a project, its targets and its backup policy – Projects; removing a project – Projects or Overview). Where the user can only view, there are no buttons, and a direct POST gets `403`.
+  Runners; adding a project, its targets, its deploy branch and its backup policy – Projects; removing a project – Projects or Overview). Where the user can only view, there are no buttons, and a direct POST gets `403`.
 - **A user** belongs to one or more groups; their permission for a section is the highest of them. They can (optionally) be linked
   to a person in *Access* (an SSH key and tools): this is only a link, signing in does not depend on the key. A disabled
   user cannot sign in, their sessions end immediately; a new password ends their other sessions.
@@ -1393,6 +1411,7 @@ with an error, there is no "Run"). One action runs at a time; its page refreshes
 | Add a project (*Projects*) | `sudo -n L/add-project [--shared-key] [--monorepo] --target … [NAME] URL [CODE_URL]` (the target is required for a new project) |
 | Change the target, add an environment (project page) | `sudo -n L/add-project [--monorepo] --target ENV=TARGET NAME URL [CODE_URL]` – the project's own URLs, as the status reads them from its clones; the clones are kept |
 | Remove an environment's own target (project page) | `sudo -n L/add-project --remove-target ENV --name NAME` |
+| Deploy branch (API: `POST /api/v1/projects/NAME/branch`) | `sudo -n L/add-project --deploy-branch BRANCH --name NAME` |
 | Remove project (on the project page) | `sudo -n L/remove-project [--with-backups] NAME` |
 | Install runner (*Runners*) | `sudo -n L/install-runner --provider bitbucket\|github [--name …] [--instance N] [--tarball URL\|FILE [--sha256 …]]`; the dialog text – via stdin |
 | Remove runner (*Runners*) | `sudo -n L/install-runner --provider github --remove --scope …` (the GitHub "Remove" command – via stdin, not shown) or `--remove` (Bitbucket) |
@@ -1619,8 +1638,8 @@ status – never the token. Past about 10 000 lines (1.5 MB) it keeps the newest
 sudo tail -n 20 /var/lib/setup-server-ui/api-access.log
 ```
 
-The API also runs test environments (below) and moves setup to a release (`POST /api/v1/setup/update`, below); everything
-else in it changes nothing.
+The API also runs test environments (below) and the four server actions an agent needs for them, so a whole test cycle
+runs without SSH (below: "The server's own actions"); everything else in it changes nothing.
 
 ### Test environments (sessions, runs, snapshots)
 
@@ -2049,8 +2068,9 @@ with `503` "setup … is too old … bin/update-setup", and a run is as before).
   allows, at least 1. `workers_auto` says how it chose (`base`, `less`, `available_mb`, `gate`).
 
 **Moving setup** (`POST /setup/update {"tag": "vX.Y.Z"}`, the section *Update*: manage) runs `bin/update-setup` as the
-Update page does (one action at a time: `409 job_running`); `GET /setup/update/{job}` and `GET /overview` show the
-version. The next session create on each host (this one, a remote test target) runs `make build ENV=test` before its
+Update page does (one action at a time: `409 job_running`); `{"ref": "origin/master"}` (or a commit id) instead moves it
+off a tag with `bin/update --setup-ref` (see "The server's own actions" below); `GET /setup/update/{job}` and `GET
+/overview` show the version. The next session create on each host (this one, a remote test target) runs `make build ENV=test` before its
 `make build` when setup's commit differs from the one the last session there was built with (`setup_rebuilt: true`;
 `$WORK/test-sessions/.setup-built.json`), so ENV=test's images of the new fingerprint exist before `make test-prepare`.
 
@@ -2091,7 +2111,15 @@ schemas):
 | `POST /runs/{id}/cancel` | testenv: manage | `200 {"run": Run}` (no body): `cancelled` (or `cancelling` while the stop completes); a finished run unchanged |
 | `GET /runs/{id}/artifacts/{name}` | testenv: view (manage with roles) | the file |
 | `POST /setup/update` | update: manage | `202 {"job", "setup"}`: `bin/update-setup <tag>` in the background (body `{"tag": "vX.Y.Z"}`; without it the newest of setup's MAJOR version), as the Update page's form; `409 job_running` while another action runs |
-| `GET /setup/update/{job}` | update: view | `{"job": {id, running, exit, started_at, finished_at, ui}, "setup": {describe, commit, tag}}` |
+| `GET /setup/update/{job}` | update: view | `{"job": Job, "setup": {describe, commit, tag}}` |
+| `POST /setup/update {"ref"}` | update: manage | `bin/update --setup-ref <ref>` after its `--check` (below) → `202 {"job", "check", "setup"}` |
+| `POST /server/update` | update: manage | `bin/update --server-ref <ref>` (body `{"ref"}`, default `origin/master`) after its `--check` → `202 {"job", "check", "server_ops", "note"}`; it restarts the UI |
+| `GET /server/update/{job}` | update: view | `{"job": Job, "server_ops": {installed, checkout, commit, tag}}` |
+| `GET /projects/{name}/targets` | projects: view | `{"project", "targets": [{environment, file, mode, remote, ssh, path, docker_context}], "test": {target, file, mode, ssh, path} \| null, "branch"}` |
+| `POST /projects/{name}/targets` | projects: manage | `{"environment": "test", "target": "local" \| "ssh://USER@HOST/PATH", "check"?}` → `bin/add-project --target test=…` after its `--check`: `200 {"job", "check", …targets}`, `202 {"job"}` past 45 s |
+| `GET /projects/{name}/targets/{job}` | projects: view | `{"job": Job, …targets}` |
+| `POST /projects/{name}/branch` | projects: manage | `{"branch", "check"?}` → `bin/add-project --deploy-branch` after its `--check`: `200 {"job", "check", "branch"}`, `202 {"job"}` past 45 s |
+| `GET /projects/{name}/branch/{job}` | projects: view | `{"job": Job, "branch"}` |
 
 **What the API guarantees** (the runner relies on these):
 - A Session always has `id`, `project`, `status`, `db` (as given), `env_ref` (as given, else the deploy branch),
@@ -2136,10 +2164,10 @@ skipped, duration_s}`, `tests` (each: `test_id`, `id`, `file`, `line`, `title`, 
 `queued`/`position`/`queue_note` while it waits, `autotest_retried`.
 
 Refusals are `{"error", "status", "reason"?, "capacity"?}`: `409` reasons `memory`, `disk`, `run_active` (stage/live, a
-snapshot), `job_running` (POST /setup/update),
+snapshot), `job_running` (the server's own actions),
 `deploy_locked` carry `"capacity": true` (no room now, retry later); `session_exists`, `session_not_ready`,
 `session_ended`, `storage_state_missing`, `storage_state_expired`, `cancelled`, `client_run_id_conflict`,
-`tombstones_full` do not; `400 content_too_large` (a branch's specs or shop code over the limits).
+`tombstones_full`, `refused` (a server action's command refused it: its words in `error`) do not; `400 content_too_large` (a branch's specs or shop code over the limits).
 
 ```bash
 H=(-H "Authorization: Bearer $OPS_TOKEN" -H "Content-Type: application/json")
@@ -2150,6 +2178,46 @@ jq -n --rawfile p fix.diff '{target:"test",session:"ts-6de03ce5d957",client_run_
 curl -s "${H[@]}" https://ops.local/api/v1/runs/run-5d864778d7db | jq '.run | {status, executed, summary, errors, tests}'
 curl -s "${H[@]}" -d '{"project":"shop","client_run_id":"pr-41-1"}' https://ops.local/api/v1/runs/cancel
 curl -s "${H[@]}" -X DELETE https://ops.local/api/v1/test-sessions/ts-6de03ce5d957
+```
+
+**The server's own actions** (so an agent needs no SSH and no person for a test cycle). Each is the plan the pages
+preview and run – the same command, its `--check` first – run as the UI's job (one action at a time, `409 job_running`;
+its output in `/var/lib/setup-server-ui/jobs/`, the job page `/job/<id>`), and each step is a line of `ui-actions.log`:
+what was asked (`setup|server|project POST … (asked)`), the check (`check <action>: <argv> -> exit N`), the run
+(`run job=… <action>: <argv>`), its end (`finished job=… -> exit N`) and the answer (`… job=… status=N`). The commands
+print no secret, and the answers carry only the end of their output.
+
+- **setup off a tag** – `POST /setup/update {"ref": "origin/master"}` (a branch of `origin`, a tag or a commit id; not with
+  `tag`) → `bin/update --setup-ref <ref>`: the merged setup changes whose release was not tagged (setup's CI, which tags,
+  offline). `{"tag"}` and no body stay `bin/update-setup` as before.
+- **Server OPS itself** – `POST /server/update {"ref"?}` (default `origin/master`) → `bin/update --server-ref <ref>`, as the
+  Update page runs it (with its health check and rollback). It refreshes the installed copies and **restarts this UI**:
+  the answer comes first (`202`, `Retry-After: 15`, `job.poll`), then for about a second the UI (or nginx in front of it)
+  answers `502`/`503`/`504` or refuses the connection – retry. The job is a separate process and its state is files, so
+  `GET /server/update/{job}` after the restart reads it (`running`, `exit`: 0 done, 1 the health check failed and all was
+  rolled back, 2 the rollback failed too – see "Manual recovery"; `output`: the end of its output).
+- **A project's test target** – `POST /projects/{name}/targets {"environment": "test", "target": "local" |
+  "ssh://USER@HOST/PATH"}` → `bin/add-project --target test=…` with the project's own repositories, as the project page's
+  *Set the test target* does. What add-project refuses is refused with its words: in the check (a bad target: `400`) or in
+  the run, which logs in to a remote host and checks Docker 28.2+, rsync, make, python3, git and the directory (`409
+  refused`). `GET /projects/{name}/targets` shows every target file and the test target (`test.target` is the value to
+  send back). Only `test` here: a deploy target is the project page's.
+- **A project's deploy branch** – `POST /projects/{name}/branch {"branch": "master"}` → `bin/add-project --deploy-branch
+  master --name NAME` (see "Steps": a fetch, then `git remote set-head origin master`, as the build directory's account).
+  `400` for a branch `origin` does not have (its branches listed), `409 deploy_locked` (`capacity`, `Retry-After: 60`)
+  while a deploy of the project runs. Test sessions created after it trust and default to that branch.
+
+`{"check": true}` with any of them runs only the check: `200 {"check": {exit, command, output}, "changed": false}`. A
+project's target or branch change is waited for up to 45 s: `200` with the job (and the targets or the branch read
+again) when it ended, `202` with `job.poll` when not. A Job is `{id, action, title, running, exit, started_at,
+finished_at, seconds, output, poll, ui}`, with `retry_after` (seconds; also the `Retry-After` header) while it runs.
+
+```bash
+curl -s "${H[@]}" -d '{"ref":"origin/master"}' https://ops.local/api/v1/setup/update | jq .job.poll
+curl -s "${H[@]}" -d '{}' https://ops.local/api/v1/server/update | jq '{poll: .job.poll, retry_after: .job.retry_after}'
+curl -s "${H[@]}" --retry 10 --retry-all-errors https://ops.local/api/v1/server/update/20261207T101500Z-a1b2c3 | jq '.job | {running, exit}'
+curl -s "${H[@]}" -d '{"environment":"test","target":"ssh://tests@192.0.2.10/srv/tests"}' https://ops.local/api/v1/projects/shop/targets
+curl -s "${H[@]}" -d '{"branch":"master","check":true}' https://ops.local/api/v1/projects/shop/branch | jq .check.output -r
 ```
 
 **Verified end to end.** `python3 tests/fixtures/test_session_e2e.py <setup checkout> [--lock-file FILE]` runs the whole
@@ -2246,8 +2314,9 @@ trees and databases).
 
 ### 7. Point a project at it, check it, smoke-test it
 
-On the Server OPS host (or the project page in the UI → *Set the test target*). Prefer the reserved IP to a name the
-router's DNS gives out:
+On the Server OPS host (or the project page in the UI → *Set the test target*, or the API: `POST
+/api/v1/projects/shop/targets {"environment": "test", "target": "ssh://tests@192.0.2.10/srv/tests"}`). Prefer the reserved
+IP to a name the router's DNS gives out:
 
 ```bash
 sudo bin/add-project --target test=ssh://tests@192.0.2.10/srv/tests shop git@bitbucket.org:<workspace>/shop_docker.git git@bitbucket.org:<workspace>/shop.git
