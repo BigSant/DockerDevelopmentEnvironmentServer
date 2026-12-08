@@ -3096,6 +3096,21 @@ class WebUiTest(Worker):
         for tag in ("master", "v2.7", "v2.7.0; rm -rf /"):
             with self.subTest(tag=tag):
                 self.assertEqual(self.preview("update-setup", setup_tag=tag)[0], 400)
+        # Going back is refused by bin/update-setup's own check: no Run; the box is the explicit confirmation.
+        (self.stubs / "exit").write_text("65\n")
+        (self.stubs / "message").write_text("Refused: setup to v2.6.0 is a downgrade (above); --allow-downgrade does it anyway\n")
+        status, _, body = self.preview("update-setup", setup_tag="v2.6.0")
+        self.assertIn("is a downgrade", body)
+        self.assertNotIn('name="pending"', body, "a refused check has no Run")
+        (self.stubs / "exit").unlink()
+        (self.stubs / "message").unlink()
+        status, _, body = self.preview("update-setup", setup_tag="v2.6.0", allow_downgrade="yes")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.sudo_calls("update-setup")[-1], f"{command} --check --allow-downgrade v2.6.0")
+        self.assertIn('class="tape"', body, "said above Run")
+        self.assertIn('name="pending"', body)
+        page = self.request("GET", "/update")[2]
+        self.assertIn('name="allow_downgrade"', page)
 
     def test_an_agent_moves_setup_to_a_release_through_the_api_with_update_manage(self):
         command = f"-n {self.library}/bin/update-setup"
@@ -3111,6 +3126,13 @@ class WebUiTest(Worker):
         for tag in ("master", "v10.4", 7):
             with self.subTest(tag=tag):
                 self.assertEqual(self.json_call("POST", "/api/v1/setup/update", updater, {"tag": tag})[0], 400)
+        for body in ({"tag": "v10.4.0", "allow_downgrade": "yes"}, {"ref": "origin/master", "allow_downgrade": True}):
+            with self.subTest(body=body):
+                self.assertEqual(self.json_call("POST", "/api/v1/setup/update", updater, body)[0], 400)
+        status, _, answer = self.json_call("POST", "/api/v1/setup/update", updater, {"tag": "v10.3.0", "allow_downgrade": True,
+                                                                                    "check": True})
+        self.assertEqual(status, 200, answer)
+        self.assertIn(f"{command} --check --allow-downgrade v10.3.0", self.sudo_calls("update-setup"))
         (self.stubs / "sleep").write_text("2\n")
         status, _, answer = self.json_call("POST", "/api/v1/setup/update", updater, {"tag": "v10.4.0"})
         self.assertEqual(status, 202, answer)

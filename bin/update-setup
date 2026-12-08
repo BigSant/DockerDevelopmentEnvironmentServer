@@ -1,28 +1,34 @@
 #!/usr/bin/env bash
 # Move the shared setup checkout ($ROOT/setup, the setup account's) to a setup release tag: the newest of its
 # MAJOR version by default, or the vX.Y.Z given. Only release tags, only a clean checkout and never while a
-# pipeline step runs; when the switch fails the checkout returns. --check fetches and shows; it changes no
-# checkout. Runs as root (sudo, also the web UI's rule) and does the git work as the setup account, so it needs
+# pipeline step runs; when the switch fails the checkout returns. Never back (a release that is not a descendant of
+# the checkout) and never to one that lacks a capability the live test sessions were built with, unless
+# --allow-downgrade says so. --check fetches and shows (and refuses what the switch would); it changes no checkout. Runs as root (sudo, also the web UI's rule) and does the git work as the setup account, so it needs
 # no administrator password. bin/update is the full update of setup-server and setup together (with the health
 # check); a deploy also does this itself when its project needs a newer setup of the same MAJOR version.
 set -euo pipefail
 
 ROOT=${SETUP_SERVER_ROOT:-/srv/setup-server}
 ACCOUNT=${SETUP_SERVER_USER:-setup}
+CONFIG=${SETUP_SERVER_CONFIG:-/etc/setup-server}
 SETUP=$ROOT/setup
 
 check=0
+allow=0
 ref=
 usage() {
     cat <<USAGE
-Usage: sudo $0 [--check] [vX.Y.Z]
-  vX.Y.Z   the setup release to check out; by default the newest release of the current MAJOR version
-  --check  fetch and show what would change; change no checkout
+Usage: sudo $0 [--check] [--allow-downgrade] [vX.Y.Z]
+  vX.Y.Z             the setup release to check out; by default the newest release of the current MAJOR version
+  --check            fetch and show what would change; change no checkout
+  --allow-downgrade  also to a release that is not a descendant of the checkout (back) or that lacks a capability a
+                     live test session was built with
 USAGE
 }
 while [ $# -gt 0 ]; do
     case "$1" in
         --check) check=1 ;;
+        --allow-downgrade) allow=1 ;;
         -h|--help) usage; exit 0 ;;
         v[0-9]*) [ -z "$ref" ] || { usage >&2; exit 64; }; ref=$1 ;;
         *) usage >&2; exit 64 ;;
@@ -73,6 +79,51 @@ echo "    $ahead commits ahead, $behind back"
 git_setup log --oneline -n 20 "$head..$target" | sed 's/^/    + /'
 major=${ref#v}
 [ "${major%%.*}" = "${version%%.*}" ] || echo "    note: $ref is a new MAJOR version: projects may need changes (doc/RELEASES.md)"
+# Never back by itself: the checkout may be past the newest release (bin/update --setup-ref), and a release before it
+# lacks what sessions and deploys already rely on.
+problems=()
+git_setup merge-base --is-ancestor "$head" "$target" \
+    || problems+=("$ref is not a descendant of the checkout ($(git_setup describe --tags --always)): it moves setup $behind commits back")
+# The capabilities a setup commit declares (docker/project.mk's SETUP_CAPABILITIES, read as data, nothing run).
+capabilities_at() {
+    { git_setup show "$1:docker/project.mk" 2>/dev/null || true; } \
+        | sed -n 's/^SETUP_CAPABILITIES[[:space:]]*:\{0,1\}=[[:space:]]*//p' | head -n 1
+}
+# The setup commits the live test sessions (creating, ready) were built with (bin/test-session's session.json, "setup").
+work=$({ sed -n 's/^TEST_WORK_DIRECTORY=//p' "$CONFIG/test-sessions.env" 2>/dev/null || true; } | tail -n 1 | tr -d "\"'")
+session_setups() {
+    python3 - "${work:-$ROOT}/test-sessions" <<'PYTHON'
+import glob, json, os, re, sys
+for path in sorted(glob.glob(os.path.join(sys.argv[1], '*', 'session.json'))):
+    try:
+        with open(path) as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        print('? ' + os.path.basename(os.path.dirname(path)))
+        continue
+    commit = (data.get('setup') or {}).get('commit') if isinstance(data.get('setup'), dict) else None
+    if data.get('status') in ('creating', 'ready') and isinstance(commit, str) and re.fullmatch(r'[0-9a-f]{40}', commit):
+        print(f"{commit} {data.get('id')} {data.get('project')}")
+PYTHON
+}
+wanted=" $(capabilities_at "$target") "
+while read -r commit session project; do
+    [ -n "$commit" ] || continue
+    if [ "$commit" = "?" ]; then
+        echo "    note: the test session of $session could not be read: its setup is not compared"
+        continue
+    fi
+    lost=()
+    for capability in $(capabilities_at "$commit"); do
+        [[ "$wanted" == *" $capability "* ]] || lost+=("$capability")
+    done
+    [ ${#lost[@]} -eq 0 ] || problems+=("$ref lacks ${lost[*]}, which the live test session $session ($project) was built with")
+done < <(session_setups)
+if [ ${#problems[@]} -gt 0 ]; then
+    for problem in "${problems[@]}"; do echo "    downgrade: $problem"; done
+    [ "$allow" = 1 ] || fail "Refused: setup to $ref is a downgrade (above); --allow-downgrade does it anyway, or choose a newer release"
+    echo "    --allow-downgrade: going ahead"
+fi
 if [ "$check" = 1 ]; then
     echo "==> Check finished; nothing was changed (only fetched)."
     exit 0

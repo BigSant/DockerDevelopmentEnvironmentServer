@@ -7,6 +7,7 @@ runner (a stand-in archive) for systemd-analyze verify of its unit.
 
 import hermetic  # noqa: F401  first: no test touches the installed server (tests/hermetic.py)
 import getpass
+import json
 import os
 from pathlib import Path
 import re
@@ -1277,6 +1278,53 @@ class UpdateSetupTest(ScriptTest):
         dirty = self.update()
         self.assertEqual(dirty.returncode, 65)
         self.assertIn("local changes", dirty.stderr)
+
+
+    # Never back, nor to a release without a capability a live test session was built with, unless --allow-downgrade
+    # (the Update page's explicit confirmation).
+    def release(self, version, capabilities):
+        work = self.root / "setup-work"
+        git = lambda *arguments: subprocess.run(["git", "-C", str(work), *arguments], env=GIT_ENV, check=True,
+                                                capture_output=True, text=True).stdout.strip()
+        (work / "VERSION").write_text(version + "\n")
+        (work / "docker").mkdir(exist_ok=True)
+        (work / "docker/project.mk").write_text(f".PHONY: x\nSETUP_CAPABILITIES := {capabilities}\nsetup-capabilities:\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", f"Release {version}")
+        git("tag", f"v{version}")
+        git("push", "-q", "--tags", "origin", "master")
+        return git("rev-parse", "HEAD")
+
+    def test_an_older_release_is_refused_unless_allowed(self):
+        self.assertEqual(self.update("v2.7.0").returncode, 0)
+        back = self.update("v2.6.0")
+        self.assertEqual(back.returncode, 65, back.stdout + back.stderr)
+        self.assertIn("downgrade: v2.6.0 is not a descendant of the checkout (v2.7.0): it moves setup 1 commits back", back.stdout)
+        self.assertIn("--allow-downgrade", back.stderr)
+        self.assertEqual(self.version(), "2.7.0")
+        self.assertEqual(self.update("--check", "v2.6.0").returncode, 65, "the check refuses it too (the preview has no Run)")
+        allowed = self.update("--allow-downgrade", "v2.6.0")
+        self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+        self.assertIn("--allow-downgrade: going ahead", allowed.stdout)
+        self.assertEqual(self.version(), "2.6.0")
+
+    def test_a_release_without_a_live_sessions_capability_is_refused(self):
+        built = self.release("3.1.0", "test-session-v7 session-autotest-v1")
+        self.release("3.2.0", "test-session-v7")
+        self.assertEqual(self.update("v3.1.0").returncode, 0)
+        sessions = self.root / "srv/test-sessions"
+        for project, status in (("alpha", "ready"), ("beta", "expired")):
+            (sessions / project).mkdir(parents=True)
+            (sessions / project / "session.json").write_text(json.dumps(
+                {"id": f"ts-00000000000{len(project)}", "project": project, "status": status, "setup": {"commit": built}}))
+        lost = self.update("--check", "v3.2.0")
+        self.assertEqual(lost.returncode, 65, lost.stdout + lost.stderr)
+        self.assertIn("v3.2.0 lacks session-autotest-v1, which the live test session ts-000000000005 (alpha) was built with",
+                      lost.stdout)
+        self.assertNotIn("beta", lost.stdout, "an ended session needs nothing")
+        self.assertEqual(self.update("--allow-downgrade", "v3.2.0").returncode, 0)
+        (sessions / "alpha/session.json").write_text(json.dumps({"id": "ts-000000000005", "status": "expired"}))
+        self.assertEqual(self.update("v3.2.0").returncode, 0, "nothing")
 
 
 class AddGitHubProjectTest(ScriptTest):

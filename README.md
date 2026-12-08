@@ -1031,10 +1031,17 @@ updating Server OPS – or in the UI's *Update* ("Update to the newest"):
 sudo bin/update-setup --check          # the current version, the newest release of the same MAJOR, commits
 sudo bin/update-setup                  # switches to it
 sudo bin/update-setup v2.6.0           # or to the given release tag
+sudo bin/update-setup --allow-downgrade v2.6.0   # also when that moves setup back (below)
 ```
 
 - Only release tags (`vX.Y.Z`), only a clean checkout, not during a pipeline step (`make` of the `setup` account outside a container).
   If the switch fails the checkout returns. The Git work is done by the `setup` account.
+- **Never back by itself.** A release that is not a descendant of the checkout (setup moved past its newest release with
+  `bin/update --setup-ref`, then "Update to the newest") or that lacks a capability (`SETUP_CAPABILITIES` of its
+  `docker/project.mk`, read as data) a live test session (creating, ready; `$WORK/test-sessions/*/session.json`'s `setup`)
+  was built with is refused – by `--check` too, so the UI's preview has no *Run* – with exit 65 and each reason
+  (`downgrade: …`). `--allow-downgrade` does it anyway: in the UI the box *allow a downgrade* of *setup to a release tag*
+  (the preview then shows the hazard tape), in the API `{"tag", "allow_downgrade": true}`.
 - **The newest release is `master`:** setup releases every merge into `master` itself after a successful CI
   (`Release X.Y.Z`, tag `vX.Y.Z`), so "to the latest" means what `master` has, and prod deploys work (setup's
   `make release ENV=prod` builds only from a release tag). If setup was ever left off a tag (switched by hand),
@@ -1424,7 +1431,7 @@ with an error, there is no "Run"). One action runs at a time; its page refreshes
 | Keys (*Access*) | `sudo -n L/add-backup-key [-] --name … [--from …] --pull-all … --pull …\|--no-pulls --grant …\|--no-grants` (all lists explicit; a new key via stdin, for an existing one – without it), `--remove NAME` |
 | Tool access (the key's *Tools*, *Access*) | `sudo -n L/tool-access --name … --tools …\|--no-tools`, `--name … --password -` (the password via stdin, in the output – `<hidden>`) `\|--no-password`, `--name … --full-name … --login …`, `--allowed-ips …\|--no-allowed-ips`, `--apply` |
 | Prepare the server | `sudo -n L/prepare-host [--setup-ref …]` (`--check` code 1 – "Needs attention" – still allows running) |
-| Update setup (*Update*) | `sudo -n L/update-setup [vX.Y.Z]` (only release tags, no password) |
+| Update setup (*Update*) | `sudo -n L/update-setup [--allow-downgrade] [vX.Y.Z]` (only release tags, no password; never back without `--allow-downgrade`) |
 | Update Server OPS (*Update*) | `sudo -n -H -u <clone owner> <clone>/bin/update --server-ref origin/master` (or other `--server-ref`/`--setup-ref`) |
 | Deploy, "backup now", runner test | Bitbucket API (see below) |
 
@@ -2175,7 +2182,7 @@ schemas):
 | `GET /runs/{id}[?wait=S]` | testenv: view | `{"run": Run}`; `?wait=` (≤ 600 s) answers once the run is final or the time is up (a long poll) |
 | `POST /runs/{id}/cancel` | testenv: manage | `200 {"run": Run}` (no body): `cancelled` (or `cancelling` while the stop completes); a finished run unchanged |
 | `GET /runs/{id}/artifacts/{name}` | testenv: view (manage with roles) | the file |
-| `POST /setup/update` | update: manage | `202 {"job", "setup"}`: `bin/update-setup <tag>` in the background (body `{"tag": "vX.Y.Z"}`; without it the newest of setup's MAJOR version), as the Update page's form; `409 job_running` while another action runs |
+| `POST /setup/update` | update: manage | `202 {"job", "setup"}`: `bin/update-setup <tag>` in the background (body `{"tag": "vX.Y.Z"}`; without it the newest of setup's MAJOR version; `"allow_downgrade": true` also back or without a live session's capability, else the job ends refused, exit 65), as the Update page's form; `409 job_running` while another action runs |
 | `GET /setup/update/{job}` | update: view | `{"job": Job, "setup": {describe, commit, tag}}` |
 | `POST /setup/update {"ref"}` | update: manage | `bin/update --setup-ref <ref>` after its `--check` (below) → `202 {"job", "check", "setup"}` |
 | `POST /server/update` | update: manage | `bin/update --server-ref <ref>` (body `{"ref"}`, default `origin/master`) after its `--check` → `202 {"job", "check", "server_ops", "note"}`; it restarts the UI |
