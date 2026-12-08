@@ -2055,7 +2055,7 @@ def queue_view(data, limits, moment=None):
     moment = moment or now()
     running, waiting, finished = session_runs(data['id'])
     each, basis = run_estimate(finished, limits)
-    left = len(waiting) * each
+    left = sum(selection_estimate(item, limits) or each for item in waiting)
     if running:
         started = int(running.get('started_at') or running.get('created_at') or moment)
         left += max(60, min(each, limits['TEST_RUN_TIMEOUT_MINUTES'] * 60) - (moment - started))
@@ -2063,6 +2063,29 @@ def queue_view(data, limits, moment=None):
     return {'running': running['id'] if running else None, 'queued': len(waiting), 'estimate_s': left, 'run_estimate_s': each,
             'basis': basis, 'fits': cap is None or moment + left <= cap - SESSION_ENDING_LEAD,
             'busy_max_expires_at': iso(cap) if cap else None, 'left_s': max(0, cap - moment) if cap else None}
+
+
+def selection_estimate(run, limits):
+    """Seconds a waiting rerun takes, from its tests' own durations in the run it reruns: rerun_failed - those tests'
+    times; rerun_not_run - their number times the mean time of the tests that ran there; divided by its workers (3
+    for auto), plus a minute. None for any other run (the mean of the session's runs is used)."""
+    source = run.get('rerun_failed') or run.get('rerun_not_run')
+    if not isinstance(source, str) or not RUN_ID.fullmatch(source):
+        return None
+    tests = read_json(run_dir(source) / 'tests.json')
+    if not isinstance(tests, list):
+        return None
+    tests = [item for item in tests if isinstance(item, dict)]
+    if run.get('rerun_failed'):
+        total = sum(timing_parts(item)[0] for item in tests if item.get('status') in RERUN_STATUSES)
+    else:
+        ran = [timing_parts(item)[0] for item in tests if not item.get('not_run') and item.get('status') != 'skipped']
+        mean = sum(ran) / len(ran) if ran else 0
+        total = mean * len(not_run_tests(tests, 'timed_out'))
+    if not total:
+        return None
+    workers = run.get('workers') if isinstance(run.get('workers'), int) else AUTO_WORKERS
+    return int(total / 1000 / max(1, workers)) + 60
 
 
 def keep_busy(data, limits, why):
@@ -4541,6 +4564,8 @@ def case_test(case):
             'file': file, 'line': line, 'title': title, 'status': status, 'attempts': 1, 'error': message,
             'step': (str(case.get('step'))[:300] if case.get('step') else str(location)[:300] if location else None),
             'annotations': annotations_of(case.get('annotations')), 'artifacts': [],
+            'duration_ms': number(case['durationMs']) if case.get('durationMs') is not None else None,
+            'timing': timing_of(case.get('timing')),
             'project': str(case.get('project') or '')[:100] or None, 'kind': str(case.get('kind') or '')[:40] or None}
 
 
@@ -5054,6 +5079,108 @@ def outcome_of(code, results, directory, limits, launched=False):
     return outcome
 
 
+TIMING_FIELDS = ('totalMs', 'lockWaitMs', 'setupMs', 'bodyMs', 'teardownMs')
+
+
+def timing_of(given):
+    """The framework's per-test timing (totalMs, lockWaitMs, setupMs, bodyMs, teardownMs; locks {resource: ms}),
+    checked and cut, or None."""
+    if not isinstance(given, dict):
+        return None
+    found = {key: number(given[key]) if given.get(key) is not None else None for key in TIMING_FIELDS}
+    locks = given.get('locks') if isinstance(given.get('locks'), dict) else given.get('resources')
+    if isinstance(locks, dict):
+        found['locks'] = {str(name)[:100]: number(value) for name, value in list(locks.items())[:20]}
+    found['source'] = 'framework'
+    return found
+
+
+def test_timing(test, last):
+    """A test's timing: the framework's (the test's or its last attempt's timing), else from Playwright's steps of its
+    last attempt: its Before Hooks (fixtures: setup and the wait for locks) and After Hooks, the rest its body."""
+    given = timing_of(test.get('timing')) or timing_of(last.get('timing'))
+    if given:
+        return given
+    steps = [item for item in last.get('steps') or [] if isinstance(item, dict)]
+    def hooks(title):
+        return next((number(item.get('duration')) for item in steps if item.get('title') == title), None)
+    total = number(last.get('duration')) if last.get('duration') is not None else None
+    setup, teardown = hooks('Before Hooks'), hooks('After Hooks')
+    if total is None:
+        return None
+    return {'totalMs': total, 'lockWaitMs': None, 'setupMs': setup, 'teardownMs': teardown,
+            'bodyMs': max(0, total - (setup or 0) - (teardown or 0)), 'source': 'steps'}
+
+
+def timing_parts(item):
+    """(total, waiting, own) ms of a test entry: waiting is the framework's lock wait, else its Before Hooks."""
+    timing = item.get('timing') if isinstance(item.get('timing'), dict) else {}
+    total = timing.get('totalMs') if isinstance(timing.get('totalMs'), int) else item.get('duration_ms')
+    total = total if isinstance(total, int) else 0
+    wait = timing.get('lockWaitMs') if isinstance(timing.get('lockWaitMs'), int) else timing.get('setupMs')
+    wait = min(wait, total) if isinstance(wait, int) else 0
+    return total, wait, total - wait
+
+
+TIMING_SORTS = {'total': 0, 'wait': 1, 'own': 2}
+TIMING_PAGE = 20
+
+
+def run_timing(identifier, data, sort='total', offset=0):
+    """How long a run's tests took: a summary (wall time, the sum of its tests, the lock wait and its share, the
+    resources waited for longest) and every test (passed ones too) by total, wait or own time, TIMING_PAGE at a time."""
+    if sort not in TIMING_SORTS or not 0 <= offset <= 10 ** 6:
+        raise Refusal(400, f'timing_sort: {", ".join(TIMING_SORTS)}; timing_offset: 0–1000000')
+    tests = read_json(run_dir(identifier) / 'tests.json')
+    tests = [item for item in (tests if isinstance(tests, list) else data.get('tests') or []) if isinstance(item, dict)]
+    rows, resources, sources = [], {}, set()
+    for item in tests:
+        total, wait, own = timing_parts(item)
+        timing = item.get('timing') if isinstance(item.get('timing'), dict) else {}
+        sources.add(timing.get('source'))
+        for name, value in (timing.get('locks') or {}).items():
+            resources[name] = resources.get(name, 0) + (value if isinstance(value, int) else 0)
+        rows.append({key: item.get(key) for key in ('test_id', 'id', 'title', 'file', 'line', 'project', 'status')} |
+                    {'total_ms': total, 'wait_ms': wait, 'own_ms': own})
+    rows.sort(key=lambda row: -(row['total_ms'], row['wait_ms'], row['own_ms'])[TIMING_SORTS[sort]])
+    tests_ms = sum(row['total_ms'] for row in rows)
+    wait_ms = sum(row['wait_ms'] for row in rows)
+    wall = float((data.get('summary') or {}).get('duration_s') or 0)
+    known = sources - {None}
+    source = known.pop() if len(known) == 1 else 'mixed' if known else None  # framework, steps (Before Hooks), or both
+    return {'wall_s': wall or None, 'tests_ms': tests_ms, 'wait_ms': wait_ms,
+            'wait_share': round(wait_ms / tests_ms, 3) if tests_ms else None, 'source': source,
+            'resources': [{'name': name, 'wait_ms': value} for name, value in
+                          sorted(resources.items(), key=lambda pair: -pair[1])[:10]],
+            'sort': sort, 'offset': offset, 'total': len(rows), 'tests': rows[offset:offset + TIMING_PAGE]}
+
+
+def test_history(project, test_id, manage):
+    """One test across the project's runs (and so its sessions), newest first: its outcome and timing in each run
+    that has it (tests.json); a run with storage states only with "manage" (its titles are page text)."""
+    if not NAME.fullmatch(project or '') or not isinstance(test_id, str) or not 0 < len(test_id) <= 800:
+        raise Refusal(400, 'project: a project name; test_id: a test of its runs (file › title)')
+    found = []
+    for path in RUNS.glob('*/run.json') if RUNS.is_dir() else []:
+        data = read_json(path)
+        if not isinstance(data, dict) or data.get('project') != project or data.get('kind') != 'run' or \
+                data.get('status') not in TERMINAL or (data.get('roles') and not manage):
+            continue
+        tests = read_json(path.parent / 'tests.json')
+        item = next((entry for entry in tests if isinstance(entry, dict) and entry.get('test_id') == test_id), None) \
+            if isinstance(tests, list) else None
+        if item:
+            total, wait, own = timing_parts(item)
+            found.append({'run': data.get('id'), 'session': data.get('session'), 'target': data.get('target'),
+                          'created_at': iso(data.get('created_at')), 'status': item.get('status'), 'total_ms': total,
+                          'wait_ms': wait, 'own_ms': own, 'title': item.get('title'), 'id': item.get('id'),
+                          '_at': int(data.get('created_at') or 0)})
+    found.sort(key=lambda row: -row['_at'])
+    for row in found:
+        row.pop('_at')
+    return {'project': project, 'test_id': test_id, 'runs': found[:200]}
+
+
 def walk_specs(suite, titles, file, depth=0):
     """(spec, its title path, its file) of a report suite: a file's suite, its describe blocks within."""
     if not isinstance(suite, dict) or depth > 50:
@@ -5151,6 +5278,8 @@ def digest(report, results, target, limit_mb):
                         extra = {'not_run': True}
                     else:
                         extra = {}
+                    extra.update(duration_ms=sum(number(item.get('duration')) for item in results_list) or None,
+                                 timing=test_timing(test, last))
                     (passed if status == 'passed' else tests).append({
                         **extra,
                         'test_id': test_id, 'id': code_of(title), 'file': file, 'line': spec_line, 'title': title,
@@ -6224,7 +6353,7 @@ def session_media(project, dataset, content, place, log):
 # --- Entry -----------------------------------------------------------------------------------------
 PUBLIC = ('create', 'list', 'show', 'extend', 'destroy', 'run', 'run-show', 'runs', 'artifact', 'snapshot', 'cancel',
           'cancel-key', 'reconcile', 'run-log', 'session-log', 'settings', 'settings-set', 'check-host', 'egress', 'origin',
-          'fetch', 'media', 'media-refresh', 'session-report')
+          'fetch', 'media', 'media-refresh', 'session-report', 'test-history')
 INTERNAL = ('create-worker', 'destroy-worker', 'run-worker', 'media-worker')
 
 
@@ -6250,6 +6379,8 @@ def parser(internal):
     found.add_argument('--test-id')
     found.add_argument('--artifacts-offset', type=int)
     found.add_argument('--artifacts-limit', type=int)
+    found.add_argument('--timing-sort')
+    found.add_argument('--timing-offset', type=int)
     found.add_argument('--by', default='-')
     found.add_argument('--manage', action='store_true', help='the caller has "Test environments: manage"')
     if internal:
@@ -6303,7 +6434,8 @@ def normalized(options):
     """The options as --OPTION=VALUE arguments (a value such as --help stays a value)."""
     given = [options.command]
     for key in ('project', 'db', 'env_ref', 'shop_ref', 'id', 'session', 'name', 'client_run_id', 'ttl', 'minutes', 'by',
-                'offset', 'limit', 'at', 'status', 'test_id', 'artifacts_offset', 'artifacts_limit', 'wait', 'format'):
+                'offset', 'limit', 'at', 'status', 'test_id', 'artifacts_offset', 'artifacts_limit', 'wait', 'format',
+                'timing_sort', 'timing_offset'):
         value = getattr(options, key)
         if value is not None:
             given.append(f'--{key.replace("_", "-")}={value}')
@@ -6414,6 +6546,8 @@ def dispatch(options):
                     shown['live'] = live_failures(options.id, data)
         if 'tests' in shown:
             page_lists(options, data, shown)
+            if data.get('status') in TERMINAL:
+                shown['timing'] = run_timing(options.id, data, options.timing_sort or 'total', options.timing_offset or 0)
         return answer({'run': shown})
     if command == 'runs':
         if options.project is not None and not NAME.fullmatch(options.project):
@@ -6496,6 +6630,8 @@ def dispatch(options):
                 remaining -= len(chunk)
         sys.stdout.buffer.flush()
         return 0
+    if command == 'test-history':
+        return answer(test_history(options.project, options.test_id, options.manage))
     if command == 'session-report':
         return session_report(options.id, options.manage, options.format or 'json')
     if command == 'reconcile':

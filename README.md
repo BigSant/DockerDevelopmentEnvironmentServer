@@ -1492,6 +1492,10 @@ and `bin/test-session`, the same validation and audit lines), each action previe
   snapshot's page; with "manage" the end of its log (64 KB, credentials redacted) and *Cancel* while it runs, and on a
   finished e2e run of a session *Run the N tests that did not run* (a timed-out or cancelled run: `rerun_not_run`) and
   *Rerun the N failed* (`rerun_failed`), each previewed as its `POST /runs`; a run that continues another links it.
+  A finished run's *Timing*: wall time, its tests together, the wait for locks and its share, the resources waited for
+  longest, and every test – the slowest 20 first, *by total* / *by waiting* / *by own time* (`?sort=`, `?toffset=`) –
+  each linked to its history: **`/testenv/project/<name>/test?id=<test_id>`**, that test in the project's runs and
+  sessions, newest first, with its outcome, total, waiting and own time (median, fastest, slowest).
   Playwright's HTML report is not served: the page is built from its JSON (the session's unified report has its own
   page and zip, above).
 - **A snapshot** (*A snapshot of a page* on the project page, "manage"): of the session (target test) or of the STAGE or
@@ -1992,6 +1996,16 @@ session's next runs **wait in its queue** (below); one at a time per project for
   redacted, with `next_offset`, `size` and `eof` – follow a running run with `offset=next_offset`. `resources`: the run's
   Playwright container's and its session's containers' memory and CPU, sampled every 10 s (`docker stats`, on the
   session's host): now while it runs, the peaks kept on the finished run – what sizes `TEST_RUN_WORKER_MEMORY_MB`.
+- **Timing.** Every test of a run (`tests.json`, the passed ones too) carries `duration_ms` (its attempts together) and
+  `timing`: the framework's own (`totalMs`, `lockWaitMs`, `setupMs`, `bodyMs`, `teardownMs`, `locks` {resource: ms};
+  `source: framework`) when it writes one, else from Playwright's steps of its last attempt (`Before Hooks` – fixtures,
+  where the wait for locks is – as `setupMs`, `After Hooks`, the rest its body; `lockWaitMs` null; `source: steps`); a
+  check kind's case its `durationMs` and `timing`. A finished run's `GET /runs/{id}` carries `timing`: `wall_s`,
+  `tests_ms` (its tests together), `wait_ms` (the lock wait, else the Before Hooks) and `wait_share`, `source`
+  (`framework`, `steps`, `mixed`), `resources` (the ten waited for longest) and a page of every test by
+  `?timing_sort=total|wait|own` (`&timing_offset=`, 20 a page): `tests` [`test_id`, `id`, `title`, `status`, `total_ms`,
+  `wait_ms`, `own_ms`], `total`. A session's queue estimate (above) takes a waiting rerun's time from its tests' own
+  durations in the run it reruns.
 - **Progress.** While a run goes on, `GET /runs/{id}` (and its page) carries `progress`, read from Playwright's list
   reporter in its log (any project using it; setup's `json=1` adds it): each phase's `Running N tests using W workers`
   with total, done, passed, failed, skipped, flaky (a test that passed on a retry), the tests running now (when the

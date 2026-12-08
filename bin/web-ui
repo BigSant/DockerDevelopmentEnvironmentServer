@@ -6370,6 +6370,7 @@ class Page:
                          f'<td data-label="Error">{term(item.get("error") or "", "") if item.get("error") else "—"}</td>'
                          f'<td data-label="Artifacts">{links or "—"}</td></tr>')
             body += '</tbody></table></div>'
+        body += self.testenv_timing(identifier, project, run.get('timing'))
         artifacts = [item for item in (run.get('artifacts') or []) if isinstance(item, dict) and item.get('name')]
         if artifacts:
             total = run.get('artifacts_total') if isinstance(run.get('artifacts_total'), int) else len(artifacts)
@@ -6436,6 +6437,93 @@ class Page:
         return body + ('<div class="scroll"><table class="board"><thead><tr><th scope="col">Test</th><th scope="col">State</th>'
                        '<th scope="col">Annotations</th><th scope="col">Error</th><th scope="col">Attachments</th></tr></thead>'
                        '<tbody>' + ''.join(rows) + '</tbody></table></div>')
+
+    @staticmethod
+    def testenv_ms(value):
+        return Page.testenv_duration(value / 1000) if isinstance(value, int) and not isinstance(value, bool) else '—'
+
+    def testenv_timing(self, identifier, project, timing):
+        """How long a finished run's tests took: wall time, the sum of its tests, the wait for locks and its share, the
+        resources waited for longest; every test (passed ones too) by total, wait or own time, the slowest first, each
+        to its history in the project's runs."""
+        if not isinstance(timing, dict) or not timing.get('total'):
+            return ''
+        sort = timing.get('sort') if timing.get('sort') in ('total', 'wait', 'own') else 'total'
+        source = {'framework': 'the framework\'s timing (lock wait)', 'steps': 'Playwright\'s Before Hooks (setup and '
+                  'the wait for locks; the framework gives no timing yet)', 'mixed': 'the framework\'s timing where '
+                  'given, else Before Hooks'}.get(timing.get('source'), '—')
+        share = timing.get('wait_share')
+        rows = [('Wall time', e(self.testenv_duration(timing.get('wall_s'))) if timing.get('wall_s') else '—'),
+                ('Tests together', e(self.testenv_ms(timing.get('tests_ms'))) + ' <span class="muted">(the workers run them '
+                                   'side by side)</span>'),
+                ('Waiting', e(self.testenv_ms(timing.get('wait_ms'))) +
+                 (f' · {e(round(share * 100))}% of the tests\' time' if isinstance(share, (int, float)) else '') +
+                 f' <span class="muted">{e(source)}</span>')]
+        resources = [item for item in timing.get('resources') or [] if isinstance(item, dict)]
+        if resources:
+            rows.append(('Waited for', ', '.join(f'<code>{e(str(item.get("name"))[:100])}</code> '
+                                                 f'{e(self.testenv_ms(item.get("wait_ms")))}' for item in resources[:10])))
+        start = timing.get('offset') if isinstance(timing.get('offset'), int) else 0
+        tests = [item for item in timing.get('tests') or [] if isinstance(item, dict)]
+        total = int(timing.get('total') or 0)
+        links = ' '.join(f'<a class="btn{" on" if key == sort else ""}" href="?sort={key}">{label}</a>'
+                         for key, label in (('total', 'by total'), ('wait', 'by waiting'), ('own', 'by own time')))
+        pager = []
+        if start:
+            pager.append(f'<a class="btn" href="?sort={sort}&amp;toffset={max(0, start - 20)}">← Slower</a>')
+        if start + len(tests) < total:
+            pager.append(f'<a class="btn" href="?sort={sort}&amp;toffset={start + len(tests)}">Faster →</a>')
+        body = (f'<h2 id="timing">Timing <span class="muted">{start + 1}–{start + len(tests)} of {total} tests, by {e(sort)}'
+                f'</span></h2>' + facts(rows) + f'<p>{links} {" ".join(pager)}</p>')
+        table = []
+        for item in tests:
+            name = str(item.get('test_id') or '')
+            history = (f'<a href="/testenv/project/{e(quote(project))}/test?id={e(quote(name))}">{e(item.get("title") or "?")}</a>'
+                       if name and NAME.fullmatch(project) else e(item.get('title') or '?'))
+            state = str(item.get('status') or '?')
+            table.append(f'<tr class="is-{"ok" if state == "passed" else "idle" if state == "skipped" else "bad"}">'
+                         f'<td data-label="Test">{history}<br><span class="muted">{e(item.get("file") or "")}'
+                         f'{" · " + e(item.get("project")) if item.get("project") else ""}</span></td>'
+                         f'<td data-label="State">{badge(state, "ok" if state == "passed" else "muted" if state == "skipped" else "bad")}</td>'
+                         f'<td data-label="Total">{e(self.testenv_ms(item.get("total_ms")))}</td>'
+                         f'<td data-label="Waiting">{e(self.testenv_ms(item.get("wait_ms")))}</td>'
+                         f'<td data-label="Own">{e(self.testenv_ms(item.get("own_ms")))}</td></tr>')
+        return body + ('<div class="scroll"><table class="board"><thead><tr><th scope="col">Test</th><th scope="col">State</th>'
+                       '<th scope="col">Total</th><th scope="col">Waiting</th><th scope="col">Own</th></tr></thead><tbody>'
+                       + ''.join(table) + '</tbody></table></div>')
+
+    def testenv_test_history(self, project, test_id, data, error):
+        """One test across the project's runs and sessions, newest first: its outcome and timing in each."""
+        body = f'<p><a href="{e(testenv_project_back(project))}">← Tests: {e(project)}</a></p>'
+        if error or not isinstance(data, dict):
+            return self.layout('Test history', body + f'<div class="callout bad"><p>{e(error or "no answer")}</p></div>',
+                               section='testenv')
+        runs = [item for item in data.get('runs') or [] if isinstance(item, dict)]
+        totals = sorted(item['total_ms'] for item in runs if isinstance(item.get('total_ms'), int) and item['total_ms'])
+        body += facts([('Test', f'<code>{e(test_id)}</code>'), ('Runs', str(len(runs)))] + (
+            [('Total', f'median {e(self.testenv_ms(totals[len(totals) // 2]))} · fastest {e(self.testenv_ms(totals[0]))} · '
+                       f'slowest {e(self.testenv_ms(totals[-1]))}')] if totals else []))
+        if not runs:
+            return self.layout('Test history', body + '<div class="empty">No finished run of the project has this test (runs '
+                                                      'are kept TEST_RUN_KEEP_DAYS).</div>', section='testenv')
+        rows = []
+        for item in runs:
+            state = str(item.get('status') or '?')
+            run = str(item.get('run') or '')
+            rows.append(f'<tr class="is-{"ok" if state == "passed" else "idle" if state == "skipped" else "bad"}">'
+                        f'<td data-label="Run">' + (f'<a href="/testenv/runs/{e(run)}">{e(run)}</a>' if re.fullmatch(TESTENV_RUN, run)
+                                                     else e(run)) +
+                        (f'<br><span class="muted">session <a href="/testenv/sessions/{e(item["session"])}">{e(item["session"])}</a></span>'
+                         if re.fullmatch(TESTENV_SESSION, str(item.get('session') or '')) else '') + '</td>'
+                        f'<td data-label="When">{self.testenv_time(item.get("created_at"))}</td>'
+                        f'<td data-label="Outcome">{badge(state, "ok" if state == "passed" else "muted" if state == "skipped" else "bad")}</td>'
+                        f'<td data-label="Total">{e(self.testenv_ms(item.get("total_ms")))}</td>'
+                        f'<td data-label="Waiting">{e(self.testenv_ms(item.get("wait_ms")))}</td>'
+                        f'<td data-label="Own">{e(self.testenv_ms(item.get("own_ms")))}</td></tr>')
+        body += ('<div class="scroll"><table class="board"><thead><tr><th scope="col">Run</th><th scope="col">When</th>'
+                 '<th scope="col">Outcome</th><th scope="col">Total</th><th scope="col">Waiting</th><th scope="col">Own</th>'
+                 '</tr></thead><tbody>' + ''.join(rows) + '</tbody></table></div>')
+        return self.layout('Test history', body, section='testenv')
 
     def testenv_continue(self, run):
         """On a finished e2e run of a session: Run the tests that did not run (a timed-out or cancelled run: rerun_not_run)
@@ -7764,7 +7852,8 @@ def test_session_helper(arguments, payload=None, timeout=TESTENV_TIMEOUT):
 
 RUN_PAGE_OPTIONS = {'status': re.compile(r'[A-Za-z,]{1,100}'), 'offset': re.compile(r'[0-9]{1,7}'),
                     'limit': re.compile(r'[0-9]{1,4}'), 'artifacts_offset': re.compile(r'[0-9]{1,7}'),
-                    'artifacts_limit': re.compile(r'[0-9]{1,4}'), 'test_id': re.compile(r'[^\x00-\x1f]{1,800}')}
+                    'artifacts_limit': re.compile(r'[0-9]{1,4}'), 'test_id': re.compile(r'[^\x00-\x1f]{1,800}'),
+                    'timing_sort': re.compile(r'total|wait|own'), 'timing_offset': re.compile(r'[0-9]{1,7}')}
 
 
 def run_page_options(query):
@@ -8313,6 +8402,10 @@ TESTENV_SCHEMAS = {
         'report': {'type': 'string', 'enum': ['add', 'new'], 'description': 'how it wrote the session\'s unified report'},
         'rerun_failed': {'type': 'string', 'description': 'the run whose failed tests it runs again'},
         'rerun_not_run': {'type': 'string', 'description': 'the stopped run whose tests that never started it runs'},
+        'timing': {'type': 'object', 'description': 'a finished run: wall_s, tests_ms, wait_ms (lock wait, else Before '
+                                                    'Hooks), wait_share, source, resources [{name, wait_ms}], and a page '
+                                                    '(?timing_sort=total|wait|own &timing_offset=, 20) of every test: '
+                                                    'tests [{test_id, id, title, status, total_ms, wait_ms, own_ms}], total'},
         'end_reason': {'type': 'string', 'enum': ['session_ending', 'session_ended'],
                        'description': 'it ended with its session: session_ending (its absolute limit: not started, or '
                                       'stopped as a timeout with its report kept), session_ended (not executed)'},
@@ -8348,7 +8441,11 @@ TESTENV_SCHEMAS = {
             'description': {'type': ['string', 'null']}}}},
         'artifacts': {'type': 'array', 'items': {'type': 'string'}, 'description': 'its artifacts\' names'},
         'not_run': {'type': 'boolean', 'description': 'true: skipped without an attempt, the run stopped before it'},
-        'kind': {'type': ['string', 'null'], 'description': 'a check kind\'s case: its kind'}}},
+        'kind': {'type': ['string', 'null'], 'description': 'a check kind\'s case: its kind'},
+        'duration_ms': {'type': ['integer', 'null'], 'description': 'its attempts together'},
+        'timing': {'type': ['object', 'null'], 'description': 'totalMs, lockWaitMs, setupMs, bodyMs, teardownMs, locks '
+                                                              '{resource: ms}, source: framework (its own timing) or steps '
+                                                              '(Playwright\'s Before/After Hooks; lockWaitMs null)'}}},
     'RunRequest': {'type': 'object', 'required': ['target'], 'properties': {
         'target': {'type': 'string', 'enum': ['test', 'stage', 'live']}, 'project': {'type': 'string'},
         'session': {'type': 'string', 'pattern': f'^{TESTENV_SESSION}$'}, 'grep': {'type': 'string', 'maxLength': 1000},
@@ -9393,6 +9490,14 @@ def handler(accounts):
                 return self.reply(200, page.testenv_settings(view if code == 200 else None,
                                                              view.get('error') if code != 200 else None,
                                                              (' '.join(allowed_hosts()), memory)))
+            match = re.fullmatch(r'/testenv/project/(' + NAME.pattern + ')/test', path)
+            if match:
+                wanted = query.get('id', [''])[0]
+                if not RUN_PAGE_OPTIONS['test_id'].fullmatch(wanted):
+                    return self.reply(400, page.invalid('id: a test of the project\'s runs (file › title).'))
+                code, data = test_session_helper(['test-history', ('--project', match[1]), ('--test-id', wanted), *manage])
+                return self.reply(200 if code == 200 else code, page.testenv_test_history(
+                    match[1], wanted, data if code == 200 else None, data.get('error') if code != 200 else None))
             match = re.fullmatch(r'/testenv/project/(' + NAME.pattern + ')/check', path)
             if match:
                 if not self.allowed(page, 'testenv', 'manage'):
@@ -9471,7 +9576,9 @@ def handler(accounts):
                     match[1], data if code == 200 else None, data.get('error') if code != 200 else None, 'log', run=True))
             match = re.fullmatch(r'/testenv/runs/(' + TESTENV_RUN + ')', path)
             if match:
-                code, data = test_session_helper(['run-show', ('--id', match[1]), *manage, *run_page_options(query)])
+                timing = [(f'--timing-{key}', query[name][0]) for name, key in (('sort', 'sort'), ('toffset', 'offset'))
+                          if query.get(name, [''])[0] and RUN_PAGE_OPTIONS[f'timing_{key}'].fullmatch(query[name][0])]
+                code, data = test_session_helper(['run-show', ('--id', match[1]), *manage, *run_page_options(query), *timing])
                 log = None
                 if code == 200 and manage:
                     found, log = test_session_helper(['run-log', ('--id', match[1]), '--manage'])

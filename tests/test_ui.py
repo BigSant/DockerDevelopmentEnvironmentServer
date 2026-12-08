@@ -2629,6 +2629,38 @@ class WebUiTest(Worker):
         self.assertIn('<span class="chip warn">session ending</span> its session\'s end (not executed)', body)
         self.assertIn("TEST_SESSION_BUSY_MAX_MINUTES", self.request("GET", "/testenv/settings")[2])
 
+    def test_a_runs_timing_and_a_tests_history_are_pages(self):
+        self.testenv_fixture()
+        tests = [{"test_id": f"home.spec.ts › [CODE] HOME-{number} opens", "id": f"HOME-{number}", "file": "home.spec.ts",
+                  "title": f"[CODE] HOME-{number} opens <b>", "status": "passed", "duration_ms": 1000 * (number + 1),
+                  "timing": {"totalMs": 1000 * (number + 1), "lockWaitMs": 100 * number, "source": "framework",
+                             "locks": {"customer:shopper": 100 * number}}} for number in range(25)]
+        for identifier, moment in (("run-0123456789aa", 1700000000), ("run-0123456789ab", 1700001000)):
+            directory = self.write_run(identifier, status="passed", created_at=moment, tests=tests[:3])
+            (directory / "tests.json").write_text(json.dumps(tests))
+        status, _, body = self.request("GET", "/testenv/runs/run-0123456789ab")
+        self.assertEqual(status, 200, body)
+        self.assertIn("Timing", body)
+        self.assertIn("1–20 of 25 tests, by total", body)
+        self.assertLess(body.index("HOME-24 opens"), body.index("HOME-23 opens"), "the slowest first")
+        self.assertNotIn("HOME-0 opens", body.split('id="timing"')[1], "20 at a time")
+        self.assertIn("customer:shopper", body)
+        self.assertIn('href="?sort=wait"', body)
+        self.assertIn('href="?sort=total&amp;toffset=20"', body)
+        self.assertIn("&lt;b&gt;", body)
+        body = self.request("GET", "/testenv/runs/run-0123456789ab?sort=own&toffset=20")[2]
+        self.assertIn("21–25 of 25 tests, by own", body)
+        self.assert_board_cells_labelled(body)
+        link = re.search(r'href="(/testenv/project/alpha_shop/test\?id=[^"]+)"', body)[1]
+        status, _, body = self.request("GET", html.unescape(link))
+        self.assertEqual(status, 200, body)
+        self.assertLess(body.index("run-0123456789ab"), body.index("run-0123456789aa"), "newest first")
+        self.assertIn("median", body)
+        self.assert_board_cells_labelled(body)
+        token, _ = self.new_token("agent", [self.agents_group(testenv="view")])
+        shown = self.api_call("/api/v1/runs/run-0123456789ab?timing_sort=wait", token)[2]["run"]
+        self.assertEqual((shown["timing"]["sort"], shown["timing"]["tests"][0]["id"]), ("wait", "HOME-24"))
+
     def test_a_second_session_is_a_clear_refusal_on_the_page_and_in_the_api(self):
         self.testenv_fixture()
         self.write_session()

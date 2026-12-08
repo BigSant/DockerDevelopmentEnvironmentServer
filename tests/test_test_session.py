@@ -3460,6 +3460,43 @@ class AutotestRunsTest(Base):
         self.ts.update_run(run["id"], status="failed")
         self.assertNotIn("live", self.show("run-show", f"--id={run['id']}", "--manage")["run"], "a finished run has its tests")
 
+    def test_every_tests_timing_is_kept_summed_sorted_and_followed_across_runs(self):
+        session = self.ready()
+
+        def timed(log, directory, target, *arguments, **keywords):
+            results = directory / ".generated/test/data/playwright"
+            if target == "e2e":
+                results.mkdir(parents=True, exist_ok=True)
+                specs = [
+                    {"title": "[CODE] HOME-1 opens", "file": "home.spec.ts", "line": 3, "tests": [
+                        {"status": "expected", "projectName": "project", "results": [{"status": "passed", "duration": 9000,
+                         "steps": [{"title": "Before Hooks", "duration": 7000}, {"title": "After Hooks", "duration": 500}]}]}]},
+                    {"title": "[CODE] CART-7 pays", "file": "cart.spec.ts", "line": 12, "tests": [
+                        {"status": "unexpected", "projectName": "candidate", "results": [{"status": "failed", "duration": 30000,
+                         "timing": {"totalMs": 30000, "lockWaitMs": 1000, "setupMs": 1500, "bodyMs": 28000,
+                                    "teardownMs": 500, "locks": {"customer:shopper": 1000}}}]}]}]
+                (results / "report.json").write_text(json.dumps({"stats": {"expected": 1, "unexpected": 1, "duration": 41000},
+                                                                 "suites": [{"title": "all", "file": "all", "specs": specs}]}))
+            return 0
+        run = self.run_one(session, timed)
+        shown = self.show("run-show", f"--id={run['id']}", "--manage")["run"]
+        timing = shown["timing"]
+        self.assertEqual((timing["total"], timing["tests_ms"], timing["wait_ms"], timing["source"]), (2, 39000, 8000, "mixed"))
+        self.assertEqual(timing["resources"], [{"name": "customer:shopper", "wait_ms": 1000}])
+        self.assertEqual([(row["id"], row["total_ms"], row["wait_ms"], row["own_ms"]) for row in timing["tests"]],
+                         [("CART-7", 30000, 1000, 29000), ("HOME-1", 9000, 7000, 2000)], "the slowest first")
+        waited = self.show("run-show", f"--id={run['id']}", "--manage", "--timing-sort=wait")["run"]["timing"]["tests"]
+        self.assertEqual(waited[0]["id"], "HOME-1", "its Before Hooks: no framework timing")
+        failed = next(item for item in shown["tests"] if item["id"] == "CART-7")
+        self.assertEqual((failed["duration_ms"], failed["timing"]["lockWaitMs"]), (30000, 1000))
+        self.assertEqual(self.show("run-show", f"--id={run['id']}", "--timing-sort=x", "--manage")["status"], 400)
+        again = self.run_one(session, timed)
+        history = self.show("test-history", "--project=alpha", "--test-id=cart.spec.ts › [CODE] CART-7 pays", "--manage")
+        self.assertEqual([row["run"] for row in history["runs"]], [again["id"], run["id"]], "newest first")
+        self.assertEqual((history["runs"][0]["status"], history["runs"][0]["total_ms"]), ("failed", 30000))
+        rerun = {"rerun_failed": run["id"], "workers": 1}
+        self.assertEqual(self.ts.selection_estimate(rerun, self.ts.settings()), 90, "its failed test's 30 s, a minute more")
+
     def test_a_refusal_for_changed_containers_prepares_once_and_runs_again(self):
         session = self.ready()
         run = self.run_one(session, self.fake_make(refuse_once=True))
