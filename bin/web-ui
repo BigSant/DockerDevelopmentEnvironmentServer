@@ -2682,6 +2682,7 @@ font-family:var(--mono);font-size:13px}
 .scroll{overflow-x:auto;max-width:100%;scrollbar-color:var(--scroll-thumb) transparent}
 .board .line{display:block;white-space:nowrap}
 .board .line+.line{margin-top:4px}
+.facts .line{display:block}.facts .line+.line{margin-top:4px}
 .board .line b{display:inline-block;min-width:5.4em;color:var(--dim);font-weight:600;font-size:11.5px;letter-spacing:.06em;text-transform:uppercase}
 .facts{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--rule);margin:0 0 14px}
 .facts th{width:16em;text-align:left;vertical-align:top;font-size:13px;letter-spacing:0;
@@ -5855,6 +5856,25 @@ class Page:
         rows.append(('Outbound', self.testenv_egress(session.get('egress'), session.get('egress_source'))))
         if session.get('error'):
             rows.append(('Error', f'<span class="bad">{e(session["error"])}</span>'))
+        found = session.get('diagnostics')
+        if isinstance(found, dict):
+            def state(item):
+                kind = 'ok' if item.get('status') == 'running' and str(item.get('restarts')) in ('0', '') \
+                    and not item.get('oom') else 'bad'
+                return (f'<span class="line">{lamp(kind)}<code>{e(str(item.get("name") or "?")[:120])}</code> '
+                        f'{badge(str(item.get("status") or "?")[:20], kind)}'
+                        + (f' <span class="muted">restarts {e(item.get("restarts"))}</span>'
+                           if str(item.get('restarts')) not in ('0', '', 'None') else '')
+                        + (' ' + badge('oom', 'bad') if item.get('oom') else '') + '</span>')
+            states = ''.join(state(item) for item in (found.get('containers') or [])[:16] if isinstance(item, dict))
+            logs = ', '.join(f'<code>{e(str(item)[:200])}</code>' for item in (found.get('shop_logs') or [])[:5])
+            link = (f' · <a href="/testenv/sessions/{e(session["id"])}/diagnostics">the containers\' and the shop\'s logs</a>'
+                    if self.can('testenv', 'manage') and re.fullmatch(TESTENV_SESSION, str(session.get('id') or '')) else '')
+            rows.append(('Diagnostics', f'failed at <code>{e(found.get("step") or "?")}</code>, collected '
+                                        f'{self.testenv_time(found.get("collected_at"))}{link}'
+                                        + (states or '<br><span class="muted">no container of the session was '
+                                                     'running yet</span>')
+                                        + (f'<br><span class="muted">shop logs:</span> {logs}' if logs else '')))
         if session.get('active_run'):
             rows.append(('Active run', f'<a href="/testenv/runs/{e(session["active_run"])}">{e(session["active_run"])}</a>'))
         if self.can('testenv', 'manage') and re.fullmatch(TESTENV_SESSION, str(session.get('id') or '')):
@@ -6278,25 +6298,30 @@ class Page:
                              for item in last[:20]) + '</ul>')
         return body
 
-    def testenv_session_log(self, identifier, page, error):
-        """A page of a session's log (the last one unless ?offset=), with the pages before and after it."""
-        body = '<p><a href="/testenv">← Test environments</a></p>'
+    def testenv_session_log(self, identifier, page, error, kind='log'):
+        """A page of a session's log or of a failed create's diagnostics (the last one unless ?offset=), with the pages
+        before and after it."""
+        body = f'<p><a href="/testenv/sessions/{e(identifier)}">← Session {e(identifier)}</a></p>'
+        title = 'Session log' if kind == 'log' else 'Session diagnostics'
         if error or not isinstance(page, dict):
-            return self.layout('Session log', body + f'<div class="callout bad"><p>{e(error or "no answer")}</p></div>',
+            return self.layout(title, body + f'<div class="callout bad"><p>{e(error or "no answer")}</p></div>',
                                section='testenv')
+        if kind != 'log' and not page.get('size'):
+            return self.layout(title, body + '<div class="empty">No diagnostics: they are collected when a create fails, '
+                                             'before its teardown.</div>', section='testenv')
         number = lambda key: page.get(key) if isinstance(page.get(key), int) else 0
         offset, following, total = number('offset'), number('next_offset'), number('size')
         links = []
         if offset:
-            links.append(f'<a href="/testenv/sessions/{e(identifier)}/log?offset={max(0, offset - 65536)}">← earlier</a>')
+            links.append(f'<a href="/testenv/sessions/{e(identifier)}/{kind}?offset={max(0, offset - 65536)}">← earlier</a>')
         if following < total:
-            links.append(f'<a href="/testenv/sessions/{e(identifier)}/log?offset={following}">later →</a>')
-        links.append(f'<a href="/testenv/sessions/{e(identifier)}/log">the end</a>')
+            links.append(f'<a href="/testenv/sessions/{e(identifier)}/{kind}?offset={following}">later →</a>')
+        links.append(f'<a href="/testenv/sessions/{e(identifier)}/{kind}">the end</a>')
         lines = str(page.get('log') or '').splitlines() or ['(empty)']
         body += (f'<p class="note">Session <code>{e(identifier)}</code>: bytes {offset}–{following} of {total} '
                  f'(credentials redacted). {" · ".join(links)}</p>'
                  '<div class="term"><ol>' + ''.join(f'<li>{e(line)}</li>' for line in lines) + '</ol></div>')
-        return self.layout(f'Session {identifier}: log', body, section='testenv')
+        return self.layout(f'Session {identifier}: {kind}', body, section='testenv')
 
     def testenv_sessions_table(self, sessions):
         """A project's sessions, newest first: the live one and the ended ones still readable (24 h), each to its page."""
@@ -7205,6 +7230,14 @@ TESTENV_ROUTES = (
                                                       'terminal codes removed, credentials redacted → {log, offset, '
                                                       'next_offset, size, eof}. An ended session\'s for 24 h.',
      (200, 400, 403, 404, 503)),
+    ('GET', '/test-sessions/{session}/diagnostics', 'manage', 'What a failed create left before its teardown (the session\'s '
+                                                              'diagnostics, as long as its record is readable): the failing '
+                                                              'step and error, each container of its stack (state, restarts, '
+                                                              'OOM kill, exit code) with the end of its log, and the newest '
+                                                              'shop logs (var/logs) of its PHP container, credentials '
+                                                              'redacted; a page of bytes as the log → {log, offset, '
+                                                              'next_offset, size, eof}. The session\'s diagnostics field is '
+                                                              'its summary.', (200, 400, 403, 404, 503)),
     ('POST', '/test-sessions/{session}/extend', 'manage', 'Extend a session: {minutes?} (default 120), never past 6 h from '
                                                           'its creation.', (200, 400, 404, 409, 413, 500, 503)),
     ('DELETE', '/test-sessions/{session}', 'manage', 'Destroy a session (its run is cancelled, its queue too): 202, status '
@@ -7429,16 +7462,17 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
             return (*test_session_helper(['list']), None)
         if route == '/test-sessions/{session}':
             return (*test_session_helper(['show', ('--id', session), *level]), None)
-        if route == '/test-sessions/{session}/log':
-            given = []
+        if route in ('/test-sessions/{session}/log', '/test-sessions/{session}/diagnostics'):
+            given = [('--name', 'diagnostics')] if route.endswith('/diagnostics') else []
             for key in ('offset', 'limit'):
                 text = query.get(key, [''])[0]
                 if text and (not text.isdigit() or len(text) > 13):
                     return 400, {'error': f'{key}: a number of bytes', 'status': 400}, None
                 if text:
                     given.append((f'--{key}', text))
-            return (*test_session_helper(['session-log', ('--id', session), *(given or [('--offset', '0')]),
-                                          '--manage']), None)
+            if not any(key == '--offset' for key, _ in given):
+                given.append(('--offset', '0'))
+            return (*test_session_helper(['session-log', ('--id', session), *given, '--manage']), None)
         if route == '/media-sets':
             wanted = query.get('project', [''])[0]
             if wanted and not NAME.fullmatch(wanted):
@@ -7884,7 +7918,11 @@ TESTENV_SCHEMAS = {
                                  'description': 'when make autotest-prepare made it ready (setup session-autotest-v1)'},
         'setup': {'type': ['object', 'null'], 'description': 'the setup it was created with: commit, tag'},
         'setup_rebuilt': {'type': ['boolean', 'null'], 'description': 'its create ran make build ENV=test first: setup had '
-                                                                      'changed since the last session on its host'}}},
+                                                                      'changed since the last session on its host'},
+        'diagnostics': {'type': ['object', 'null'], 'description': 'a failed create\'s diagnostics, collected before its '
+                                                                   'teardown: step, error, collected_at, bytes, containers '
+                                                                   '[{name, status, restarts, oom, exit}], shop_logs; the '
+                                                                   'text: GET /test-sessions/{session}/diagnostics'}}},
     'Run': {'type': 'object', 'required': ['id', 'kind', 'status', 'target', 'project'], 'properties': {
         'id': {'type': 'string', 'pattern': f'^{TESTENV_RUN}$'}, 'kind': {'type': 'string', 'enum': ['run', 'snapshot']},
         'status': {'type': 'string', 'enum': ['queued', 'running', 'cancelling', 'passed', 'failed', 'error', 'cancelled', 'done',
@@ -9002,7 +9040,7 @@ def handler(accounts):
             if match:
                 return self.api_stream('user', name, ['sudo', '-n', str(LIBRARY / 'bin/test-session'), 'session-report',
                                                       f'--id={match[1]}', '--format=zip', *manage], f'{match[1]}-report.zip')
-            match = re.fullmatch(r'/testenv/sessions/(' + TESTENV_SESSION + ')/log', path)
+            match = re.fullmatch(r'/testenv/sessions/(' + TESTENV_SESSION + ')/(log|diagnostics)', path)
             if match:
                 if not self.allowed(page, 'testenv', 'manage'):
                     return
@@ -9010,10 +9048,11 @@ def handler(accounts):
                 if offset and (not offset.isdigit() or len(offset) > 13):
                     return self.reply(400, page.invalid('offset: a byte offset in the log.'))
                 code, data = test_session_helper(['session-log', ('--id', match[1]), *([('--offset', offset)] if offset else []),
+                                                  *([('--name', 'diagnostics')] if match[2] == 'diagnostics' else []),
                                                   '--manage'])
                 return self.reply(200 if code == 200 else code,
                                   page.testenv_session_log(match[1], data if code == 200 else None,
-                                                           data.get('error') if code != 200 else None))
+                                                           data.get('error') if code != 200 else None, match[2]))
             match = re.fullmatch(r'/testenv/runs/(' + TESTENV_RUN + ')/log', path)
             if match:
                 if not self.allowed(page, 'testenv', 'manage'):

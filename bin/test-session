@@ -2088,8 +2088,9 @@ def archive_session(project):
     if isinstance(data, dict) and SESSION_ID.fullmatch(str(data.get('id', ''))):
         history_dir().mkdir(parents=True, exist_ok=True)
         write_json(history_dir() / f'{data["id"]}.json', data)
-        with contextlib.suppress(OSError):
-            shutil.copyfile(directory / 'log', history_dir() / f'{data["id"]}.log')
+        for name in ('log', DIAGNOSTICS):
+            with contextlib.suppress(OSError):
+                shutil.copyfile(directory / name, history_dir() / f'{data["id"]}.{name}')
     with contextlib.suppress(OSError, RuntimeError):
         remove_tree(directory)
     return not os.path.lexists(directory)
@@ -2102,7 +2103,7 @@ def public_session(data):
                                             'shop_dropped', 'step', 'error', 'created_by', 'active_run', 'domain',
                                             'client_run_id', 'memory_mb', 'playwright_memory_mb', 'host_problem',
                                             'egress', 'egress_source', 'fetch_note', 'media', 'setup', 'setup_rebuilt',
-                                            'framework')}
+                                            'framework', 'diagnostics')}
     shown['autotest_prepared_at'] = iso(data.get('autotest_prepared_at'))
     shown['host'] = data.get('host') or 'local'
     shown.update(created_at=iso(data.get('created_at')), expires_at=iso(data.get('expires_at')),
@@ -2610,10 +2611,82 @@ def create_worker(identifier):
     except Exception as error:  # noqa: BLE001 - the session must never stay "creating"
         message = redact(error.answer['error'] if isinstance(error, Refusal) else str(error))
         say(log, f'failed at {step}: {message}')
+        # What the teardown removes is looked at first: the stack's state and logs and the shop's own logs, kept beside
+        # the session's log as long as its record (GET /test-sessions/{id}/diagnostics).
+        try:
+            found = collect_diagnostics(read_json(directory / 'session.json') or data, step, message, directory)
+        except Exception as problem:  # noqa: BLE001 - diagnostics never hold the teardown back
+            say(log, f'the diagnostics could not be collected: {redact(str(problem))[:300]}')
+            found = None
         # As a destroy does: destroying first (nobody else starts a teardown), then the one cleaner (its lock).
         if update_session(project, identifier, ('creating',), status='destroying', step=step, error=message, worker=None,
-                          end_reason='failed'):
+                          end_reason='failed', diagnostics=found):
             destroy_worker(identifier)
+
+
+DIAGNOSTICS = 'diagnostics'  # a failed create's diagnostics, beside the session's log (and with it in the history)
+DIAGNOSTICS_LIMIT = 512 * 1024  # bytes of it at most
+DIAGNOSTIC_LINES = 80  # the last lines of each container's log and of each shop log
+DIAGNOSTIC_CONTAINERS = 16
+SECRET_ASSIGNMENT = re.compile(r'(?i)\b([a-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|private[_-]?key)'
+                               r'[a-z0-9_.-]*)(\s*[=:]\s*)("[^"]*"|\'[^\']*\'|\S+)')
+# In the session's PHP container (its working directory, the shop's ENV=test copy): the newest shop logs, their ends.
+SHOP_LOGS = ('cd /var/www/html 2>/dev/null || exit 0; ls -t var/logs/*.log log/*.log 2>/dev/null | head -n 3 | '
+             f'while read -r f; do echo "== $f"; tail -n {DIAGNOSTIC_LINES} -- "$f"; done')
+
+
+def diagnostic_line(text):
+    """One line of a diagnostic: terminal codes out, credentials redacted (URLs, query strings, headers and NAME=value
+    of a password, secret, token or key), at most 400 characters."""
+    return SECRET_ASSIGNMENT.sub(r'\1\2***', redact(TERMINAL_CODES.sub('', text).replace('\r', '')))[:400]
+
+
+def collect_diagnostics(data, step, message, directory):
+    """Before a failed create is torn down: the failing step and error, each container of its stack (state, restarts,
+    OOM kill, exit code) with the last DIAGNOSTIC_LINES of its log, and the newest shop logs (var/logs) from its PHP
+    container, written to the session's diagnostics file (at most DIAGNOSTICS_LIMIT, credentials redacted). Returns the
+    record's summary. Best effort: what cannot be read is said."""
+    lines = [f'{iso(now())} the session failed at {step}: {message}']
+    name = data.get('compose_project')
+    containers = (stack_containers(name) if name else []) or []
+    if not name:
+        lines.append('no stack yet: it failed before make build had a Compose project')
+    elif not containers:
+        lines.append(f'no container of {name} was found')
+    shop_logs = []
+    for item in containers[:DIAGNOSTIC_CONTAINERS]:
+        lines.append(f"== {item['name']}: {item['status']}, restarts {item['restarts']}, OOM-killed "
+                     f"{str(item['oom']).lower()}, exit {item['exit']}, started {item['started']}")
+        try:
+            logs = subprocess.run(['docker', 'logs', '--tail', str(DIAGNOSTIC_LINES), item['name']], capture_output=True,
+                                  text=True, errors='replace', timeout=30, env=child_environment())
+            lines += [f'  {diagnostic_line(line)}' for line in (logs.stdout + logs.stderr).splitlines()[-DIAGNOSTIC_LINES:]]
+        except (OSError, subprocess.TimeoutExpired) as error:
+            lines.append(f'  its log could not be read ({error})')
+        if 'php-fpm' in item['name'] and item['status'] == 'running':
+            try:
+                found = subprocess.run(['docker', 'exec', item['name'], 'sh', '-c', SHOP_LOGS], capture_output=True,
+                                       text=True, errors='replace', timeout=30, env=child_environment()).stdout
+            except (OSError, subprocess.TimeoutExpired) as error:
+                lines.append(f'  the shop\'s logs could not be read ({error})')
+                continue
+            for line in found.splitlines()[:4 * (DIAGNOSTIC_LINES + 1)]:
+                if line.startswith('== '):
+                    shop_logs.append(line[3:][:200])
+                    lines.append(f'== shop log {diagnostic_line(line[3:])} (in {item["name"]})')
+                else:
+                    lines.append(f'  {diagnostic_line(line)}')
+    text = '\n'.join(lines).encode('utf-8', 'replace')[:DIAGNOSTICS_LIMIT]
+    path = directory / DIAGNOSTICS
+    with contextlib.suppress(FileNotFoundError):
+        path.unlink()
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o640)
+    with os.fdopen(descriptor, 'wb') as handle:
+        handle.write(text + b'\n')
+    return {'step': step, 'error': message[:MESSAGE_LIMIT], 'collected_at': iso(now()), 'bytes': len(text) + 1,
+            'containers': [{key: item[key] for key in ('name', 'status', 'restarts', 'oom', 'exit')}
+                           for item in containers[:DIAGNOSTIC_CONTAINERS]],
+            'shop_logs': shop_logs}
 
 
 def check_networks(project_name):
@@ -3459,14 +3532,14 @@ def run_log_range(identifier, offset, limit):
     return log_range(run_dir(identifier), 'log', offset, limit)
 
 
-def session_log_range(identifier, offset=None, limit=LOG_PAGE):
+def session_log_range(identifier, offset=None, limit=LOG_PAGE, name='log'):
     """A page of a test session's log as run_log_range gives a run's: what its create did, step by step (clone, build,
     test-init, test-prepare with the data set, the media set and the after-load scripts' output, e2e-install), why it
     failed, its teardown. A live session's own log, an ended one's from the history (24 h). Without offset the last
     page (from a whole line)."""
     data = find_session(identifier)
     live = any(item['id'] == identifier for item in sessions())
-    base, name = (session_dir(data['project']), 'log') if live else (history_dir(), f'{identifier}.log')
+    base, name = (session_dir(data['project']), name) if live else (history_dir(), f'{identifier}.{name}')
     return log_range(base, name, offset, limit)
 
 
@@ -5458,6 +5531,7 @@ def reconcile_history():
         if now() - int(data.get('ended_at') or data.get('created_at') or 0) > 86400:
             path.unlink(missing_ok=True)
             path.with_suffix('.log').unlink(missing_ok=True)
+            path.with_suffix(f'.{DIAGNOSTICS}').unlink(missing_ok=True)
             with contextlib.suppress(OSError, RuntimeError):
                 remove_tree(archived_results(path.stem))
             removed.append(f'forgot {path.stem}')
@@ -6032,7 +6106,9 @@ def dispatch(options):
         limit = LOG_PAGE if options.limit is None else options.limit
         if (options.offset is not None and not 0 <= options.offset <= 1 << 40) or not 1 <= limit <= LOG_PAGE_MAX:
             raise Refusal(400, f'offset: a byte offset, limit: 1–{LOG_PAGE_MAX} bytes')
-        return answer({'session': options.id, **session_log_range(options.id, options.offset, limit)})
+        if options.name not in (None, 'log', DIAGNOSTICS):
+            raise Refusal(400, f'name: log or {DIAGNOSTICS}')
+        return answer({'session': options.id, **session_log_range(options.id, options.offset, limit, options.name or 'log')})
     if command == 'settings':
         return answer(settings_view())
     if command in ('origin', 'fetch'):

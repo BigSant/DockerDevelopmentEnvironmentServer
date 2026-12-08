@@ -1457,8 +1457,9 @@ with an error, there is no "Run"). One action runs at a time; its page refreshes
 reads, "manage" acts – the API's permission, the same groups). The pages run the API's own requests (`testenv_request`
 and `bin/test-session`, the same validation and audit lines), each action previewed first and run on "Run":
 - **`/testenv`** – every project: its session (state, commits, data set, expiry, URL, memory counted) and its newest runs.
-- **`/testenv/sessions/<id>`** – one session by its id, live or ended (while its record is readable, 24 h): its facts, its
-  runs, its *Log* ("manage") and its **unified report** (`/testenv/sessions/<id>/report`: the gate, the cases per outcome,
+- **`/testenv/sessions/<id>`** – one session by its id, live or ended (while its record is readable, 24 h): its facts (a
+  failed create's diagnostics: the step, its containers' states, the shop logs read, and with "manage" their text at
+  `/testenv/sessions/<id>/diagnostics`), its runs, its *Log* ("manage") and its **unified report** (`/testenv/sessions/<id>/report`: the gate, the cases per outcome,
   the failed and blocked ones by category – `defect`, `question`, `environment`, unannotated, each a filter –, its kinds,
   and its cases 200 a page, by default the ones that did not pass, with their annotations, file:line and error;
   *Download report.zip*, the HTML report).
@@ -1868,7 +1869,15 @@ create is running too, so a destroy or the timer stops it.
 - **`expired`**: the timer reached `expires_at` and tore the session down itself. **`destroyed`**: the same after a
   `DELETE`, or by the timer when free space under `$WORK` or Docker's data root fell below `TEST_DISK_FLOOR_MB` (4096) or
   the session's tree grew over `TEST_SESSION_TREE_MB` (12288; what `setup` can read of it) – `error` says why.
-  **`failed`**: creating stopped (`step` and `error` say where and why) and was torn down. A teardown (its run
+  **`failed`**: creating stopped (`step` and `error` say where and why) and was torn down. Before that teardown its
+  **diagnostics** are collected: the failing step and error, each container of its stack (state, restarts, OOM kill, exit
+  code) with the last 80 lines of its log, and the newest shop logs (`var/logs/*.log`, else `log/*.log`, the last 80
+  lines of 3) read in its PHP container – credentials redacted (URLs' user:password, secret query strings, `Cookie` and
+  `Authorization`, `NAME=value` of a password, secret, token or key), at most 512 KiB, in the file `diagnostics` beside
+  the session's log, kept with it as long as the record (the history too). The session's `diagnostics` is its summary
+  (`step`, `error`, `collected_at`, `bytes`, `containers`, `shop_logs`); `GET /test-sessions/{id}/diagnostics`
+  ("manage") pages the text as the log; the UI shows the summary on the session and project pages and the text at
+  `/testenv/sessions/<id>/diagnostics`. A teardown (its run
   cancelled, its command stopped, `docker compose down --volumes` of its `-test` and `-local` projects (only containers with this session's
   label), the images it built removed (those named after its `PROJECT_NAME`, `<project>-<12 hex of its id>-…`; the
   teardown is not done while one is left), `repo/` and `content/` deleted) that does not complete stays
@@ -2109,6 +2118,7 @@ schemas):
 | `POST /test-sessions` | testenv: manage | `202 {"session": Session}` (status `creating`); `400`, `404`, `409`, `503` |
 | `GET /test-sessions/{id}` | testenv: view | `{"session": Session, "runs": [Run…]}` (each run with its `client_run_id`) |
 | `GET /test-sessions/{id}/log` | testenv: manage | `{"log", "offset", "next_offset", "size", "eof"}`: a page of the session's log as for a run (`?offset=&limit=`, whole lines, credentials redacted): the create's steps, `make test-prepare` with the data set, the media set and the after-load scripts' output, why it failed; an ended session's for 24 h. The UI: the session's *Log* (`/testenv/sessions/{id}/log`, the last page first) |
+| `GET /test-sessions/{id}/diagnostics` | testenv: manage | `{"log", "offset", "next_offset", "size", "eof"}`: a page of a failed create's diagnostics (collected before its teardown: the step, the stack's containers and their logs' ends, the shop's `var/logs`; credentials redacted), as long as its record is readable. The UI: `/testenv/sessions/{id}/diagnostics` |
 | `POST /test-sessions/{id}/extend` | testenv: manage | `200 {"session": Session}`; body `{"minutes": 120}` |
 | `DELETE /test-sessions/{id}` | testenv: manage | `202 {"session": Session}` (status `destroying`; later `destroyed`) |
 | `POST /test-sessions/{id}/snapshot` | testenv: manage | `200 {"run": Run}` with `snapshot`; body `{"path": "/", "role": "guest"}` |
@@ -2166,7 +2176,8 @@ Session fields beyond those: `step`, `error` (credentials redacted), `env_branch
 that failed after it says it too), `reachable`, `shop_ref_used` (the ref the shop code came from: `shop_ref`, else, in
 one repository, the deploy branch, with a code repository of its own that repository's current branch in the build
 root – its `HEAD` as `git symbolic-ref` reads it, the commit when detached; never assumed), `framework`,
-`autotest_prepared_at`, `setup` (`commit`, `tag` it was created with), `setup_rebuilt`. Run fields beyond those:
+`autotest_prepared_at`, `setup` (`commit`, `tag` it was created with), `setup_rebuilt`, `diagnostics` (a failed create's,
+above). Run fields beyond those:
 `step`, `session`/`environment`, `url`, `tests_commit`, `shop_commit`, `cancelled_by`, `grep`/`grep_invert` (what
 Playwright got), `files`, `deploy_check`, `stage_write_safe`, `patch_sha256`, `patch_files`, `client_run_id`, `roles`,
 `created_by`, `started_at`, `finished_at`, `workers`, `memory_mb`, and when done `summary` `{passed, failed, flaky,

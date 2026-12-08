@@ -66,6 +66,7 @@ case "$1 $2" in
   "stats --no-stream") cat "$here/stats.txt" 2>/dev/null; exit 0;;
   "inspect --format") cat "$here/stack.inspect" 2>/dev/null; exit 0;;
   "logs --tail") cat "$here/proxy.log" 2>/dev/null; exit 0;;
+  "exec "*) cat "$here/shop.log" 2>/dev/null; exit 0;;
   "events --filter") cat "$here/events.oom" 2>/dev/null; exit 0;;
   "compose -p")
     case "$*" in *" down "*) exit "$(cat "$here/down.exit" 2>/dev/null || echo 0)";; esac;;
@@ -929,7 +930,9 @@ class WorkerTest(Base):
             "/alpha-x-test-php-fpm\trunning\t0\tfalse\t0\t2026-12-02T10:00:00Z\n"
             "/alpha-x-test-nginx-proxy\trestarting\t33\tfalse\t1\t2026-12-02T10:05:00Z\n")
         (fakebin / "proxy.log").write_text("nginx: [emerg] could not build server_names_hash, you should increase "
-                                           "server_names_hash_bucket_size: 64\n")
+                                           "server_names_hash_bucket_size: 64\nDB_PASSWORD=hunter2 url=https://u:pw@db.example\n")
+        (fakebin / "shop.log").write_text("== var/logs/prod.log\n[2026-12-02] app.CRITICAL: Uncaught PrestaShopException "
+                                          "api_key: abc123\n")
         with patch.object(self.ts, "STEADY_RECHECK", 0):
             session, _ = self.ready_session()
         self.assertEqual((session["status"], session["step"]), ("failed", "e2e-install"))
@@ -940,6 +943,21 @@ class WorkerTest(Base):
         text = log.read_text()
         self.assertIn("alpha-x-test-php-fpm: running, restarts 0", text)
         self.assertIn("could not build server_names_hash", text)
+        # Before the teardown: the step, every container with its log's end, the shop's own logs - kept with the record.
+        found = self.ts.public_session(session)["diagnostics"]
+        self.assertEqual((found["step"], found["shop_logs"]), ("e2e-install", ["var/logs/prod.log"]))
+        self.assertEqual([(item["name"], item["status"]) for item in found["containers"]],
+                         [("alpha-x-test-php-fpm", "running"), ("alpha-x-test-nginx-proxy", "restarting")])
+        page = self.ts.session_log_range(session["id"], 0, 65536, "diagnostics")["log"]
+        self.assertIn("the session failed at e2e-install", page)
+        self.assertIn("== alpha-x-test-nginx-proxy: restarting, restarts 33", page)
+        self.assertIn("app.CRITICAL: Uncaught PrestaShopException", page)
+        for secret in ("hunter2", "abc123", "u:pw@"):
+            self.assertNotIn(secret, page, "credentials redacted")
+        self.assertIn("DB_PASSWORD=***", page)
+        self.ts.archive_session("alpha")
+        self.assertIn("app.CRITICAL", self.ts.session_log_range(session["id"], 0, 65536, "diagnostics")["log"],
+                      "in the history with its record")
 
     def test_a_steady_stack_is_made_ready(self):
         fakebin = self.root / "fakebin"

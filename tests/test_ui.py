@@ -2298,6 +2298,40 @@ class WebUiTest(Worker):
         self.assertEqual(status, 404)
         self.assertIn("there is no session ts-00000000000f", body)
 
+    def test_a_failed_creates_diagnostics_are_shown_with_its_session(self):
+        self.testenv_fixture()
+        directory = self.write_session(status="failed", step="test-prepare", error="make test-prepare failed",
+                                       ended_at=int(time.time()), diagnostics={
+                                           "step": "test-prepare", "error": "make test-prepare failed",
+                                           "collected_at": "2026-12-08T10:00:00Z", "bytes": 80,
+                                           "containers": [{"name": "alpha-x-test-php-fpm", "status": "running", "restarts": "0",
+                                                           "oom": False, "exit": "0"},
+                                                          {"name": "alpha-x-test-database", "status": "exited", "restarts": "2",
+                                                           "oom": True, "exit": "137"}],
+                                           "shop_logs": ["var/logs/prod.log"]})
+        (directory / "diagnostics").write_text("the session failed at test-prepare\n== shop log var/logs/prod.log\n"
+                                               "  app.CRITICAL: <b>boom</b>\n")
+        for path in ("/testenv/project/alpha_shop", "/testenv/sessions/ts-0123456789ab"):
+            with self.subTest(path=path):
+                body = self.request("GET", path)[2]
+                self.assertIn("failed at <code>test-prepare</code>", body)
+                self.assertIn('<code>alpha-x-test-database</code> <span class="chip bad">exited</span>', body)
+                self.assertIn("<code>var/logs/prod.log</code>", body)
+                self.assertIn('href="/testenv/sessions/ts-0123456789ab/diagnostics"', body)
+        status, _, body = self.request("GET", "/testenv/sessions/ts-0123456789ab/diagnostics")
+        self.assertEqual(status, 200, body)
+        self.assertIn("app.CRITICAL: &lt;b&gt;boom&lt;/b&gt;", body)
+        watcher, _ = self.user_with("watcher", testenv="view")
+        self.assertEqual(self.request("GET", "/testenv/sessions/ts-0123456789ab/diagnostics", login=watcher)[0], 403)
+        self.assertNotIn("/diagnostics", self.request("GET", "/testenv/sessions/ts-0123456789ab", login=watcher)[2],
+                         "view: the summary, not the logs")
+        token, _ = self.new_token("agent", [self.agents_group(testenv="manage")])
+        status, _, answer = self.api_call("/api/v1/test-sessions/ts-0123456789ab/diagnostics", token)
+        self.assertEqual(status, 200, answer)
+        self.assertIn("app.CRITICAL", answer["log"])
+        status, _, answer = self.api_call("/api/v1/test-sessions/ts-0123456789ab", token)
+        self.assertEqual(answer["session"]["diagnostics"]["step"], "test-prepare")
+
     def test_the_tests_pages_say_where_a_session_runs_and_check_the_test_server(self):
         self.testenv_fixture()
         directory = self.tree.root / "test-sessions/alpha_shop"
