@@ -67,6 +67,13 @@ case "$1 $2" in
   "inspect --format") cat "$here/stack.inspect" 2>/dev/null; exit 0;;
   "logs --tail") cat "$here/proxy.log" 2>/dev/null; exit 0;;
   "exec "*) cat "$here/shop.log" 2>/dev/null; exit 0;;
+  "run --rm")
+    # A throwaway root container that empties a directory (find /target -mindepth 1 -delete): as root would.
+    case "$*" in *"--entrypoint find"*)
+      source=$(printf '%s' "$*" | sed -n 's/.*--volume \([^ ]*\):\/target .*/\1/p')
+      [ -z "$source" ] || { chmod -R u+w "$source"; find "$source" -mindepth 1 -delete; };;
+    esac
+    exit 0;;
   "events --filter") cat "$here/events.oom" 2>/dev/null; exit 0;;
   "compose -p")
     case "$*" in *" down "*) exit "$(cat "$here/down.exit" 2>/dev/null || echo 0)";; esac;;
@@ -1291,6 +1298,26 @@ class RemoteTargetTest(Base):
         self.assertEqual(self.ts.find_session(session["id"])["status"], "destroyed")
         self.assertFalse(there.exists(), "its copy on the remote is removed")
         self.assertTrue(any(line.startswith("ssh://tests@vm.example compose -p alpha-") and " down " in line for line in self.hosts()))
+
+    def test_root_owned_files_of_a_remote_copy_are_removed_through_a_container_there(self):
+        session = self.ready()
+        there = self.remote / "test-sessions/alpha"
+        locked = there / "content/written-as-root"
+        locked.mkdir(parents=True)
+        (locked / "cache.bin").write_text("x")
+        locked.chmod(0o555)  # the login user cannot remove what is in it (a container wrote it as root)
+        self.addCleanup(lambda: locked.exists() and locked.chmod(0o755))
+        (self.root / "fakebin/images.txt").write_text("playwright-1.61.1-s0123456789ab:latest\n")
+        self.ts.destroy(session["id"], "t", wait=True)
+        self.assertEqual(self.ts.find_session(session["id"])["status"], "destroyed",
+                         (self.ts.SESSIONS / ".history" / f"{session['id']}.log").read_text()[-2000:]
+                         if (self.ts.SESSIONS / ".history" / f"{session['id']}.log").exists() else "")
+        self.assertFalse(there.exists())
+        removal = [line for line in self.hosts() if "--entrypoint find" in line]
+        self.assertEqual(len(removal), 1, self.hosts())
+        self.assertTrue(removal[0].startswith("ssh://tests@vm.example run --rm --network none --user 0 --security-opt "
+                                              "no-new-privileges:true"), "on the remote's daemon, confined")
+        self.assertIn(f"--volume {there}:/target", removal[0], "it sees that directory only")
 
     def test_an_unreachable_host_is_said_and_never_destroys_by_a_floor_it_cannot_read(self):
         session = self.ready()

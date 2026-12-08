@@ -1762,7 +1762,11 @@ created on (`host`, in the API and the pages); the next one follows a changed ta
   refused (`503 host_unconfigured`) unless `TEST_SHARED_HOSTS` names it (the operator's acceptance, per host; Test
   settings). `TEST_HOST_ROLE` and `TEST_SESSIONS_SHARE_PRODUCTION_HOST` are about this host only.
 - *Unreachable:* a session whose host does not answer shows `host_problem` (never destroyed for a disk floor it cannot
-  read); a teardown that cannot reach it stays `destroying` with `cleanup` saying so and is tried again every minute.
+  read); a teardown that cannot reach it stays `destroying` with `cleanup` saying so (the session's `cleanup`, the UI's
+  *Teardown* fact) and is tried again every minute. The session's copy there is removed with `rm -rf` over SSH; what the
+  login user cannot remove (files a container wrote as root) is removed as on this host: through a throwaway container
+  on that host's daemon (the Playwright image, `--network none --user 0 --security-opt no-new-privileges:true`, only that
+  directory mounted, `find -mindepth 1 -delete`), then `rm -rf` again.
 - *Not supported there (yet):* `storage_states` (Vault's handoff is on this host: `400 storage_state_unsupported`);
   `TEST_RUN_DISK_MB` is checked once a run's results are back, not while it runs; the slice `setup_server_tests.slice`
   bounds the containers there only when that host has one (bin/install-ui is not run there); reconcile removes orphaned
@@ -2220,7 +2224,7 @@ schemas):
   want of capacity (`"capacity": true`) `Retry-After: 60`; without the header wait 2 s, then double it, for about two
   minutes in all.
 
-Session fields beyond those: `step`, `error` (credentials redacted), `env_branch`, `shop_commit`, `shop_dropped`,
+Session fields beyond those: `step`, `error` (credentials redacted), `cleanup` (why a teardown is not complete yet), `env_branch`, `shop_commit`, `shop_dropped`,
 `client_run_id`, `ready_at`, `ended_at`, `created_by`, `active_run`, `domain` (from `make test-init` on, so a session
 that failed after it says it too), `reachable`, `shop_ref_used` (the ref the shop code came from: `shop_ref`, else, in
 one repository, the deploy branch, with a code repository of its own that repository's current branch in the build

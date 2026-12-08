@@ -5984,6 +5984,9 @@ class Page:
         rows.append(('Outbound', self.testenv_egress(session.get('egress'), session.get('egress_source'))))
         if session.get('error'):
             rows.append(('Error', f'<span class="bad">{e(session["error"])}</span>'))
+        if session.get('cleanup'):
+            rows.append(('Teardown', f'<span class="warn">{e(session["cleanup"])}</span> <span class="muted">· tried again '
+                                     'every minute</span>'))
         found = session.get('diagnostics')
         if isinstance(found, dict):
             def state(item):
@@ -8216,6 +8219,8 @@ TESTENV_SCHEMAS = {
         'setup': {'type': ['object', 'null'], 'description': 'the setup it was created with: commit, tag'},
         'setup_rebuilt': {'type': ['boolean', 'null'], 'description': 'its create ran make build ENV=test first: setup had '
                                                                       'changed since the last session on its host'},
+        'cleanup': {'type': ['string', 'null'], 'description': 'while a teardown is not complete (destroying): why, e.g. '
+                                                               'its remote test host cannot be reached'},
         'diagnostics': {'type': ['object', 'null'], 'description': 'a failed create\'s diagnostics, collected before its '
                                                                    'teardown: step, error, collected_at, bytes, containers '
                                                                    '[{name, status, restarts, oom, exit}], shop_logs; the '

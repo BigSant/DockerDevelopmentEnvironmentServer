@@ -2103,7 +2103,7 @@ def public_session(data):
                                             'shop_dropped', 'step', 'error', 'created_by', 'active_run', 'domain',
                                             'client_run_id', 'memory_mb', 'playwright_memory_mb', 'host_problem',
                                             'egress', 'egress_source', 'fetch_note', 'media', 'setup', 'setup_rebuilt',
-                                            'framework', 'diagnostics')}
+                                            'framework', 'diagnostics', 'cleanup')}
     shown['autotest_prepared_at'] = iso(data.get('autotest_prepared_at'))
     shown['host'] = data.get('host') or 'local'
     shown.update(created_at=iso(data.get('created_at')), expires_at=iso(data.get('expires_at')),
@@ -2786,13 +2786,31 @@ def teardown(data, log):
             return False
         if remote:
             # The session's copy there (its clone, data directories, ENV=test's copy and data), then this host's.
-            target = shlex.quote(f'{remote["path"]}/test-sessions/{data["project"]}')
+            place = f'{remote["path"]}/test-sessions/{data["project"]}'
+            target = shlex.quote(place)
             code, answer = ssh_answer(f'rm -rf -- {target} && test ! -e {target}', timeout=600)
+            if code and remove_remote_root_files(place, log):
+                code, answer = ssh_answer(f'rm -rf -- {target} && test ! -e {target}', timeout=600)
             if code:
                 TEARDOWN_PROBLEM['text'] = f'{remote["host"]}: {target} could not be removed ({answer.strip()[-200:]})'
                 say(log, TEARDOWN_PROBLEM['text'])
                 return False
         return True
+
+
+def remove_remote_root_files(place, log):
+    """What the login user of a remote test target cannot remove of a session's copy there (files a container wrote as
+    root): removed as remove_tree does here, through a throwaway container on that host's daemon (DOCKER_HOST, this
+    process's remote) that sees that directory only, no network, no new privileges. True when it ran."""
+    image = playwright_image()
+    if not image:
+        say(log, f'{place}: files of another account and no image there to remove them with')
+        return False
+    result = subprocess.run(['docker', 'run', '--rm', '--network', 'none', '--user', '0', '--security-opt',
+                             'no-new-privileges:true', '--entrypoint', 'find', '--volume', f'{place}:/target', image, '/target',
+                             '-mindepth', '1', '-delete'], capture_output=True, text=True, timeout=600, env=child_environment())
+    say(log, f'{place}: files of another account removed through a container there (exit {result.returncode})')
+    return True
 
 
 def teardown_here(data, log):

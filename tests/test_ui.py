@@ -2382,6 +2382,11 @@ class WebUiTest(Worker):
                 self.assertIn('<code>alpha-x-test-database</code> <span class="chip bad">exited</span>', body)
                 self.assertIn("<code>var/logs/prod.log</code>", body)
                 self.assertIn('href="/testenv/sessions/ts-0123456789ab/diagnostics"', body)
+        directory = self.write_session(status="destroying", cleanup="the remote test host vm.example cannot be reached")
+        self.assertIn("the remote test host vm.example cannot be reached</span> <span class=\"muted\">· tried again",
+                      self.request("GET", "/testenv/sessions/ts-0123456789ab")[2], "an incomplete teardown says why")
+        self.write_session(status="failed", step="test-prepare", ended_at=int(time.time()), diagnostics={
+            "step": "test-prepare", "collected_at": "2026-12-08T10:00:00Z", "containers": [], "shop_logs": []})
         status, _, body = self.request("GET", "/testenv/sessions/ts-0123456789ab/diagnostics")
         self.assertEqual(status, 200, body)
         self.assertIn("app.CRITICAL: &lt;b&gt;boom&lt;/b&gt;", body)
