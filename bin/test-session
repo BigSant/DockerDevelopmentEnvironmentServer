@@ -2035,6 +2035,51 @@ def find_session(identifier):
     raise Refusal(404, f'there is no session {identifier}')
 
 
+def archived_results(identifier):
+    """Where an ended session's unified run report is kept by its id (its results' report/, moved there by its teardown),
+    as long as its record stays readable."""
+    return history_dir() / f'{identifier}.results'
+
+
+def session_results(session):
+    """A session's results directory in its clone (.generated/test/data/playwright, where its unified report/ is), or
+    None once the clone is gone."""
+    directory = session_dir(session['project']) / (session.get('clone') or 'repo')
+    for relative in ('app', 'app/docker', '.'):
+        if (directory / relative / 'Makefile').is_file():
+            return directory / relative / '.generated/test/data/playwright'
+    return None
+
+
+def archive_report(data, log):
+    """At a teardown, before the clone is deleted: the session's unified run report (report/) moved by its id beside the
+    history, so GET /test-sessions/{id}/report serves this session's own report as long as its record is readable. No
+    component of it may be a symlink; one that cannot be moved is said in the log and the teardown goes on."""
+    results = session_results(data)
+    if results is None:
+        return
+    try:
+        inside_managed(results / REPORT_DIRECTORY)
+        if not stat.S_ISDIR(os.lstat(results / REPORT_DIRECTORY).st_mode):
+            return
+    except FileNotFoundError:
+        return
+    except (OSError, RuntimeError) as error:
+        say(log, f'its unified report is not kept: {error}')
+        return
+    target = archived_results(data['id'])
+    try:
+        with contextlib.suppress(OSError, RuntimeError):
+            remove_tree(target)
+        target.mkdir(parents=True, mode=0o750)
+        os.rename(results / REPORT_DIRECTORY, target / REPORT_DIRECTORY)
+        say(log, f'its unified report is kept for as long as its record ({target.name})')
+    except OSError as error:
+        say(log, f'its unified report could not be kept ({error.strerror or error})')
+        with contextlib.suppress(OSError, RuntimeError):
+            remove_tree(target)
+
+
 def archive_session(project):
     """Under the sessions' lock: the project's ended session's record and log into the history; its directory removed.
     False when the directory cannot be removed yet."""
@@ -2694,6 +2739,7 @@ def teardown_here(data, log):
             return False
         if current.get('base_name') and name.endswith('-test') and not remove_session_images(name[:-len('-test')], log):
             return False
+    archive_report(current, log)  # this session's own report outlives its clone (GET /test-sessions/{id}/report)
     for path in (directory / 'repo', directory / 'content'):
         with contextlib.suppress(OSError, RuntimeError):
             remove_tree(path)
@@ -4811,18 +4857,21 @@ def cancel_run_here(identifier, why, by=None, final='cancelled'):
 
 
 def report_place(identifier, manage):
-    """The directory of a session's unified run report (its results' report/: on a remote test target the copy fetched
-    after each run). Its cases' titles, errors and steps are page text: of a session where a run used storage states,
-    only "manage" reads it."""
+    """The directory of THIS session's unified run report: its clone's results (on a remote test target the copy fetched
+    after each run) while it is the project's live record and has its clone, else the report its teardown kept by its id
+    (never another session's of the project). Its cases' titles, errors and steps are page text: of a session where a
+    run used storage states, only "manage" reads it."""
     session = find_session(identifier)
     if not manage and any(item.get('roles') for item in runs(session['id'], limit=200)):
         raise Refusal(403, 'a run of this session used storage states: its report needs the permission "manage" of Test '
                            'environments')
-    directory = session_dir(session['project']) / (session.get('clone') or 'repo')
-    for relative in ('app', 'app/docker', '.'):
-        if (directory / relative / 'Makefile').is_file():
-            return session, directory / relative / '.generated/test/data/playwright'
-    raise Refusal(404, f'session {identifier} has no report (its clone is gone)')
+    current = read_json(session_dir(session['project']) / 'session.json') or {}
+    results = session_results(session) if current.get('id') == identifier else None
+    if results is not None:
+        return session, results
+    if archived_results(identifier).is_dir():
+        return session, archived_results(identifier)
+    raise Refusal(404, f'session {identifier} has no report (it ended and no report of it was kept)')
 
 
 def session_report(identifier, manage, kind):
@@ -5401,14 +5450,24 @@ def reconcile_session_here(data, limits, floor):
 
 
 def reconcile_history():
-    """Ended sessions' records and logs are kept 24 h after they ended."""
+    """Ended sessions' records, logs and kept reports stay 24 h after they ended; a kept report whose record is gone
+    (neither a project's record nor the history has its id) is removed."""
     removed = []
     for path in sorted(history_dir().glob('ts-*.json')) if history_dir().is_dir() else []:
         data = read_json(path) or {}
         if now() - int(data.get('ended_at') or data.get('created_at') or 0) > 86400:
             path.unlink(missing_ok=True)
             path.with_suffix('.log').unlink(missing_ok=True)
+            with contextlib.suppress(OSError, RuntimeError):
+                remove_tree(archived_results(path.stem))
             removed.append(f'forgot {path.stem}')
+    known = {item['id'] for item in sessions(history=True)}
+    for path in sorted(history_dir().glob('ts-*.results')) if history_dir().is_dir() else []:
+        identifier = path.name[:-len('.results')]
+        if SESSION_ID.fullmatch(identifier) and identifier not in known:
+            with contextlib.suppress(OSError, RuntimeError):
+                remove_tree(path)
+                removed.append(f'removed the kept report of {identifier}')
     return removed
 
 
@@ -5893,7 +5952,15 @@ def dispatch(options):
         session, created = create(options)
         return answer({'session': session, 'created': created})
     if command == 'list':
-        return answer({'sessions': [public_session(item) for item in sessions()]})
+        if options.project is None:
+            return answer({'sessions': [public_session(item) for item in sessions()]})
+        if not NAME.fullmatch(options.project):
+            raise Refusal(400, 'project: a project name')
+        # One project's: its record and the ended ones still readable (24 h), newest first.
+        found = list({item['id']: item for item in reversed(sessions(history=True))
+                      if item.get('project') == options.project}.values())  # the project's own record wins
+        found.sort(key=lambda item: int(item.get('created_at') or 0), reverse=True)
+        return answer({'sessions': [public_session(item) for item in found]})
     if command == 'show':
         session = find_session(options.id)
         return answer({'session': public_session(session), 'runs': runs(session['id'], full=options.manage)})

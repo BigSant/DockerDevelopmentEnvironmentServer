@@ -30,6 +30,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from unittest.mock import patch
 from urllib.parse import urlencode
 
@@ -922,7 +923,7 @@ class WebUiTest(Worker):
         self.assertIsNotNone(match, self.stderr.read_text())
         return int(match[1])
 
-    def request(self, method, path, form=None, login=("admin", PASSWORD), headers=None):
+    def request(self, method, path, form=None, login=("admin", PASSWORD), headers=None, raw=False):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
         sent = {"Host": f"127.0.0.1:{self.port}", **(headers or {})}
         if login:
@@ -932,7 +933,10 @@ class WebUiTest(Worker):
             sent["Content-Type"] = "application/x-www-form-urlencoded"
         connection.request(method, path, body=body, headers=sent)
         response = connection.getresponse()
-        result = response.status, dict(response.getheaders()), response.read().decode()
+        data = response.read()
+        result = response.status, dict(response.getheaders()), data.decode(errors="replace" if raw else "strict")
+        if raw:
+            result = (*result[:2], data)
         connection.close()
         return result
 
@@ -2221,6 +2225,78 @@ class WebUiTest(Worker):
         self.assertEqual(status, 403, body)
         self.assertIn("written by root only", body)
         self.assertIn("settings-set TEST_BUILD_CACHE_GB=20 (asked)", self.log.read_text())
+
+    def write_session(self, **fields):
+        directory = self.tree.root / "test-sessions/alpha_shop"
+        directory.mkdir(parents=True, exist_ok=True)
+        data = {"id": "ts-0123456789ab", "project": "alpha_shop", "status": "ready", "db": "dataset:dev",
+                "created_at": 1700000000, "expires_at": 4102444800, **fields}
+        (directory / "session.json").write_text(json.dumps(data))
+        return directory
+
+    def test_a_sessions_page_and_its_unified_report_by_category(self):
+        self.testenv_fixture()
+        directory = self.write_session()
+        results = directory / "repo/app/.generated/test/data/playwright"
+        (results / "report").mkdir(parents=True)
+        (directory / "repo/app/Makefile").write_text("")
+        hostile = "<script>alert(1)</script>"
+        cases = {"e2e:CART-7": {"id": "e2e:CART-7", "kind": "e2e", "title": "[CODE] CART-7 pays " + hostile, "outcome": "failed",
+                                "file": "cart.spec.ts", "line": 12, "error": {"message": "expected 10"},
+                                "annotations": [{"type": "defect", "description": "the voucher is ignored"}]},
+                 "e2e:GT-6": {"id": "e2e:GT-6", "kind": "e2e", "title": "[CODE] GT-6 tracks", "outcome": "failed",
+                              "annotations": [{"type": "environment", "description": "no API key on this copy"}]},
+                 "e2e:Q-1": {"id": "e2e:Q-1", "kind": "e2e", "title": "[CODE] Q-1 asks", "outcome": "blocked",
+                             "annotations": [{"type": "question"}]},
+                 "e2e:U-1": {"id": "e2e:U-1", "kind": "e2e", "title": "[CODE] U-1 plain", "outcome": "failed"},
+                 "e2e:HOME-1": {"id": "e2e:HOME-1", "kind": "e2e", "title": "[CODE] HOME-1 opens", "outcome": "passed"}}
+        (results / "report/report.json").write_text(json.dumps({"cases": cases, "gate": {"verdict": "fail", "reasons": ["4 failed"]},
+                                                               "kinds": {"e2e": {"status": "failed", "counts": {"failed": 3}}}}))
+        (results / "report/index.html").write_text("<html></html>")
+        self.write_run("run-0123456789ab")
+        history = self.tree.root / "test-sessions/.history"
+        history.mkdir(parents=True)
+        (history / "ts-00000000000a.json").write_text(json.dumps({
+            "id": "ts-00000000000a", "project": "alpha_shop", "status": "failed", "step": "test-prepare", "db": "dataset:dev",
+            "created_at": 1600000000, "ended_at": int(time.time())}))
+        status, _, body = self.request("GET", "/testenv/project/alpha_shop")
+        self.assertIn('href="/testenv/sessions/ts-0123456789ab"', body, "the session's id links to its page")
+        self.assertIn('href="/testenv/sessions/ts-00000000000a"', body, "and the ended sessions still readable")
+        self.assertIn("at test-prepare", body)
+        self.assertLess(body.index("ts-0123456789ab"), body.index("ts-00000000000a"), "newest first")
+        self.assertIn("ts-00000000000a", self.request("GET", "/testenv/sessions/ts-00000000000a")[2])
+        status, _, body = self.request("GET", "/testenv/sessions/ts-0123456789ab")
+        self.assertEqual(status, 200, body)
+        self.assertIn('href="/testenv/sessions/ts-0123456789ab/report"', body)
+        self.assertIn('href="/testenv/sessions/ts-0123456789ab/report.zip"', body)
+        self.assertIn("run-0123456789ab", body, "its runs")
+        self.assert_board_cells_labelled(body)
+        status, _, body = self.request("GET", "/testenv/sessions/ts-0123456789ab/report")
+        self.assertEqual(status, 200, body)
+        self.assertNotIn("<script>alert", body)
+        self.assertIn("[CODE] CART-7 pays &lt;script&gt;", body)
+        self.assertIn("cart.spec.ts:12", body)
+        self.assertIn("the voucher is ignored", body)
+        for count, category in ((1, "defect"), (1, "question"), (1, "environment"), (1, "unannotated")):
+            self.assertIn(f'<b><a href="?category={category}">{count}</a></b><span>{category}</span>', body)
+        self.assertIn("4 failed or blocked", body)
+        self.assertNotIn("HOME-1", body, "by default the cases that did not pass")
+        self.assertIn('<span class="chip bad">fail</span>', body, "the gate")
+        self.assert_board_cells_labelled(body)
+        body = self.request("GET", "/testenv/sessions/ts-0123456789ab/report?category=environment")[2]
+        self.assertIn("GT-6", body)
+        self.assertNotIn("CART-7", body)
+        self.assertIn("HOME-1", self.request("GET", "/testenv/sessions/ts-0123456789ab/report?outcome=all")[2])
+        status, headers, data = self.request("GET", "/testenv/sessions/ts-0123456789ab/report.zip", raw=True)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Disposition"], 'attachment; filename="ts-0123456789ab-report.zip"')
+        self.assertEqual(sorted(zipfile.ZipFile(io.BytesIO(data)).namelist()), ["index.html", "report.json"])
+        watcher, _ = self.user_with("watcher", testenv="view")
+        self.assertEqual(self.request("GET", "/testenv/sessions/ts-0123456789ab/report", login=watcher)[0], 200)
+        self.assertEqual(self.request("GET", "/testenv/sessions/ts-00000000000f")[0], 404)
+        status, _, body = self.request("GET", "/testenv/sessions/ts-00000000000f/report")
+        self.assertEqual(status, 404)
+        self.assertIn("there is no session ts-00000000000f", body)
 
     def test_the_tests_pages_say_where_a_session_runs_and_check_the_test_server(self):
         self.testenv_fixture()

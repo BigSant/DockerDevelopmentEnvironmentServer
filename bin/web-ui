@@ -3452,6 +3452,7 @@ class Page:
         self.egress = None  # the project's outbound allowlist a page shows (test-session egress), when it read it
         self.origin = None  # the build root's origin tips and last fetch (test-session origin), when a page read them
         self.media = None  # the project's media sets (test-session media), when a page read them
+        self.sessions = None  # a project's sessions, newest first (test-session list --project), when a page read them
 
     def can(self, section, level='view'):
         return PERMISSION_LEVELS.index(self.permissions.get(section, '')) >= PERMISSION_LEVELS.index(level)
@@ -5825,7 +5826,9 @@ class Page:
         memory = session.get('memory_mb')
         rows = [('State', badge(session.get('status') or '?', kind) +
                  (f' <span class="muted">step {e(session["step"])}</span>' if session.get('step') else '')),
-                ('Session', f'<code>{e(session.get("id"))}</code>'),
+                ('Session', (f'<a href="/testenv/sessions/{e(session["id"])}"><code>{e(session["id"])}</code></a>'
+                             if re.fullmatch(TESTENV_SESSION, str(session.get('id') or '')) else
+                             f'<code>{e(session.get("id"))}</code>')),
                 ('Host', e('this host' if (session.get('host') or 'local') == 'local' else session['host']) +
                  (f' <span class="bad">{e(session["host_problem"])}</span>' if session.get('host_problem') else '')),
                 ('Commit', f'<code>{e(str(session.get("env_commit") or "?")[:12])}</code> '
@@ -5976,6 +5979,9 @@ class Page:
         body += self.testenv_origin(name, testenv_project_back(name))
         body += self.testenv_media(name)
         body += '<h2>Session</h2>' + self.testenv_session_facts(session)
+        listed = self.sessions or []
+        if len(listed) > 1 or (listed and not self.testenv_live(session)):
+            body += '<h3>Sessions</h3>' + self.testenv_sessions_table(listed)
         if isinstance(self.egress, dict):
             found = self.egress
             body += facts([('Outbound (next session)', f'<span class="bad">{e(found["error"])}</span>' if found.get('error') else
@@ -6291,6 +6297,164 @@ class Page:
                  f'(credentials redacted). {" · ".join(links)}</p>'
                  '<div class="term"><ol>' + ''.join(f'<li>{e(line)}</li>' for line in lines) + '</ol></div>')
         return self.layout(f'Session {identifier}: log', body, section='testenv')
+
+    def testenv_sessions_table(self, sessions):
+        """A project's sessions, newest first: the live one and the ended ones still readable (24 h), each to its page."""
+        rows = []
+        for item in sessions:
+            if not isinstance(item, dict) or not re.fullmatch(TESTENV_SESSION, str(item.get('id') or '')):
+                continue
+            kind = self.testenv_kind(item.get('status'))
+            rows.append(f'<tr class="is-{kind}"><td data-label="Session"><a href="/testenv/sessions/{e(item["id"])}">'
+                        f'{e(item["id"])}</a></td>'
+                        f'<td data-label="State">{badge(item.get("status") or "?", kind)}'
+                        + (f' <span class="muted">at {e(item["step"])}</span>' if item.get('status') == 'failed' and item.get('step') else '')
+                        + f'</td><td data-label="Database">{e(item.get("db") or "—")}</td>'
+                        f'<td data-label="Created">{self.testenv_time(item.get("created_at"))}</td>'
+                        f'<td data-label="Ended">{self.testenv_time(item.get("ended_at"))}</td>'
+                        f'<td data-label="Report"><a href="/testenv/sessions/{e(item["id"])}/report">unified report</a></td></tr>')
+        if not rows:
+            return ''
+        return ('<div class="scroll"><table class="board"><thead><tr><th scope="col">Session</th><th scope="col">State</th>'
+                '<th scope="col">Database</th><th scope="col">Created</th><th scope="col">Ended</th><th scope="col">Report</th>'
+                '</tr></thead><tbody>' + ''.join(rows) + '</tbody></table></div>')
+
+    def testenv_session_page(self, session, runs, error):
+        """One session by its id (a live one, or an ended one while its record is readable): its facts, its unified
+        report, its log and its runs."""
+        if error or not isinstance(session, dict) or not re.fullmatch(TESTENV_SESSION, str(session.get('id') or '')):
+            return self.layout('Session', f'<div class="callout bad"><p>{e(error or "no such session")}</p></div>'
+                                          '<p><a href="/testenv">← Test environments</a></p>', section='testenv')
+        identifier, project = session['id'], str(session.get('project') or '')
+        body = (f'<p><a href="{e(testenv_project_back(project)) if NAME.fullmatch(project) else "/testenv"}">← Tests: '
+                f'{e(project or "?")}</a></p>')
+        body += self.testenv_session_facts(session)
+        body += (f'<p><a class="btn" href="/testenv/sessions/{e(identifier)}/report">Unified report</a> '
+                 f'<a class="btn" href="/testenv/sessions/{e(identifier)}/report.zip">Download report.zip</a> '
+                 '<span class="muted">the report of this session\'s runs; an ended session\'s is kept as long as its '
+                 'record (24 h)</span></p>')
+        body += '<h2>Runs</h2>' + self.testenv_runs_table(runs)
+        return self.layout(f'Session {identifier}', body, refresh=10 if session.get('status') in ('creating', 'destroying')
+                           else None, section='testenv')
+
+    REPORT_PAGE = 200
+    REPORT_CATEGORIES = ('defect', 'question', 'environment', 'unannotated')
+    REPORT_FAILING = ('failed', 'blocked')
+
+    @staticmethod
+    def report_outcome_kind(outcome):
+        return {'passed': 'ok', 'failed': 'bad', 'blocked': 'bad', 'overridden': 'warn', 'accepted': 'warn',
+                'quarantined': 'warn', 'pending': 'run'}.get(outcome, 'muted')
+
+    @classmethod
+    def report_category(cls, case):
+        """A case's triage category: the first of defect, question, environment among its annotations, else unannotated."""
+        types = {str(item.get('type')) for item in case.get('annotations') or [] if isinstance(item, dict)}
+        return next((kind for kind in cls.REPORT_CATEGORIES[:-1] if kind in types), 'unannotated')
+
+    def testenv_report_page(self, identifier, report, query, error):
+        """A session's unified run report (tf report's report.json: the latest result of every case of every run and
+        check kind) as a page: the gate, counts per outcome, the failures by category (defect, question, environment,
+        unannotated), the kinds, and the cases page by page (by default the ones that did not pass)."""
+        back = f'<p><a href="/testenv/sessions/{e(identifier)}">← Session {e(identifier)}</a></p>'
+        if error or not isinstance(report, dict):
+            return self.layout(f'Report of {identifier}', back + f'<div class="callout bad"><p>{e(error or "no report")}</p></div>',
+                               section='testenv')
+        raw = report.get('cases')
+        cases = [item for item in (raw.values() if isinstance(raw, dict) else raw if isinstance(raw, list) else [])
+                 if isinstance(item, dict)]
+        outcomes, categories = {}, dict.fromkeys(self.REPORT_CATEGORIES, 0)
+        for case in cases:
+            outcome = str(case.get('outcome') or '?')[:20]
+            outcomes[outcome] = outcomes.get(outcome, 0) + 1
+            if outcome in self.REPORT_FAILING:
+                categories[self.report_category(case)] += 1
+        body = back
+        gate = report.get('gate') if isinstance(report.get('gate'), dict) else {}
+        verdict = str(gate.get('verdict') or '')
+        run = report.get('run') if isinstance(report.get('run'), dict) else {}
+        rows = [('Session', f'<code>{e(identifier)}</code>')]
+        if verdict:
+            reasons = '; '.join(str(item)[:300] for item in (gate.get('reasons') or [])[:10])
+            rows.append(('Gate', badge(verdict, {'pass': 'ok', 'fail': 'bad'}.get(verdict, 'warn')) +
+                         (f' <span class="muted">{e(reasons)}</span>' if reasons else '')))
+        if run.get('started') or run.get('ended'):
+            rows.append(('Times', f'{self.testenv_time(run.get("started"))} → {self.testenv_time(run.get("ended"))}'))
+        rows.append(('Download', f'<a href="/testenv/sessions/{e(identifier)}/report.zip">report.zip</a> '
+                                 '<span class="muted">the report\'s directory with its HTML report</span>'))
+        body += facts(rows)
+        body += ('<div class="stats">' + f'<div class="stat"><b>{len(cases)}</b><span>cases</span></div>' +
+                 ''.join(f'<div class="stat"><b>{count}</b><span>{e(outcome)}</span></div>'
+                         for outcome, count in sorted(outcomes.items(), key=lambda pair: (-pair[1], pair[0]))[:7]) + '</div>')
+        failing = sum(categories.values())
+        body += (f'<h2>Did not pass <span class="muted">{failing} failed or blocked, by category</span></h2>' +
+                 '<div class="stats">' + ''.join(
+                     f'<div class="stat"><b><a href="?category={kind}">{categories[kind]}</a></b><span>{kind}</span></div>'
+                     for kind in self.REPORT_CATEGORIES) + '</div>')
+        kinds = report.get('kinds') if isinstance(report.get('kinds'), dict) else {}
+        if kinds:
+            body += ('<h2>Kinds</h2><div class="scroll"><table class="board"><thead><tr><th scope="col">Kind</th>'
+                     '<th scope="col">State</th><th scope="col">Counts</th></tr></thead><tbody>' + ''.join(
+                         f'<tr class="is-{"bad" if item.get("status") == "failed" else "ok" if item.get("status") == "done" else "idle"}">'
+                         f'<td data-label="Kind"><code>{e(str(name)[:40])}</code></td>'
+                         f'<td data-label="State">{badge(str(item.get("status") or "?")[:20], "bad" if item.get("status") == "failed" else "ok" if item.get("status") == "done" else "muted")}</td>'
+                         f'<td data-label="Counts">{e(", ".join(f"{key} {value}" for key, value in sorted((item.get("counts") or {}).items()) if isinstance(value, int)) or "—")}</td></tr>'
+                         for name, item in sorted(kinds.items())[:40] if isinstance(item, dict)) + '</tbody></table></div>')
+        # Which cases: ?outcome= (one outcome, or all), ?category= (of the failing ones); default the failing ones.
+        wanted = query.get('outcome', [''])[0]
+        category = query.get('category', [''])[0]
+        if category in self.REPORT_CATEGORIES:
+            chosen = [case for case in cases if str(case.get('outcome')) in self.REPORT_FAILING
+                      and self.report_category(case) == category]
+            shown_as = f'{category}'
+        elif wanted == 'all':
+            chosen, shown_as = cases, 'all'
+        elif wanted in outcomes:
+            chosen, shown_as = [case for case in cases if str(case.get('outcome')) == wanted], wanted
+        else:
+            chosen = [case for case in cases if str(case.get('outcome')) in self.REPORT_FAILING]
+            shown_as = 'failed and blocked'
+        offset = query.get('offset', ['0'])[0]
+        offset = int(offset) if offset.isdigit() and int(offset) < 1000000 else 0
+        page = chosen[offset:offset + self.REPORT_PAGE]
+        filters = ' '.join(f'<a class="btn" href="?outcome={quote(outcome)}">{e(outcome)} {count}</a>'
+                           for outcome, count in sorted(outcomes.items()))
+        keep = (f'category={quote(category)}&' if category in self.REPORT_CATEGORIES else
+                f'outcome={quote(wanted)}&' if wanted == 'all' or wanted in outcomes else '')
+        pager = []
+        if offset:
+            pager.append(f'<a class="btn" href="?{keep}offset={max(0, offset - self.REPORT_PAGE)}">← Previous</a>')
+        if offset + len(page) < len(chosen):
+            pager.append(f'<a class="btn" href="?{keep}offset={offset + len(page)}">Next →</a>')
+        body += (f'<h2>Cases <span class="muted">{offset + 1 if page else 0}–{offset + len(page)} of {len(chosen)} '
+                 f'({e(shown_as)})</span></h2><p>{filters} <a class="btn" href="?outcome=all">all {len(cases)}</a></p>'
+                 + (f'<p>{" ".join(pager)}</p>' if pager else ''))
+        if not page:
+            body += '<div class="empty">No case here.</div>'
+            return self.layout(f'Report of {identifier}', body, section='testenv')
+        body += ('<div class="scroll"><table class="board"><thead><tr><th scope="col">Case</th><th scope="col">Outcome</th>'
+                 '<th scope="col">Annotations</th><th scope="col">Error</th></tr></thead><tbody>')
+        for case in page:
+            outcome = str(case.get('outcome') or '?')[:20]
+            kind = self.report_outcome_kind(outcome)
+            where = str(case.get('file') or '')[:300]
+            line = case.get('line') if isinstance(case.get('line'), int) and not isinstance(case.get('line'), bool) else None
+            where += f':{line}' if where and line else ''
+            notes = ''.join(f'<br>{badge(str(item.get("type"))[:30], {"defect": "bad", "question": "warn"}.get(str(item.get("type")), "muted"))}'
+                            + (f' {e(str(item.get("description"))[:500])}' if item.get('description') else '')
+                            for item in (case.get('annotations') or [])[:10] if isinstance(item, dict) and item.get('type'))
+            error = case.get('error') if isinstance(case.get('error'), dict) else {}
+            message = str(error.get('message') or '')[:1000]
+            body += (f'<tr class="is-{"bad" if kind == "bad" else "ok" if kind == "ok" else "idle"}"><td data-label="Case">'
+                     f'<b>{e(str(case.get("title") or "?")[:500])}</b><br><span class="muted">'
+                     f'<code>{e(str(case.get("id") or "")[:200])}</code>'
+                     + (f' · {e(where)}' if where else '') + (f' · {e(str(case["project"])[:100])}' if case.get('project') else '')
+                     + f' · {e(str(case.get("kind") or "")[:40])}</span></td>'
+                     f'<td data-label="Outcome">{badge(outcome, kind)}{" " + badge("flaky", "warn") if case.get("flaky") is True else ""}</td>'
+                     f'<td data-label="Annotations">{notes[4:] if notes else "—"}</td>'
+                     f'<td data-label="Error">{term(message, "") if message else "—"}</td></tr>')
+        body += '</tbody></table></div>' + (f'<p>{" ".join(pager)}</p>' if pager else '')
+        return self.layout(f'Report of {identifier}', body, section='testenv')
 
     def testenv_log_window(self, identifier, window, error):
         body = f'<p><a href="/testenv/runs/{e(identifier)}">← Run {e(identifier)}</a></p>'
@@ -7027,8 +7191,10 @@ TESTENV_ROUTES = (
     ('GET', '/test-sessions/{session}/report', 'view', 'The session\'s unified run report (tf report; setup '
                                                        'session-autotest-v1): every case its runs with report add/new and its '
                                                        'check kinds wrote, with outcome, annotations and kind → {session, '
-                                                       'report}. 404 until a run wrote it; of a session where a run used '
-                                                       'storage states only with "manage".', (200, 400, 403, 404, 503)),
+                                                       'report}. 404 until a run wrote it; an ended session\'s own report '
+                                                       'is kept at its teardown as long as its record is readable (24 h); '
+                                                       'of a session where a run used storage states only with "manage".',
+     (200, 400, 403, 404, 503)),
     ('GET', '/test-sessions/{session}/report.zip', 'view', 'The same report\'s directory (its HTML report) as a zip.',
      (200, 400, 403, 404, 413, 503)),
     ('GET', '/test-sessions/{session}/log', 'manage', 'A session\'s log (what its create did step by step: clone, build, '
@@ -8805,9 +8971,10 @@ def handler(accounts):
             if match:
                 number = query.get('page', ['0'])[0]
                 number = int(number) if number.isdigit() and int(number) < 5000 else 0
-                code, listed = test_session_helper(['list'])
-                session = next((item for item in (listed.get('sessions') or []) if isinstance(item, dict)
-                                and item.get('project') == match[1]), None) if code == 200 else None
+                code, listed = test_session_helper(['list', ('--project', match[1])])
+                page.sessions = [item for item in (listed.get('sessions') or []) if isinstance(item, dict)
+                                 and item.get('project') == match[1]] if code == 200 else []
+                session = next(iter(page.sessions), None)  # newest first: the project's record
                 page.egress = test_session_helper(['egress', ('--project', match[1])])[1]
                 page.origin = test_session_helper(['origin', ('--project', match[1])])[1]
                 page.media = test_session_helper(['media', ('--project', match[1])])[1]
@@ -8820,6 +8987,21 @@ def handler(accounts):
             match = re.fullmatch(r'/testenv/runs/(' + TESTENV_RUN + r')/artifacts/(' + TESTENV_ARTIFACT + ')', unquote(path))
             if match:
                 return self.api_artifact('user', name, match[1], match[2], bool(manage))
+            match = re.fullmatch(r'/testenv/sessions/(' + TESTENV_SESSION + ')', path)
+            if match:
+                code, data = test_session_helper(['show', ('--id', match[1]), *manage])
+                return self.reply(200 if code == 200 else code, page.testenv_session_page(
+                    data.get('session') if code == 200 else None, data.get('runs') or [] if code == 200 else [],
+                    data.get('error') if code != 200 else None))
+            match = re.fullmatch(r'/testenv/sessions/(' + TESTENV_SESSION + ')/report', path)
+            if match:
+                code, data = test_session_helper(['session-report', ('--id', match[1]), ('--format', 'json'), *manage])
+                return self.reply(200 if code == 200 else code, page.testenv_report_page(
+                    match[1], data.get('report') if code == 200 else None, query, data.get('error') if code != 200 else None))
+            match = re.fullmatch(r'/testenv/sessions/(' + TESTENV_SESSION + ')/report.zip', path)
+            if match:
+                return self.api_stream('user', name, ['sudo', '-n', str(LIBRARY / 'bin/test-session'), 'session-report',
+                                                      f'--id={match[1]}', '--format=zip', *manage], f'{match[1]}-report.zip')
             match = re.fullmatch(r'/testenv/sessions/(' + TESTENV_SESSION + ')/log', path)
             if match:
                 if not self.allowed(page, 'testenv', 'manage'):

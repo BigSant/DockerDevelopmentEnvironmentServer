@@ -1457,7 +1457,13 @@ with an error, there is no "Run"). One action runs at a time; its page refreshes
 reads, "manage" acts – the API's permission, the same groups). The pages run the API's own requests (`testenv_request`
 and `bin/test-session`, the same validation and audit lines), each action previewed first and run on "Run":
 - **`/testenv`** – every project: its session (state, commits, data set, expiry, URL, memory counted) and its newest runs.
-- **`/testenv/project/<name>`** – the session, the project's runs newest first (20 a page, *Older →*), and with "manage":
+- **`/testenv/sessions/<id>`** – one session by its id, live or ended (while its record is readable, 24 h): its facts, its
+  runs, its *Log* ("manage") and its **unified report** (`/testenv/sessions/<id>/report`: the gate, the cases per outcome,
+  the failed and blocked ones by category – `defect`, `question`, `environment`, unannotated, each a filter –, its kinds,
+  and its cases 200 a page, by default the ones that did not pass, with their annotations, file:line and error;
+  *Download report.zip*, the HTML report).
+- **`/testenv/project/<name>`** – the session, the project's sessions (the ended ones still readable, each to its page),
+  the project's runs newest first (20 a page, *Older →*), and with "manage":
   *Create a session* (data set, environment ref, shop ref, TTL), *Run the suite* (target test/stage/live, grep, grep_invert,
   spec files, `deploy_check`, `stage_write_safe` – the API's fields; workers come from the project's Playwright config),
   *Extend* and *Destroy*.
@@ -1868,9 +1874,14 @@ create is running too, so a destroy or the timer stops it.
   teardown is not done while one is left), `repo/` and `content/` deleted) that does not complete stays
   `destroying` (with `cleanup`, `error` keeps the reason) and is tried again
   every minute; it is never reported as done. One cleaner per session. A destroyed or expired session stays readable
-  (`GET` answers it with its final status) for 24 h, then `404`.
+  (`GET` answers it with its final status) for 24 h, then `404`. Its **unified report** is kept by its id: the teardown
+  moves the clone's `report/` to `$WORK/test-sessions/.history/<id>.results/` before the clone is deleted, and
+  `GET /test-sessions/{id}/report` (and `.zip`) serve that session's own report – never the project's next session's – as
+  long as its record is readable; it is removed with the record.
 
-**The web UI's commands** (through the same sudo rule; README: Web UI, *Test environments in the web UI*): `runs
+**The web UI's commands** (through the same sudo rule; README: Web UI, *Test environments in the web UI*): `list
+--project=NAME` (that project's sessions, the ended ones still readable too, newest first; `list` alone: every project's
+record, as the API), `runs
 --project=NAME --offset=N --limit=N` (newest first, `more` says whether older ones remain), `run-log --id=RUN --manage`
 (the end of a run's log, 64 KB, credentials redacted; without `--manage` `403`), `settings` (every key, its default and
 effective value, what it does) and `settings-set` (root only: `{"changes": {KEY: value or null}}` on stdin, each checked,
@@ -2104,7 +2115,7 @@ schemas):
 | `POST /snapshots` | testenv: manage | the same of a real site; body `{"project", "environment": "stage"\|"live", "path"}` |
 | `GET /media-sets[?project=NAME]` | testenv: view | `{"media_sets": [MediaSet…]}`: `set`, `kind` (`data_set`: made from LIVE; `environment`: named after a server environment and made from it - the one `TEST_DB_DEFAULT` names and those with a DB backup), `from` (the environment it is made from), `from_label` (`LIVE`, `STAGE`, …), `status` (`missing`, `ready`, `refreshing`, `failed`), `created_at`, `age_s`, `bytes`, `files`, `data_set` (false: the named paths alone), `images`, `categories`, `manufacturers`, `languages`, `paths`, `refresh {status, started_at, finished_at, by, error}` |
 | `POST /media-sets/refresh` | testenv: manage | `202 {"media_set": MediaSet, "started": true}` (`false`: one is running); body `{"project", "set": "dev"}` (a data set's, from LIVE) or `{"project", "set": "stage"}` (an environment's, from it; setup 7.1.0+ `media-set-v2`, else `503`) |
-| `GET /test-sessions/{id}/report` | testenv: view (manage after a run with roles) | `{"session", "report"}`: the session's unified run report (tf report's `report.json`: every case of every run and check kind with `outcome`, `annotations`, `kind`); `404` until a run wrote one |
+| `GET /test-sessions/{id}/report` | testenv: view (manage after a run with roles) | `{"session", "report"}`: the session's unified run report (tf report's `report.json`: every case of every run and check kind with `outcome`, `annotations`, `kind`); `404` until a run wrote one. An ended session's own report, kept at its teardown, as long as its record is readable (24 h). The UI: `/testenv/sessions/{id}/report` |
 | `GET /test-sessions/{id}/report.zip` | testenv: view (manage after a run with roles) | the report's directory (its HTML report) as a zip; regular files only, at most 512 MiB |
 | `GET /runs[?session=ID]` | testenv: view | `{"runs": [Run…]}` (newest 200, the ones waiting in a queue too; summaries: no `tests`, `artifacts`, `snapshot`, `errors`) |
 | `POST /runs` | testenv: manage | `202 {"run": Run, "created": true}` (a session's run while another runs there: `status: "queued"`, `queued: true`, `position`); `200 … "created": false` for a known `client_run_id` |

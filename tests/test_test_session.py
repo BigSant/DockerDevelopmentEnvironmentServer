@@ -3352,6 +3352,35 @@ class AutotestRunsTest(Base):
         self.ts.update_run(run["id"], roles=["customer"])
         self.assertEqual(self.show("session-report", f"--id={session['id']}")["status"], 403, "page text: manage only")
 
+    def test_an_ended_sessions_report_is_its_own_and_stays_as_long_as_its_record(self):
+        first = self.ready()
+        old = {"cases": {"e2e:CART-7": {"kind": "e2e", "title": "[CODE] CART-7 pays", "outcome": "failed"}}}
+        self.run_one(first, self.fake_make(unified=old))
+        self.ts.destroy(first["id"], "t", wait=True)
+        self.assertFalse((self.ts.SESSIONS / "alpha/repo").exists(), "the clone is gone")
+        self.assertEqual(self.show("session-report", f"--id={first['id']}", "--manage")["report"], old,
+                         "kept by its id at the teardown")
+        second = self.ready()
+        new = {"cases": {"e2e:HOME-1": {"kind": "e2e", "title": "[CODE] HOME-1 opens", "outcome": "passed"}}}
+        self.run_one(second, self.fake_make(unified=new))
+        self.assertEqual(self.show("session-report", f"--id={first['id']}", "--manage")["report"], old,
+                         "never the project's current session's report")
+        self.assertEqual(self.show("session-report", f"--id={second['id']}", "--manage")["report"], new)
+        listed = self.show("list", "--project=alpha")["sessions"]
+        self.assertEqual([item["id"] for item in listed], [second["id"], first["id"]], "the project's sessions, newest first")
+        self.assertEqual(len(self.show("list")["sessions"]), 1, "every project's: their records, as before")
+        record = self.ts.history_dir() / f"{first['id']}.json"
+        data = json.loads(record.read_text())
+        data["ended_at"] = int(time.time()) - 90000
+        record.write_text(json.dumps(data))
+        self.assertIn(f"forgot {first['id']}", self.ts.reconcile_history())
+        self.assertFalse(self.ts.archived_results(first["id"]).exists(), "gone with its record")
+        self.assertEqual(self.show("session-report", f"--id={first['id']}", "--manage")["status"], 404)
+        orphan = self.ts.archived_results("ts-00000000000f")
+        (orphan / "report").mkdir(parents=True)
+        self.assertIn("removed the kept report of ts-00000000000f", self.ts.reconcile_history())
+        self.assertFalse(orphan.exists())
+
     def test_a_session_with_the_framework_is_ready_after_autotest_prepare_and_a_new_setup_is_built_first(self):
         TrustTest.framework_submodule(self)
         setup = self.ts.ROOT / "setup"
