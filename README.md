@@ -1468,7 +1468,8 @@ and `bin/test-session`, the same validation and audit lines), each action previe
   *Create a session* (data set, environment ref, shop ref, TTL), *Run the suite* (target test/stage/live, grep, grep_invert,
   spec files, `deploy_check`, `stage_write_safe` – the API's fields; workers come from the project's Playwright config),
   *Extend* and *Destroy*.
-- **`/testenv/runs/<id>`** – a run as a page: state, target, selection, counts, commits, times, Playwright's errors, each
+- **`/testenv/runs/<id>`** – a run as a page: state, target, selection, counts, commits, times, Playwright's errors, while
+  it runs its failures so far (*Failed so far*: title, id, file:line, error, annotations), each
   test that did not pass with its error and artifacts (downloaded as files, `Content-Security-Policy: sandbox`), a
   snapshot's page; with "manage" the end of its log (64 KB, credentials redacted) and *Cancel* while it runs, and on a
   finished e2e run of a session *Run the N tests that did not run* (a timed-out or cancelled run: `rerun_not_run`) and
@@ -1959,6 +1960,15 @@ session's next runs **wait in its queue** (below); one at a time per project for
   log is read incrementally: `progress.json` beside it keeps the offset, so each look reads only what is new; partial,
   garbled and coloured lines are handled, and the final progress stays beside the report. Like the run's other text,
   "view" does not see it for a run that used storage states.
+- **Failures as they come** (a session's e2e run with the shared framework). Its reporter writes every finished test to
+  the results' `report/inbox/e2e/<n>.json` while the run goes on (setup runs it with `TF_REPORT_LIVE=0`); while the run
+  is not final `GET /runs/{id}` (and its page) carries `live`: `tests` (finished so far) and `failures` – each test that
+  did not end as expected, with `id`, `title`, `file`, `line`, `project`, `status`, `attempts`, `error` (terminal codes out,
+  credentials redacted), `step`, `annotations` and `attachments` (their names: the files become the run's artifacts when
+  it ends). Read incrementally (`live.json` beside the run), only records written since the run started (a record being
+  written waits for the next look), at most 200 failures. Not on a remote test target (its results come back when the
+  run ends): there `live` is absent. The run page shows them as *Failed so far*, newest first, and reloads itself every
+  5 s (*Refresh* reloads it now).
 - **A session is ready only with a steady stack.** After `make e2e-install` and the network check, every container of
   the session must be running, none restarted or OOM-killed, and the same again a few seconds later (a crash loop looks
   "running" between its restarts, and `up --wait` passes it): else the create fails, its error names the containers and

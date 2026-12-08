@@ -3316,6 +3316,47 @@ class AutotestRunsTest(Base):
             with self.subTest(request=request):
                 self.assertIn(words, self.refused(400, self.post, session, **request)["error"])
 
+    def test_a_running_runs_failures_so_far_come_from_the_frameworks_inbox(self):
+        session = self.ready()
+        run = self.post(session)
+        self.ts.update_run(run["id"], status="running", started_at=int(time.time()) - 60)
+        inbox = self.ts.SESSIONS / "alpha/repo/app/.generated/test/data/playwright/report/inbox/e2e"
+        inbox.mkdir(parents=True)
+        old = inbox / "1.json"
+        old.write_text(json.dumps({"title": "[CODE] OLD-1 earlier", "results": [{"status": "failed"}]}))
+        os.utime(old, (time.time() - 3600, time.time() - 3600))
+        (inbox / "plan.json").write_text("{}")
+        (inbox / "2.json").write_text(json.dumps({
+            "title": "[CODE] CART-7 pays", "file": "specs/FO/cart.spec.ts", "line": 12, "project": "candidate",
+            "expectedStatus": "passed", "annotations": [{"type": "defect", "description": "the voucher is ignored"}],
+            "results": [{"status": "failed"}, {"status": "failed", "errors": [{
+                "message": "\x1b[31mexpected 10\x1b[0m at https://u:pw@shop.example/?token=abc",
+                "location": {"file": "/e2e/tests/specs/FO/cart.spec.ts", "line": 20}}],
+                "attachments": [{"name": "screenshot", "path": "/e2e/data/test-output/a.png"}]}]}))
+        (inbox / "3.json").write_text(json.dumps({"title": "[CODE] HOME-1 opens", "expectedStatus": "passed",
+                                                  "results": [{"status": "passed"}]}))
+        (inbox / "4.json").write_text(json.dumps({"title": "[CODE] FAIL-1 expected", "expectedStatus": "failed",
+                                                  "results": [{"status": "failed"}]}))
+        (inbox / "5.json").write_text("{not json yet")
+        live = self.show("run-show", f"--id={run['id']}", "--manage")["run"]["live"]
+        self.assertEqual(live["tests"], 3, "the earlier run's record and the one being written are not counted")
+        self.assertEqual(len(live["failures"]), 1)
+        failure = live["failures"][0]
+        self.assertEqual({key: failure[key] for key in ("id", "file", "line", "project", "status", "attempts", "step",
+                                                       "attachments")},
+                         {"id": "CART-7", "file": "specs/FO/cart.spec.ts", "line": 12, "project": "candidate",
+                          "status": "failed", "attempts": 2, "step": "specs/FO/cart.spec.ts:20", "attachments": ["screenshot"]})
+        self.assertEqual(failure["annotations"], [{"type": "defect", "description": "the voucher is ignored"}])
+        self.assertNotIn("\x1b", failure["error"])
+        self.assertNotIn("pw@", failure["error"])
+        self.assertNotIn("abc", failure["error"])
+        (inbox / "5.json").write_text(json.dumps({"title": "[CODE] T-5 times out", "results": [{"status": "timedOut"}]}))
+        live = self.show("run-show", f"--id={run['id']}", "--manage")["run"]["live"]
+        self.assertEqual(([item["id"] for item in live["failures"]], live["tests"]), (["CART-7", "T-5"], 4),
+                         "read incrementally: only what is new")
+        self.ts.update_run(run["id"], status="failed")
+        self.assertNotIn("live", self.show("run-show", f"--id={run['id']}", "--manage")["run"], "a finished run has its tests")
+
     def test_a_refusal_for_changed_containers_prepares_once_and_runs_again(self):
         session = self.ready()
         run = self.run_one(session, self.fake_make(refuse_once=True))

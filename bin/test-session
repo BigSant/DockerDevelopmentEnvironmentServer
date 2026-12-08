@@ -3435,6 +3435,95 @@ def run_progress(identifier, final=False):
     return progress_view(state, final, identifier)
 
 
+LIVE_INBOXES = ('report', 'tf-report')  # where the framework's reporter writes inbox/e2e/<n>.json (TF_REPORT_LIVE=0)
+LIVE_RECORD_LIMIT = 4 * 1024 * 1024  # one test's record at most
+LIVE_READ = 300  # new records read per look at most
+LIVE_FORMAT = 1
+
+
+def live_record(record):
+    """A failure of one finished test as the framework's reporter wrote it (inbox/e2e/<n>.json), or None when it
+    passed, was skipped or failed as expected."""
+    attempts = [item for item in (record.get('results') or []) if isinstance(item, dict)]
+    last = attempts[-1] if attempts else {}
+    status = str(last.get('status') or '')
+    if not status or status in ('passed', 'skipped') or status == record.get('expectedStatus'):
+        return None
+    errors = [item for item in (last.get('errors') or []) if isinstance(item, dict)]
+    error = errors[0] if errors else {}
+    location = error.get('location') if isinstance(error.get('location'), dict) else {}
+    title = str(record.get('title') or '')[:500]
+    file = str(record.get('file') or '')[:300] or None
+    line = record.get('line') if isinstance(record.get('line'), int) and not isinstance(record.get('line'), bool) else None
+    notes = [*(record.get('annotations') or []), *(last.get('annotations') or [])] if isinstance(record.get('annotations'), list) \
+        else last.get('annotations')
+    return {'id': code_of(title), 'title': title, 'file': file, 'line': line,
+            'project': str(record.get('project') or '')[:100] or None,
+            'status': 'failed' if status == 'failed' else status if status in ('timedOut', 'interrupted') else 'failed',
+            'attempts': len(attempts),
+            'error': redact(ANSI.sub('', str(error.get('message') or '')))[:MESSAGE_LIMIT] or None,
+            'step': (f'{str(location.get("file", ""))[:300].removeprefix("/e2e/tests/")}:{location["line"]}'
+                     if isinstance(location.get('line'), int) else None),
+            'annotations': annotations_of(notes),
+            'attachments': [str(item.get('name'))[:100] for item in (last.get('attachments') or [])[:20]
+                            if isinstance(item, dict) and item.get('name')]}
+
+
+def live_failures(identifier, data):
+    """While a session's e2e run goes on: the failed tests so far as the framework's reporter wrote them into the
+    results' inbox/e2e/<n>.json (each finished test, with its error, annotations and attachment names; the attachments
+    become the run's artifacts when it ends). Read incrementally (live.json beside the run keeps what was read), only
+    records written since the run started. None when the run has no such inbox (no shared framework, an older setup, a
+    stage/live run, a check kind) or its session's results are on a remote test target (fetched when it ends)."""
+    if data.get('target') != 'test' or data.get('test_kind') not in (None, 'e2e') or not data.get('session'):
+        return None
+    try:
+        session = find_session(data['session'])
+    except Refusal:
+        return None
+    if session.get('remote'):
+        return None
+    results = session_results(session)
+    started = data.get('started_at') or data.get('created_at') or 0
+    if results is None:
+        return None
+    directory = run_dir(identifier)
+    with locked(directory / '.live.lock'):
+        state = read_json(directory / 'live.json') or {}
+        if state.get('format') != LIVE_FORMAT:
+            state = {'format': LIVE_FORMAT, 'read': [], 'failures': [], 'tests': 0}
+        seen = set(state['read'])
+        for parts in ((name, 'inbox', 'e2e') for name in LIVE_INBOXES):
+            try:
+                inbox = open_directory(results, parts)
+            except OSError:
+                continue
+            try:
+                names = sorted((name for name in os.listdir(inbox) if re.fullmatch(r'\d{1,7}\.json', name)
+                                and f'{parts[0]}/{name}' not in seen), key=lambda name: int(name[:-5]))
+                for name in names[:LIVE_READ]:
+                    try:
+                        descriptor, _ = open_regular(inbox, name)
+                        if os.fstat(descriptor).st_mtime < started - 5:  # an earlier run's record
+                            os.close(descriptor)
+                            seen.add(f'{parts[0]}/{name}')
+                            continue
+                        record = json.loads(read_bounded(descriptor, LIVE_RECORD_LIMIT))
+                    except (OSError, ValueError, RecursionError):
+                        continue  # being written, or unreadable: the next look
+                    seen.add(f'{parts[0]}/{name}')
+                    state['tests'] += 1
+                    found = live_record(record) if isinstance(record, dict) else None
+                    if found:
+                        state['failures'].append(found)
+            finally:
+                os.close(inbox)
+        state['read'] = sorted(seen)[-20000:]
+        state['failures'] = state['failures'][-PROGRESS_FAILURES:]
+        write_json(directory / 'live.json', state)
+    return {'tests': state['tests'], 'failures': state['failures']}
+
+
 def progress_failures(state):
     """One entry per test whose latest status is failed (a test that passed on its retry is flaky, not here)."""
     found = []
@@ -6111,6 +6200,8 @@ def dispatch(options):
                 shown['progress'] = run_progress(options.id, final=data.get('status') not in ACTIVE)
             if data.get('status') in ACTIVE:
                 shown['resources'] = read_json(run_dir(options.id) / 'resources.json')
+                with contextlib.suppress(OSError):
+                    shown['live'] = live_failures(options.id, data)
         if 'tests' in shown:
             page_lists(options, data, shown)
         return answer({'run': shown})

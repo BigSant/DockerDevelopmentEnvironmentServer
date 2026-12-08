@@ -2332,6 +2332,30 @@ class WebUiTest(Worker):
         status, _, answer = self.api_call("/api/v1/test-sessions/ts-0123456789ab", token)
         self.assertEqual(answer["session"]["diagnostics"]["step"], "test-prepare")
 
+    def test_a_running_runs_failures_so_far_are_on_its_page(self):
+        self.testenv_fixture()
+        directory = self.write_session()
+        (directory / "repo/app").mkdir(parents=True)
+        (directory / "repo/app/Makefile").write_text("")
+        inbox = directory / "repo/app/.generated/test/data/playwright/report/inbox/e2e"
+        inbox.mkdir(parents=True)
+        (inbox / "1.json").write_text(json.dumps({
+            "title": "[CODE] CART-7 pays <b>x</b>", "file": "specs/FO/cart.spec.ts", "line": 12, "project": "candidate",
+            "expectedStatus": "passed", "annotations": [{"type": "environment", "description": "no key on this copy"}],
+            "results": [{"status": "failed", "errors": [{"message": "expected 10"}], "attachments": [{"name": "screenshot"}]}]}))
+        self.write_run("run-0123456789ab", status="running", started_at=int(time.time()) - 60, summary=None)
+        status, _, body = self.request("GET", "/testenv/runs/run-0123456789ab")
+        self.assertEqual(status, 200, body)
+        self.assertIn("Failed so far", body)
+        self.assertIn("1 of 1 finished", body)
+        self.assertIn("[CODE] CART-7 pays &lt;b&gt;x&lt;/b&gt;", body)
+        self.assertIn("<code>CART-7</code> · specs/FO/cart.spec.ts:12 · candidate", body)
+        self.assertIn('<span class="chip muted">environment</span> no key on this copy', body)
+        self.assertIn("expected 10", body)
+        self.assertIn('href="/testenv/runs/run-0123456789ab">Refresh</a>', body)
+        self.assertIn('http-equiv="refresh" content="5"', body, "and it reloads itself while it runs")
+        self.assert_board_cells_labelled(body)
+
     def test_a_stopped_run_is_continued_and_its_failures_rerun_from_its_page(self):
         self.testenv_fixture()
         self.write_run("run-0123456789ab", status="timed_out", not_run=3,

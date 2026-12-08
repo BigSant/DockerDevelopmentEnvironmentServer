@@ -6112,6 +6112,7 @@ class Page:
         body += facts(rows)
         body += self.testenv_continue(run)
         body += self.testenv_progress(identifier, run.get('progress'), log is not None)
+        body += self.testenv_failures_so_far(identifier, run)
         if run.get('status') in ('queued', 'running') and self.may('testenv-cancel'):
             body += '<div class="deck">' + self.form('testenv-cancel', 'Cancel the run',
                                                      f'<input type="hidden" name="run" value="{e(identifier)}">'
@@ -6160,6 +6161,47 @@ class Page:
             body += '<p class="note">The log needs the permission "manage" of Test environments.</p>'
         return self.layout(f'Run {identifier}', body, refresh=5 if run.get('status') in ('queued', 'running', 'cancelling')
                            else None, section='testenv')
+
+    def testenv_test_cells(self, item):
+        """A test's first cell (title, its [CODE] id, file:line, project) and its annotations' cell."""
+        line = item.get('line') if isinstance(item.get('line'), int) and not isinstance(item.get('line'), bool) else None
+        where = e(str(item.get('file') or '')) + (f':{line}' if line and item.get('file') else '')
+        code = f'<code>{e(str(item["id"])[:100])}</code> · ' if item.get('id') else ''
+        title = (f'<b>{e(item.get("title") or "?")}</b><br><span class="muted">{code}{where}'
+                 f'{" · " + e(item.get("project")) if item.get("project") else ""}'
+                 f'{" · step " + e(str(item["step"])[:300]) if item.get("step") else ""}</span>')
+        notes = [note for note in (item.get('annotations') or []) if isinstance(note, dict) and note.get('type')]
+        kinds = {'defect': 'bad', 'question': 'warn'}
+        annotations = '<br>'.join(f'{badge(str(note["type"])[:30], kinds.get(str(note["type"]), "muted"))}'
+                                  + (f' {e(str(note.get("description"))[:500])}' if note.get('description') else '')
+                                  for note in notes[:10]) or '—'
+        return title, annotations
+
+    def testenv_failures_so_far(self, identifier, run):
+        """While a run goes on: its failures so far as the framework's reporter wrote them (title, id, file:line, error,
+        annotations, attachment names), newest first. The page refreshes itself; Refresh reloads it now."""
+        live = run.get('live')
+        if run.get('status') not in ('queued', 'running', 'cancelling') or not isinstance(live, dict):
+            return ''
+        failures = [item for item in (live.get('failures') or []) if isinstance(item, dict)]
+        tests = live.get('tests') if isinstance(live.get('tests'), int) else 0
+        body = (f'<h2>Failed so far <span class="muted">{len(failures)} of {tests} finished, from the framework\'s '
+                f'reporter</span></h2><p><a class="btn" href="/testenv/runs/{e(identifier)}">Refresh</a> <span class="muted">'
+                'the page also reloads itself every 5 s; screenshots and traces become artifacts when the run ends</span></p>')
+        if not failures:
+            return body + '<div class="empty">No failure yet.</div>'
+        rows = []
+        for item in reversed(failures[-100:]):
+            title, annotations = self.testenv_test_cells(item)
+            attachments = ', '.join(e(str(name)[:100]) for name in (item.get('attachments') or [])[:20]) or '—'
+            rows.append(f'<tr class="is-bad"><td data-label="Test">{title}</td>'
+                        f'<td data-label="State">{badge(str(item.get("status") or "failed")[:20], "bad")}</td>'
+                        f'<td data-label="Annotations">{annotations}</td>'
+                        f'<td data-label="Error">{term(item.get("error") or "", "")}</td>'
+                        f'<td data-label="Attachments"><span class="muted">{attachments}</span></td></tr>')
+        return body + ('<div class="scroll"><table class="board"><thead><tr><th scope="col">Test</th><th scope="col">State</th>'
+                       '<th scope="col">Annotations</th><th scope="col">Error</th><th scope="col">Attachments</th></tr></thead>'
+                       '<tbody>' + ''.join(rows) + '</tbody></table></div>')
 
     def testenv_continue(self, run):
         """On a finished e2e run of a session: Run the tests that did not run (a timed-out or cancelled run: rerun_not_run)
@@ -8012,6 +8054,11 @@ TESTENV_SCHEMAS = {
                                                                'autotest-prepare): prepared once more and run again'},
         'memory_mb': {'type': 'integer', 'description': 'its Playwright container\'s memory limit'},
         'egress': {'type': 'object', 'description': 'what its session\'s egress proxy allowed and refused during it'},
+        'live': {'type': ['object', 'null'], 'description': 'while a session\'s e2e run goes on: {tests (finished so far), '
+                                                            'failures [{id, title, file, line, project, status, attempts, '
+                                                            'error, step, annotations, attachments}]} from the framework\'s '
+                                                            'reporter (inbox/e2e/<n>.json); null without it or on a remote '
+                                                            'test target'},
         'progress': {'type': 'object', 'description': 'from Playwright\'s list reporter in its log, while it runs and after: '
                                                       'phases [{total, workers, done, passed, failed, skipped, flaky, finished, '
                                                       'eta_s, running}], total, done, failed, eta_s, last and failures '
