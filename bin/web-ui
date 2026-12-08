@@ -1560,6 +1560,7 @@ TESTENV_DATASET = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
 # A session's database: a data set, the newest DB backup of an environment, or empty for the project's TEST_DB_DEFAULT.
 TESTENV_DB = re.compile(r'dataset:[a-z0-9][a-z0-9_-]{0,63}|backup:[a-z][a-z0-9]{1,15}')
 TESTENV_PATTERN_LIMIT = 1000
+TESTENV_RERUN = re.compile(r'run-[0-9a-f]{12}')  # rerun_failed, rerun_not_run: a run of the same session
 
 
 def testenv_project_back(project):
@@ -1599,6 +1600,12 @@ def plan_testenv_run(form, status):
     workers = value(form, 'workers', re.compile(r'[1-8]'), 'Workers (1–8)')
     if workers:
         body['workers'] = int(workers)  # empty: the project's AUTOTEST_WORKERS_DEFAULT (env/common.env), else 1
+    for key, label in (('rerun_failed', 'Rerun the failed tests of'), ('rerun_not_run', 'Run the tests that did not run of')):
+        given = value(form, key, TESTENV_RERUN, label)
+        if given:
+            if target != 'test':
+                raise Invalid(f'{label} a run: a session\'s run (target test).')
+            body[key] = given
     files = [line.strip() for line in form.get('files', '').splitlines() if line.strip()]
     if len(files) > 100:
         raise Invalid('Spec files: at most 100.')
@@ -1613,8 +1620,9 @@ def plan_testenv_run(form, status):
     if target == 'live':
         danger = 'Runs the @live tests against the LIVE site (they only read).'
     where = f'session {body["session"]}' if target == 'test' else target
-    return TestenvPlan('testenv-run', f'Run the suite of {project} on {where}', 'POST', '/runs', {}, body,
-                       testenv_project_back(project), danger)
+    what = ('Run the tests that did not run of ' + body['rerun_not_run'] if body.get('rerun_not_run') else
+            'Rerun the failed tests of ' + body['rerun_failed'] if body.get('rerun_failed') else f'Run the suite of {project}')
+    return TestenvPlan('testenv-run', f'{what} on {where}', 'POST', '/runs', {}, body, testenv_project_back(project), danger)
 
 
 def plan_testenv_cancel(form, status):
@@ -2875,6 +2883,7 @@ text-overflow:ellipsis}
 small.envline{margin-top:2px;color:var(--faint);font-size:12px}
 .env-item+.env-item{margin-top:5px}
 .toolbar .note.shown{margin:0;white-space:nowrap}.search select{width:auto}
+.continue{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:0 0 14px}.continue .note{margin:0}
 .tallied{display:inline-block;white-space:nowrap;margin:0 6px 4px 0}.nobreak{white-space:nowrap}
 .tally{display:inline-block;margin-right:4px;color:var(--ink);font-weight:700}
 .keyhead{display:grid;grid-template-columns:minmax(16em,1.3fr) minmax(0,.8fr) minmax(0,.8fr) minmax(0,1.4fr) minmax(0,1fr) minmax(0,1fr);gap:18px;padding:16px 20px;
@@ -5788,7 +5797,7 @@ class Page:
         if run.get('test_kind') and run['test_kind'] != 'e2e':
             shown.append(f'kind: <code>{e(run["test_kind"])}</code>')
         for key, label in (('grep', 'grep'), ('grep_invert', 'skip'), ('files', 'files'), ('projects', 'projects'),
-                           ('tests_ref', 'tests_ref'), ('rerun_failed', 'rerun of')):
+                           ('tests_ref', 'tests_ref'), ('rerun_failed', 'rerun of'), ('rerun_not_run', 'not run of')):
             given = run.get(key)
             if given:
                 shown.append(f'{label}: <code>{e(" ".join(given) if isinstance(given, list) else given)}</code>')
@@ -6095,7 +6104,13 @@ class Page:
             rows.append(('Error', f'<span class="bad">{e(run["error"])}</span>'))
         if run.get('note'):
             rows.append(('Note', f'<span class="warn">{e(run["note"])}</span>'))
+        if isinstance(run.get('not_run'), int) and run['not_run']:
+            rows.append(('Not run', f'{int(run["not_run"])} tests – the run stopped before them'))
+        for key, label in (('rerun_failed', 'Reruns the failed tests of'), ('rerun_not_run', 'Runs the tests that did not run of')):
+            if isinstance(run.get(key), str) and re.fullmatch(TESTENV_RUN, run[key]):
+                rows.append(('Continues', f'{label} <a href="/testenv/runs/{e(run[key])}">{e(run[key])}</a>'))
         body += facts(rows)
+        body += self.testenv_continue(run)
         body += self.testenv_progress(identifier, run.get('progress'), log is not None)
         if run.get('status') in ('queued', 'running') and self.may('testenv-cancel'):
             body += '<div class="deck">' + self.form('testenv-cancel', 'Cancel the run',
@@ -6145,6 +6160,34 @@ class Page:
             body += '<p class="note">The log needs the permission "manage" of Test environments.</p>'
         return self.layout(f'Run {identifier}', body, refresh=5 if run.get('status') in ('queued', 'running', 'cancelling')
                            else None, section='testenv')
+
+    def testenv_continue(self, run):
+        """On a finished e2e run of a session: Run the tests that did not run (a timed-out or cancelled run: rerun_not_run)
+        and Rerun the failed tests (rerun_failed), each a POST /runs previewed first. Nothing when they would be refused."""
+        project, session = str(run.get('project') or ''), str(run.get('session') or '')
+        if run.get('status') not in ('passed', 'failed', 'error', 'cancelled', 'timed_out') or run.get('target') != 'test' \
+                or run.get('kind', 'run') != 'run' or run.get('test_kind') not in (None, 'e2e') \
+                or not re.fullmatch(TESTENV_SESSION, session) or not NAME.fullmatch(project) \
+                or not TESTENV_RERUN.fullmatch(str(run.get('id') or '')):
+            return ''
+        counts = run.get('tests_counts') if isinstance(run.get('tests_counts'), dict) else {}
+        def count(key):
+            return counts.get(key) if isinstance(counts.get(key), int) else 0
+        failed = count('failed') + count('timedOut') + count('interrupted')
+        not_run = run.get('not_run') if isinstance(run.get('not_run'), int) else \
+            (count('skipped') if 'not_run' not in run else 0)  # an older record: its skipped tests
+        fields = {'project': project, 'target': 'test', 'session': session}
+        buttons = []
+        if run.get('status') in ('timed_out', 'cancelled') and not_run:
+            buttons.append(self.button('testenv-run', {**fields, 'rerun_not_run': run['id']},
+                                       f'Run the {not_run} tests that did not run'))
+        if failed:
+            buttons.append(self.button('testenv-run', {**fields, 'rerun_failed': run['id']}, f'Rerun the {failed} failed'))
+        buttons = [item for item in buttons if item]
+        if not buttons:
+            return ''
+        return ('<div class="continue">' + ''.join(buttons) + '<p class="note">A new run in the same session, '
+                'added to its unified report: the spec files and exact ids of those tests (previewed first).</p></div>')
 
     def testenv_check(self, name, data, error):
         body = f'<p><a href="{e(testenv_project_back(name))}">← Tests: {e(name)}</a></p>'
@@ -7278,7 +7321,8 @@ TESTENV_ROUTES = (
                                 'test kind=<kind> with area?, module?, asana?, changed?, suite?, case?; setup\'s refusal of '
                                 'one a kind does not take is a 400), projects? (Playwright projects), report? (add, default: '
                                 'the session\'s one unified report; new), rerun_failed? (a run id of the session: its failed, '
-                                'timed-out and interrupted tests), tests_ref? (a test-framework branch, tag or commit: its '
+                                'timed-out and interrupted tests), rerun_not_run? (a run id of the session that stopped – '
+                                'timed out, cancelled –: the tests it never started), tests_ref? (a test-framework branch, tag or commit: its '
                                 'spec directories as data), workers? also "auto" (the default without '
                                 'AUTOTEST_WORKERS_DEFAULT)} → 202 {run, created}: a session\'s run while another runs '
                                 'there waits in its queue (status queued, position) and starts in order. 200 with the '
@@ -7442,7 +7486,7 @@ def testenv_intent(method, route, places, body):
     """The audit line of a change before it is made (what is asked; never a patch or a storage state)."""
     body = body if isinstance(body, dict) else {}
     keys = ('project', 'db', 'set', 'env_ref', 'shop_ref', 'target', 'environment', 'session', 'client_run_id', 'path',
-            'minutes', 'kind', 'rerun_failed', 'tests_ref', 'report', 'tag', 'ref', 'branch')
+            'minutes', 'kind', 'rerun_failed', 'rerun_not_run', 'tests_ref', 'report', 'tag', 'ref', 'branch')
     # A page path without its query string (it may carry a token); nothing else free-form is logged.
     shown = ' '.join(f'{key}={(str(body[key]).split("?")[0] if key == "path" else str(body[key]))[:100]}' for key in keys
                      if isinstance(body.get(key), (str, int)) and not isinstance(body.get(key), bool))
@@ -7957,6 +8001,9 @@ TESTENV_SCHEMAS = {
         'projects': {'type': 'array', 'items': {'type': 'string'}, 'description': 'Playwright projects'},
         'report': {'type': 'string', 'enum': ['add', 'new'], 'description': 'how it wrote the session\'s unified report'},
         'rerun_failed': {'type': 'string', 'description': 'the run whose failed tests it runs again'},
+        'rerun_not_run': {'type': 'string', 'description': 'the stopped run whose tests that never started it runs'},
+        'not_run': {'type': 'integer', 'description': 'how many of its tests never started (it stopped first: a timeout '
+                                                      'or a cancel); rerun_not_run runs them'},
         'tests_ref': {'type': 'string', 'description': 'the test-framework ref its spec directories came from; tests_commit '
                                                        'is then that commit'},
         'specs_commit': {'type': 'string', 'description': 'where the project\'s own specs came from (its session\'s tests_commit)'},
@@ -7981,6 +8028,7 @@ TESTENV_SCHEMAS = {
                                                       'warning, …'},
             'description': {'type': ['string', 'null']}}}},
         'artifacts': {'type': 'array', 'items': {'type': 'string'}, 'description': 'its artifacts\' names'},
+        'not_run': {'type': 'boolean', 'description': 'true: skipped without an attempt, the run stopped before it'},
         'kind': {'type': ['string', 'null'], 'description': 'a check kind\'s case: its kind'}}},
     'RunRequest': {'type': 'object', 'required': ['target'], 'properties': {
         'target': {'type': 'string', 'enum': ['test', 'stage', 'live']}, 'project': {'type': 'string'},
@@ -7998,6 +8046,9 @@ TESTENV_SCHEMAS = {
         'projects': {'type': 'array', 'items': {'type': 'string'}, 'maxItems': 10},
         'report': {'type': 'string', 'enum': ['add', 'new']},
         'rerun_failed': {'type': 'string', 'pattern': '^run-[0-9a-f]{12}$'},
+        'rerun_not_run': {'type': 'string', 'pattern': '^run-[0-9a-f]{12}$',
+                          'description': 'a run of the session that stopped (timed_out, cancelled): the tests it never '
+                                         'started (not_run), as rerun_failed runs the failed ones; not with rerun_failed'},
         'tests_ref': {'type': 'string', 'description': 'a test-framework branch, tag or commit'}}},
     'Job': {'type': 'object', 'required': ['id', 'action', 'running'], 'properties': {
         'id': {'type': 'string', 'pattern': f'^{TESTENV_JOB}$'}, 'action': {'type': 'string'}, 'title': {'type': 'string'},

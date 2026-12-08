@@ -135,7 +135,7 @@ RERUN_STATUSES = ('failed', 'timedOut', 'interrupted')  # what rerun_failed runs
 # setup's session-autotest-v1: make autotest-prepare in a session, make e2e projects= report= framework_content=, make test
 # kind= in a session (README "Test environments": runs of the shared framework through the API).
 AUTOTEST_CAPABILITY, AUTOTEST_VERSION = 'session-autotest-v1', '10.4.0'
-AUTOTEST_FIELDS = ('kind', 'projects', 'report', 'rerun_failed', 'tests_ref')  # the run fields that need it
+AUTOTEST_FIELDS = ('kind', 'projects', 'report', 'rerun_failed', 'rerun_not_run', 'tests_ref')  # the run fields that need it
 CHECK_KIND = re.compile(r'[a-z][a-z0-9-]{0,39}')
 SELECTORS = ('area', 'module', 'asana', 'changed', 'suite', 'case')  # make test kind=<kind>'s selection arguments
 SELECTOR_VALUE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._#:@/^~-]{0,199}')
@@ -2936,6 +2936,9 @@ def extend(identifier, minutes):
 
 
 # --- Runs ------------------------------------------------------------------------------------------
+RERUN_PATTERN_LIMIT = 16000  # rerun_failed's grep of exact titles and ids
+
+
 def scan_pattern(pattern, label, limit=PATTERN_LIMIT):
     """A caller's pattern, which is put inside a group of a larger JavaScript regular expression: refused unless its
     parentheses balance outside character classes by JavaScript's rules (so it cannot close that group and widen the
@@ -2970,7 +2973,7 @@ def scan_pattern(pattern, label, limit=PATTERN_LIMIT):
     return pattern
 
 
-def selection(target, request, manage, extra=None):
+def selection(target, request, manage, extra=None, extra_limit=RERUN_PATTERN_LIMIT):
     """(grep, grep_invert) of a run: the target's tag rule (here only) AND the caller's narrowing. A tag counts only as
     a word (tag()). The tags only widen where a test may also run: test runs every test (no tag excludes one); stage runs
     @stage and @live, @stage-write only with stage_write_safe; live runs @live, never @stage-write; deploy_check
@@ -2991,15 +2994,16 @@ def selection(target, request, manage, extra=None):
     grep, invert = request.get('grep'), request.get('grep_invert')
     if grep:
         required.append(scan_pattern(grep, 'grep'))
-    if extra:  # rerun_failed's cases (built here from a run's report, every title escaped)
-        required.append(scan_pattern(extra, 'rerun_failed', RERUN_PATTERN_LIMIT))
+    if extra:  # rerun_failed's or rerun_not_run's cases (built here from a run's report, every title escaped)
+        required.append(scan_pattern(extra, 'the tests to run again', extra_limit))
     combined = '^' + ''.join(f'(?=.*(?:{part}))' for part in required) if required else None
     if invert:
         inverted.append(scan_pattern(invert, 'grep_invert'))
     return combined, '|'.join(f'(?:{part})' for part in inverted) or None
 
 
-RERUN_PATTERN_LIMIT = 16000  # rerun_failed's grep of exact titles and ids
+NOT_RUN_PATTERN_LIMIT = 60000  # rerun_not_run's: a stopped run may leave hundreds (one make argument: < 128 KiB)
+SKIP_ANNOTATIONS = ('skip', 'fixme')  # a test skipped on purpose (an older record without not_run)
 
 
 def js_literal(text):
@@ -3007,19 +3011,39 @@ def js_literal(text):
     return re.sub(r'([\\^$.*+?()\[\]{}|/])', r'\\\1', ''.join(character for character in text if ord(character) >= 32))
 
 
-def rerun_selection(identifier, session):
+def not_run_tests(tests, status):
+    """The tests a run never started: marked not_run (skipped without an attempt: it stopped first). A record from
+    before that mark: of a timed-out or cancelled run, the skipped tests not skipped on purpose (skip, fixme)."""
+    tests = [item for item in tests if isinstance(item, dict)]
+    if any('not_run' in item for item in tests):
+        return [item for item in tests if item.get('not_run') is True]
+    if status not in ('timed_out', 'cancelled'):
+        return []
+    return [item for item in tests if item.get('status') == 'skipped' and not any(
+        isinstance(note, dict) and note.get('type') in SKIP_ANNOTATIONS for note in item.get('annotations') or [])]
+
+
+def rerun_selection(identifier, session, field='rerun_failed'):
     """(files, grep, projects) of rerun_failed: the failed, timed-out and interrupted tests of a finished run of the same
-    session (tests.json), as their spec files and a grep of their exact ids ([CODE] <ID>) or titles."""
+    session (tests.json), as their spec files and a grep of their exact ids ([CODE] <ID>) or titles; of rerun_not_run
+    the same of the tests it never started (a timeout or a cancel stopped it first)."""
     if not isinstance(identifier, str) or not RUN_ID.fullmatch(identifier) or not identifier.startswith('run-'):
-        raise Refusal(400, 'rerun_failed: a run id (run-…) of the same session')
+        raise Refusal(400, f'{field}: a run id (run-…) of the same session')
     previous = read_json(run_dir(identifier) / 'run.json')
     if not isinstance(previous, dict) or previous.get('session') != session['id']:
-        raise Refusal(400, f'rerun_failed: {identifier} is no run of session {session["id"]}')
+        raise Refusal(400, f'{field}: {identifier} is no run of session {session["id"]}')
     if previous.get('status') not in TERMINAL:
-        raise Refusal(400, f'rerun_failed: {identifier} has not finished ({previous.get("status")})')
+        raise Refusal(400, f'{field}: {identifier} has not finished ({previous.get("status")})')
+    if previous.get('test_kind') not in (None, 'e2e'):
+        raise Refusal(400, f'{field}: {identifier} is a {previous.get("test_kind")} run, not e2e')
     tests = read_json(run_dir(identifier) / 'tests.json')
     tests = tests if isinstance(tests, list) else (previous.get('tests') or [])
-    failed = [item for item in tests if isinstance(item, dict) and item.get('status') in RERUN_STATUSES]
+    if field == 'rerun_not_run':
+        failed = not_run_tests(tests, previous.get('status'))
+        if not failed:
+            raise Refusal(400, f'rerun_not_run: every test of {identifier} ran (none was left when it stopped)')
+    else:
+        failed = [item for item in tests if isinstance(item, dict) and item.get('status') in RERUN_STATUSES]
     if not failed:
         raise Refusal(400, f'rerun_failed: {identifier} has no failed, timed-out or interrupted test')
     files, parts, projects = [], [], []
@@ -3088,8 +3112,8 @@ def autotest_fields(request, session):
             raise Refusal(400, f'{name}: letters, digits and . _ # : @ / ^ ~ - (at most 200)')
         chosen[name] = value
     if kind != 'e2e':
-        for key in ('grep', 'grep_invert', 'files', 'patch', 'projects', 'rerun_failed', 'tests_ref', 'storage_states',
-                    'workers'):
+        for key in ('grep', 'grep_invert', 'files', 'patch', 'projects', 'rerun_failed', 'rerun_not_run', 'tests_ref',
+                    'storage_states', 'workers'):
             if request.get(key) is not None:
                 raise Refusal(400, f'{key} goes with kind e2e; a check kind is narrowed by '
                                    f'{", ".join(SELECTORS)}')
@@ -3104,14 +3128,19 @@ def autotest_fields(request, session):
                 any(not isinstance(name, str) or not PLAYWRIGHT_PROJECT.fullmatch(name) for name in projects):
             raise Refusal(400, 'projects: a list of 1–10 Playwright project names (candidate, project, project-alone, …)')
         fields['projects'] = projects
-    rerun = request.get('rerun_failed')
-    if rerun is not None:
+    if request.get('rerun_failed') is not None and request.get('rerun_not_run') is not None:
+        raise Refusal(400, 'rerun_failed or rerun_not_run, not both (run one, then the other)')
+    for field in ('rerun_failed', 'rerun_not_run'):
+        rerun = request.get(field)
+        if rerun is None:
+            continue
         if request.get('report') == 'new':
-            raise Refusal(400, 'rerun_failed adds to the session\'s report (report add)')
+            raise Refusal(400, f'{field} adds to the session\'s report (report add)')
         if request.get('files') is not None:
-            raise Refusal(400, 'rerun_failed chooses the files itself (the failed tests\' spec files)')
-        files, grep, projects = rerun_selection(rerun, session)
-        fields.update(rerun_failed=rerun, report='add', rerun_files=files or None, rerun_grep=grep)
+            raise Refusal(400, f'{field} chooses the files itself (its tests\' spec files)')
+        files, grep, projects = rerun_selection(rerun, session, field)
+        fields.update({field: rerun}, report='add', rerun_files=files or None, rerun_grep=grep,
+                      rerun_limit=NOT_RUN_PATTERN_LIMIT if field == 'rerun_not_run' else RERUN_PATTERN_LIMIT)
         if 'projects' not in fields and projects:
             fields['projects'] = projects
     ref = request.get('tests_ref')
@@ -3193,9 +3222,9 @@ def public_run(data, full=True, positions=None):
                                             'client_run_id', 'step', 'error', 'errors', 'summary', 'tests', 'artifacts',
                                             'created_by', 'roles', 'path', 'snapshot', 'workers', 'memory_mb', 'egress',
                                             'tests_counts', 'artifacts_total', 'resources', 'note', 'test_kind',
-                                            'selection', 'projects', 'report', 'rerun_failed', 'tests_ref', 'tests_source',
-                                            'specs_commit', 'workers_auto', 'queue_note', 'memory_available_min_mb',
-                                            'autotest_retried')}
+                                            'selection', 'projects', 'report', 'rerun_failed', 'rerun_not_run', 'tests_ref',
+                                            'tests_source', 'specs_commit', 'workers_auto', 'queue_note',
+                                            'memory_available_min_mb', 'autotest_retried', 'not_run')}
     shown['host'] = data.get('host') or 'local'
     if data.get('waiting') and data.get('status') == 'queued' and data.get('session'):
         shown['position'] = (positions if positions is not None else queue_positions(data['session'])).get(data['id'])
@@ -3938,10 +3967,12 @@ def start_run(request, by, manage, states, kind='run'):
         if kind == 'run':
             fields = autotest_fields(request, session)
             if fields.get('rerun_grep'):
-                data['grep'], _ = selection(target, request, manage, extra=fields['rerun_grep'])
+                data['grep'], _ = selection(target, request, manage, extra=fields['rerun_grep'],
+                                            extra_limit=fields.get('rerun_limit') or RERUN_PATTERN_LIMIT)
             if fields.get('rerun_files'):
                 data['files'] = fields['rerun_files']
-            data.update({key: value for key, value in fields.items() if key not in ('rerun_grep', 'rerun_files')})
+            data.update({key: value for key, value in fields.items() if key not in ('rerun_grep', 'rerun_files',
+                                                                                    'rerun_limit')})
             data['specs_commit'] = session.get('tests_commit')
     else:
         if request.get('session'):
@@ -4254,7 +4285,7 @@ def recorded_outcome(directory, status, error, errors, summary, tests, artifacts
     counts = {name: sum(1 for item in tests if item['status'] == name) for name in TEST_STATUSES}
     outcome = {'status': status, 'error': error, 'errors': errors or None, 'summary': summary, 'tests': tests[:RECORD_TESTS],
                'artifacts': artifacts[:RECORD_ARTIFACTS], 'executed': executed, 'tests_counts': counts,
-               'artifacts_total': len(artifacts)}
+               'artifacts_total': len(artifacts), 'not_run': sum(1 for item in tests if item.get('not_run') is True)}
     while outcome['tests'] and len(json.dumps(outcome)) > RECORD_LIMIT:
         del outcome['tests'][len(outcome['tests']) // 2:]  # the summary keeps the counts
         outcome['tests_truncated'] = True
@@ -4746,7 +4777,7 @@ def outcome_of(code, results, directory, limits, launched=False):
     counts = {status_name: sum(1 for item in tests if item['status'] == status_name) for status_name in TEST_STATUSES}
     outcome = {'status': status, 'error': error, 'errors': errors or None, 'summary': summary, 'tests': tests[:RECORD_TESTS],
                'artifacts': artifacts[:RECORD_ARTIFACTS], 'executed': executed, 'tests_counts': counts,
-               'artifacts_total': len(artifacts)}
+               'artifacts_total': len(artifacts), 'not_run': sum(1 for item in tests if item.get('not_run') is True)}
     while tests and len(json.dumps(outcome)) > RECORD_LIMIT:
         del tests[len(tests) // 2:]  # the summary keeps the counts
         outcome['tests_truncated'] = True
@@ -4845,7 +4876,13 @@ def digest(report, results, target, limit_mb):
                     # its last attempt (where newer Playwright versions also put them).
                     notes = test.get('annotations') if test.get('annotations') else last.get('annotations')
                     spec_line = spec.get('line') if isinstance(spec.get('line'), int) and not isinstance(spec.get('line'), bool) else None
+                    # Not run: skipped without any attempt - the run stopped (a timeout, a cancel) before it (rerun_not_run).
+                    if status == 'skipped' and not results_list:
+                        extra = {'not_run': True}
+                    else:
+                        extra = {}
                     (passed if status == 'passed' else tests).append({
+                        **extra,
                         'test_id': test_id, 'id': code_of(title), 'file': file, 'line': spec_line, 'title': title,
                         'status': status, 'attempts': max(1, len(results_list)), 'error': message_of(error),
                         'step': failed_step(last.get('steps')) or (

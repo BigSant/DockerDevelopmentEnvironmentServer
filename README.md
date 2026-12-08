@@ -1470,8 +1470,11 @@ and `bin/test-session`, the same validation and audit lines), each action previe
   *Extend* and *Destroy*.
 - **`/testenv/runs/<id>`** – a run as a page: state, target, selection, counts, commits, times, Playwright's errors, each
   test that did not pass with its error and artifacts (downloaded as files, `Content-Security-Policy: sandbox`), a
-  snapshot's page; with "manage" the end of its log (64 KB, credentials redacted) and *Cancel* while it runs. Playwright's
-  HTML report is not served: the page is built from its JSON.
+  snapshot's page; with "manage" the end of its log (64 KB, credentials redacted) and *Cancel* while it runs, and on a
+  finished e2e run of a session *Run the N tests that did not run* (a timed-out or cancelled run: `rerun_not_run`) and
+  *Rerun the N failed* (`rerun_failed`), each previewed as its `POST /runs`; a run that continues another links it.
+  Playwright's HTML report is not served: the page is built from its JSON (the session's unified report has its own
+  page and zip, above).
 - **`/testenv/settings`** – the group *Administrators* only: every key of `/etc/setup-server/test-sessions.env` with what it
   does, its value in the file, the default and the effective value; a change is previewed, then written by
   `bin/test-session settings-set` as root (each value checked first; other lines kept). `UI_ALLOWED_HOSTS` and the tests
@@ -2076,6 +2079,13 @@ with `503` "setup … is too old … bin/update-setup", and a run is as before).
 - *`rerun_failed`*: a run id of the same session → its `failed`, `timedOut` and `interrupted` tests run again: their
   spec files as `files` (none when more than 100) and a `grep` of their exact ids (`\[CODE\] <ID>`, not a longer id) or
   titles, their projects unless `projects` is given; `report` is `add`. A run without such tests is a `400`.
+- *`rerun_not_run`*: a run id of the same session that stopped (a timeout or a cancel) → the tests it never started run
+  as a new run, chosen as `rerun_failed` chooses (their spec files, a grep of their exact ids or titles, their projects;
+  `report` `add`; its grep may be up to 60 000 characters, as a stopped full suite leaves hundreds). A test never started
+  is one Playwright marked skipped without an attempt; a run records them per test (`not_run: true`) and counts them
+  (`not_run`); of a record from before that, a timed-out or cancelled run's skipped tests not skipped on purpose (`skip`,
+  `fixme` annotations). Not with `rerun_failed` (`400`; run one, then the other); a run whose tests all ran is a `400`.
+  A Playwright `--shard` is not offered: setup's `make e2e` takes no shard argument.
 - *`tests_ref`*: a branch, tag or commit of the test framework's repository (any, trusted or not). This program fetches it
   from the framework's remote into the session's own copy of the framework (never the build root's) and writes its spec
   directories (`modules/`, `core/`, `theme/`, `mocks/`) as regular files to `content/framework-ref`; setup mounts them
@@ -2160,7 +2170,7 @@ schemas):
   `grep_invert`, `files`, `patch` (test), `deploy_check`, `stage_write_safe` (stage, "manage"), `client_run_id`,
   `env_ref` (stage/live: a trusted ref only; test: refused, it belongs to the session), `storage_states`, `workers`; for
   `test` with setup's `session-autotest-v1` also `kind`, `area`, `module`, `asana`, `changed`, `suite`, `case`,
-  `projects`, `report`, `rerun_failed`, `tests_ref` (below); it answers `{run, created}`.
+  `projects`, `report`, `rerun_failed`, `rerun_not_run`, `tests_ref` (below); it answers `{run, created}`.
 - **Nothing was created** when the answer is `400`, `401`, `403`, `404`, `405`, `409`, `413`, or `503` with `reason`
   (`gate_unknown`, `cleanup_pending`); a retry of the same request is then safe. `429` (too many wrong logins) also
   creates nothing. A `503` **without** `reason` (the helper failed or timed out) or a lost connection leaves it open:
@@ -2182,9 +2192,10 @@ above). Run fields beyond those:
 Playwright got), `files`, `deploy_check`, `stage_write_safe`, `patch_sha256`, `patch_files`, `client_run_id`, `roles`,
 `created_by`, `started_at`, `finished_at`, `workers`, `memory_mb`, and when done `summary` `{passed, failed, flaky,
 skipped, duration_s}`, `tests` (each: `test_id`, `id`, `file`, `line`, `title`, `status`, `attempts`, `error`, `step`,
-`annotations`, `artifacts`, `project`; a check kind's also `kind`), `artifacts` (`name`, `size`, `content_type`,
+`annotations`, `artifacts`, `project`; a check kind's also `kind`; a test the run never started `not_run: true`), `not_run`
+(how many), `artifacts` (`name`, `size`, `content_type`,
 `test_id`), `snapshot`, `memory_available_min_mb`; a session run with setup's `session-autotest-v1` also `test_kind`,
-`selection`, `projects`, `report`, `rerun_failed`, `tests_ref`, `tests_source`, `specs_commit`, `workers_auto`,
+`selection`, `projects`, `report`, `rerun_failed`, `rerun_not_run`, `tests_ref`, `tests_source`, `specs_commit`, `workers_auto`,
 `queued`/`position`/`queue_note` while it waits, `autotest_retried`.
 
 Refusals are `{"error", "status", "reason"?, "capacity"?}`: `409` reasons `memory`, `disk`, `run_active` (stage/live, a

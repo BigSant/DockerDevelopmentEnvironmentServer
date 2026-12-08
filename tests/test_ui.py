@@ -2332,6 +2332,40 @@ class WebUiTest(Worker):
         status, _, answer = self.api_call("/api/v1/test-sessions/ts-0123456789ab", token)
         self.assertEqual(answer["session"]["diagnostics"]["step"], "test-prepare")
 
+    def test_a_stopped_run_is_continued_and_its_failures_rerun_from_its_page(self):
+        self.testenv_fixture()
+        self.write_run("run-0123456789ab", status="timed_out", not_run=3,
+                       tests_counts={"failed": 1, "timedOut": 1, "interrupted": 0, "flaky": 0, "skipped": 4, "passed": 0})
+        status, _, body = self.request("GET", "/testenv/runs/run-0123456789ab")
+        self.assertEqual(status, 200, body)
+        self.assertIn("3 tests – the run stopped before them", body)
+        self.assertIn(">Run the 3 tests that did not run</button>", body)
+        self.assertIn(">Rerun the 2 failed</button>", body)
+        self.assertIn('name="rerun_not_run" value="run-0123456789ab"', body)
+        status, _, body = self.preview("testenv-run", project="alpha_shop", target="test", session="ts-0123456789ab",
+                                       rerun_not_run="run-0123456789ab")
+        self.assertEqual(status, 200, body)
+        self.assertIn("Run the tests that did not run of run-0123456789ab", body)
+        self.assertIn("&quot;rerun_not_run&quot;: &quot;run-0123456789ab&quot;", body)
+        for fields in ({"rerun_not_run": "run-../x"}, {"rerun_failed": "snap-0123456789ab"},
+                       {"rerun_failed": "run-0123456789ab", "target": "stage"}):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.preview("testenv-run", **{"project": "alpha_shop", "target": "test",
+                                                                "session": "ts-0123456789ab", **fields})[0], 400)
+        self.write_run("run-0123456789ac", status="passed", tests_counts={"failed": 0, "passed": 5})
+        body = self.request("GET", "/testenv/runs/run-0123456789ac")[2]
+        self.assertNotIn("did not run</button>", body)
+        self.assertNotIn("failed</button>", body)
+        self.write_run("run-0123456789ad", status="failed", rerun_not_run="run-0123456789ab",
+                       tests_counts={"failed": 1})
+        body = self.request("GET", "/testenv/runs/run-0123456789ad")[2]
+        self.assertIn('Runs the tests that did not run of <a href="/testenv/runs/run-0123456789ab">', body)
+        self.assertNotIn("did not run</button>", body, "a failed run: no not-run tests to continue")
+        self.assertIn(">Rerun the 1 failed</button>", body)
+        watcher, _ = self.user_with("watcher", testenv="view")
+        self.assertNotIn('name="rerun_not_run"', self.request("GET", "/testenv/runs/run-0123456789ab", login=watcher)[2],
+                         "view: no action")
+
     def test_the_tests_pages_say_where_a_session_runs_and_check_the_test_server(self):
         self.testenv_fixture()
         directory = self.tree.root / "test-sessions/alpha_shop"

@@ -3267,6 +3267,55 @@ class AutotestRunsTest(Base):
                 self.refused(400, self.post, session, **request)
         self.refused(400, self.ts.start_run, {"target": "live", "project": "alpha", "kind": "phpstan"}, "t", True, {})
 
+    def test_rerun_not_run_continues_a_stopped_run_with_the_tests_it_never_started(self):
+        session = self.ready()
+
+        def stopped(log, directory, target, *arguments, **keywords):
+            self.made.append((target, arguments))
+            results = directory / ".generated/test/data/playwright"
+            if target == "e2e":
+                results.mkdir(parents=True, exist_ok=True)
+                specs = [{"title": "[CODE] HOME-1 opens", "file": "home.spec.ts", "line": 3, "tests": [
+                             {"status": "expected", "projectName": "project", "results": [{"status": "passed"}]}]},
+                         {"title": "[CODE] HOME-2 skips", "file": "home.spec.ts", "line": 9, "tests": [
+                             {"status": "skipped", "projectName": "project", "annotations": [{"type": "skip"}],
+                              "results": [{"status": "skipped"}]}]},
+                         {"title": "[CODE] CART-1 waits", "file": "cart.spec.ts", "line": 4, "tests": [
+                             {"status": "skipped", "projectName": "candidate", "results": []}]},
+                         {"title": "plain title", "file": "specs/FO/checkout.spec.ts", "line": 7, "tests": [
+                             {"status": "skipped", "projectName": "project", "results": []}]}]
+                (results / "report.json").write_text(json.dumps({"stats": {"expected": 1, "skipped": 3, "duration": 9},
+                                                                 "suites": [{"title": "all", "file": "all", "specs": specs}]}))
+            return 0
+        first = self.run_one(session, stopped)
+        self.assertEqual(first["not_run"], 2, "skipped without an attempt: never started")
+        self.refused(400, self.post, session, rerun_failed=first["id"])
+        self.ts.update_run(first["id"], status="timed_out")
+        again = self.run_one(session, rerun_not_run=first["id"])
+        arguments = self.made[-1][1]
+        self.assertIn("files=cart.spec.ts specs/FO/checkout.spec.ts", arguments)
+        grep = next(item for item in arguments if item.startswith("grep="))
+        self.assertIn(r"\[CODE\] CART-1(?![A-Za-z0-9._:-])", grep)
+        self.assertIn("plain title", grep)
+        self.assertNotIn("HOME", grep, "neither the passed one nor the one skipped on purpose")
+        self.assertIn("projects=candidate project", arguments)
+        self.assertEqual((again["rerun_not_run"], again["report"]), (first["id"], "add"))
+        # A record from before not_run: a timed-out run's skipped tests not skipped on purpose.
+        tests = json.loads((self.ts.run_dir(first["id"]) / "tests.json").read_text())
+        for item in tests:
+            item.pop("not_run", None)
+        (self.ts.run_dir(first["id"]) / "tests.json").write_text(json.dumps(tests))
+        files, grep, _ = self.ts.rerun_selection(first["id"], session, "rerun_not_run")
+        self.assertEqual((files, "HOME" in grep), (["cart.spec.ts", "specs/FO/checkout.spec.ts"], False))
+        complete = self.run_one(session)
+        for request, words in (({"rerun_not_run": complete["id"]}, "every test of"),
+                               ({"rerun_not_run": first["id"], "rerun_failed": complete["id"]}, "not both"),
+                               ({"rerun_not_run": first["id"], "files": ["a.spec.ts"]}, "chooses the files"),
+                               ({"rerun_not_run": first["id"], "report": "new"}, "adds to"),
+                               ({"rerun_not_run": "run-000000000000"}, "is no run of session")):
+            with self.subTest(request=request):
+                self.assertIn(words, self.refused(400, self.post, session, **request)["error"])
+
     def test_a_refusal_for_changed_containers_prepares_once_and_runs_again(self):
         session = self.ready()
         run = self.run_one(session, self.fake_make(refuse_once=True))
