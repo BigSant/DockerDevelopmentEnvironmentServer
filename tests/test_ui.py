@@ -2332,6 +2332,54 @@ class WebUiTest(Worker):
         status, _, answer = self.api_call("/api/v1/test-sessions/ts-0123456789ab", token)
         self.assertEqual(answer["session"]["diagnostics"]["step"], "test-prepare")
 
+    def test_the_run_form_has_the_shared_frameworks_fields_and_the_run_page_its_answers(self):
+        self.testenv_fixture()
+        self.write_session(framework=True, autotest_prepared_at=1700000300, setup={"commit": "a" * 40, "tag": "v10.4.0"},
+                           setup_rebuilt=True, ready_at=1700000400, shop_dropped={"symlink": 2},
+                           media={"set": "dev", "present": True, "created_at": "2026-12-01T10:00:00Z", "files": 42},
+                           client_run_id="ci-9")
+        body = self.request("GET", "/testenv/project/alpha_shop")[2]
+        for name in ("kind", "workers", "projects", "report", "tests_ref", "area", "module", "asana", "changed", "suite", "case",
+                     "rerun_failed", "rerun_not_run", "env_ref", "patch"):
+            self.assertRegex(body, rf'name="{name}"', name)
+        for text in ("<code>v10.4.0</code>", "its images built first", "shared test framework, prepared 2023-11-14",
+                     "set <code>dev</code>", "symlink 2", "client_run_id <code>ci-9</code>", "ready 2023-11-14"):
+            self.assertIn(text, body)
+        session = {"project": "alpha_shop", "target": "test", "session": "ts-0123456789ab"}
+        status, _, body = self.preview("testenv-run", kind="phpstan", module="cart", **session)
+        self.assertEqual(status, 200, body)
+        self.assertIn("&quot;kind&quot;: &quot;phpstan&quot;", body)
+        self.assertIn("&quot;module&quot;: &quot;cart&quot;", body)
+        status, _, body = self.preview("testenv-run", kind="e2e", workers="auto", projects="candidate project", report="new",
+                                       tests_ref="falsify", patch="diff --git a/x b/x\r\n+1\r\n", **session)
+        self.assertEqual(status, 200, body)
+        for text in ("&quot;workers&quot;: &quot;auto&quot;", "&quot;candidate&quot;,", "&quot;report&quot;: &quot;new&quot;",
+                     "&quot;tests_ref&quot;: &quot;falsify&quot;", "(22 bytes, below)", '<li class="add">+1</li>'):
+            self.assertIn(text, body)
+        self.assertNotIn("&quot;kind&quot;", body, "e2e, the default, is not sent")
+        for fields in ({"module": "cart"}, {"kind": "Bad Kind"}, {"env_ref": "release"}, {"projects": "a b a"},
+                       {"report": "old"}, {"workers": "9"}, {"kind": "phpstan", "target": "stage"},
+                       {"target": "live", "patch": "x"}, {"target": "stage", "projects": "candidate"}):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.preview("testenv-run", **{**session, **fields})[0], 400)
+        status, _, body = self.preview("testenv-run", project="alpha_shop", target="stage", env_ref="release")
+        self.assertIn("&quot;env_ref&quot;: &quot;release&quot;", body)
+        self.write_run("run-0123456789ab", status="queued", queued=True, waiting=True, test_kind="phpstan",
+                       selection={"module": "cart"}, report="add", queue_note="not enough memory now: 900 MB free",
+                       workers=3, workers_auto={"base": 3, "less": ["MemAvailable 5000 MB is under 5632 MB"],
+                                                "available_mb": 5000, "gate": "the memory gate allows 3"},
+                       tests=[{"test_id": "t", "id": "CART-7", "file": "cart.spec.ts", "line": 12, "title": "[CODE] CART-7 pays",
+                               "status": "failed", "attempts": 1, "error": "expected 10", "step": "cart.spec.ts:20",
+                               "annotations": [{"type": "defect", "description": "the voucher is ignored"},
+                                               {"type": "question", "description": None}]}])
+        body = self.request("GET", "/testenv/runs/run-0123456789ab")[2]
+        for text in ("not enough memory now: 900 MB free", "kind: <code>phpstan</code>", "module: <code>cart</code>",
+                     "report: <code>add</code>", "one less: MemAvailable 5000 MB is under 5632 MB", "5000 MB available",
+                     "<code>CART-7</code> · cart.spec.ts:12", "step cart.spec.ts:20",
+                     '<span class="chip bad">defect</span> the voucher is ignored', '<span class="chip warn">question</span>'):
+            self.assertIn(text, body)
+        self.assert_board_cells_labelled(body)
+
     def test_a_second_session_is_a_clear_refusal_on_the_page_and_in_the_api(self):
         self.testenv_fixture()
         self.write_session()

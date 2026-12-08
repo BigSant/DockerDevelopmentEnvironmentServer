@@ -1465,12 +1465,23 @@ and `bin/test-session`, the same validation and audit lines), each action previe
   *Download report.zip*, the HTML report).
 - **`/testenv/project/<name>`** – the session, the project's sessions (the ended ones still readable, each to its page),
   the project's runs newest first (20 a page, *Older →*), and with "manage":
-  *Create a session* (data set, environment ref, shop ref, TTL), *Run the suite* (target test/stage/live, grep, grep_invert,
-  spec files, `deploy_check`, `stage_write_safe` – the API's fields; workers come from the project's Playwright config),
-  *Extend* and *Destroy*.
-- **`/testenv/runs/<id>`** – a run as a page: state, target, selection, counts, commits, times, Playwright's errors, while
+  *Create a session* (data set, environment ref, shop ref, TTL), *Run the suite* – the API's fields: target
+  test/stage/live, `kind` (e2e or a check kind), `workers` (1–8 or `auto`; empty: the project's default), grep,
+  grep_invert, spec files, `deploy_check`, `stage_write_safe`; folded below them `projects`, `report` (add/new) and
+  `tests_ref`, a check kind's selection (`area`, `module`, `asana`, `changed`, `suite`, `case`), and `rerun_failed`,
+  `rerun_not_run`, `env_ref` (stage/live) and a `patch` (test; the form's 256 KiB limit, the API takes 1 MiB; the
+  preview shows it as a diff) – each checked as the API checks it, and the fields of the shared framework only where the
+  API takes them (a check kind not on stage/live, `env_ref` not on test) –, *Extend* and *Destroy*. The session's facts
+  include its setup (tag or commit, whether its images were built first), the shared framework and when
+  `autotest-prepare` made it ready, its media set, what was left out of its shop code, its `client_run_id`, and when it
+  was ready and ended.
+- **`/testenv/runs/<id>`** – a run as a page: state, target, selection (kind, a check kind's selection, report mode,
+  projects, tests_ref, the run it continues), counts, commits (env, specs, the project's own specs with a `tests_ref`,
+  shop), times (created, started, finished), its place in the queue and `queue_note`, how `workers: auto` chose
+  (`workers_auto`), Playwright's errors, while
   it runs its failures so far (*Failed so far*: title, id, file:line, error, annotations), each
-  test that did not pass with its error and artifacts (downloaded as files, `Content-Security-Policy: sandbox`), a
+  test that did not pass with its `[CODE]` id, file:line, failed step, annotations (`defect`, `question`, `environment`, …),
+  error and artifacts (downloaded as files, `Content-Security-Policy: sandbox`), a
   snapshot's page; with "manage" the end of its log (64 KB, credentials redacted) and *Cancel* while it runs, and on a
   finished e2e run of a session *Run the N tests that did not run* (a timed-out or cancelled run: `rerun_not_run`) and
   *Rerun the N failed* (`rerun_failed`), each previewed as its `POST /runs`; a run that continues another links it.

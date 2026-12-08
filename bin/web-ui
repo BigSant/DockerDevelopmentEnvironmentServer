@@ -1561,6 +1561,12 @@ TESTENV_DATASET = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
 TESTENV_DB = re.compile(r'dataset:[a-z0-9][a-z0-9_-]{0,63}|backup:[a-z][a-z0-9]{1,15}')
 TESTENV_PATTERN_LIMIT = 1000
 TESTENV_RERUN = re.compile(r'run-[0-9a-f]{12}')  # rerun_failed, rerun_not_run: a run of the same session
+TESTENV_KIND = re.compile(r'[a-z][a-z0-9-]{0,39}')  # e2e or a check kind (bin/test-session's CHECK_KIND)
+TESTENV_KINDS = ('e2e', 'phpstan', 'psalm-taint', 'php-compat', 'smarty', 'deps-audit', 'exposed-files', 'leaks', 'unit-ts',
+                 'phpunit', 'migrations', 'integrity')  # the form's choices; setup decides what it takes
+TESTENV_SELECTORS = ('area', 'module', 'asana', 'changed', 'suite', 'case')  # a check kind's selection
+TESTENV_SELECTOR = re.compile(r'[A-Za-z0-9][A-Za-z0-9._#:@/^~-]{0,199}')
+TESTENV_PLAYWRIGHT_PROJECT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,39}')
 
 
 def testenv_project_back(project):
@@ -1593,13 +1599,53 @@ def plan_testenv_run(form, status):
     body = {'target': target, 'project': project}
     if target == 'test':
         body['session'] = value(form, 'session', re.compile(TESTENV_SESSION), 'Session', required=True)
+    kind = value(form, 'kind', TESTENV_KIND, 'Kind') or 'e2e'
+    if kind != 'e2e':
+        if target != 'test':
+            raise Invalid('Kind: a check kind runs in a session (target test).')
+        body['kind'] = kind  # e2e is the default: not sent (an older setup refuses the field)
+    for key in TESTENV_SELECTORS:
+        given = value(form, key, TESTENV_SELECTOR, f'{key} (a check kind\'s selection)')
+        if given:
+            if kind == 'e2e':
+                raise Invalid(f'{key}: a check kind\'s selection; an e2e run is narrowed by grep, files and projects.')
+            body[key] = given
     for key, label in (('grep', 'Only tests matching (grep)'), ('grep_invert', 'Skip tests matching (grep_invert)')):
         given = value(form, key, None, label, limit=TESTENV_PATTERN_LIMIT)
         if given:
             body[key] = given
-    workers = value(form, 'workers', re.compile(r'[1-8]'), 'Workers (1–8)')
+    workers = value(form, 'workers', re.compile(r'[1-8]|auto'), 'Workers (1–8 or auto)')
     if workers:
-        body['workers'] = int(workers)  # empty: the project's AUTOTEST_WORKERS_DEFAULT (env/common.env), else 1
+        # empty: the project's AUTOTEST_WORKERS_DEFAULT (env/common.env), else 1 (a session with the framework: auto)
+        body['workers'] = workers if workers == 'auto' else int(workers)
+    projects = form.get('projects', '').replace(',', ' ').split()
+    if projects:
+        if len(projects) > 10 or len(set(projects)) != len(projects) or \
+                any(not TESTENV_PLAYWRIGHT_PROJECT.fullmatch(name) for name in projects):
+            raise Invalid('Playwright projects: 1–10 different names (candidate, project, project-alone, …).')
+        body['projects'] = projects
+    report = form.get('report', '')
+    if report not in ('', 'add', 'new'):
+        raise Invalid('Report: add (the session\'s unified report) or new (start it again).')
+    if report:
+        body['report'] = report
+    tests_ref = git_ref(form, 'tests_ref', 'Test framework ref (tests_ref)')
+    if tests_ref:
+        body['tests_ref'] = tests_ref
+    env_ref = git_ref(form, 'env_ref', 'Environment ref (env_ref)')
+    if env_ref:
+        if target == 'test':
+            raise Invalid('Environment ref: a test run\'s belongs to its session (create one with it); here only stage and live.')
+        body['env_ref'] = env_ref
+    patch = form.get('patch', '').replace('\r\n', '\n')
+    if patch.strip():
+        if target != 'test':
+            raise Invalid('Patch: a session\'s run only (target test).')
+        body['patch'] = patch if patch.endswith('\n') else patch + '\n'
+    if target != 'test':
+        for key in ('projects', 'report', 'tests_ref'):
+            if key in body:
+                raise Invalid(f'{key}: a session\'s run only (target test).')
     for key, label in (('rerun_failed', 'Rerun the failed tests of'), ('rerun_not_run', 'Run the tests that did not run of')):
         given = value(form, key, TESTENV_RERUN, label)
         if given:
@@ -5801,6 +5847,12 @@ class Page:
             given = run.get(key)
             if given:
                 shown.append(f'{label}: <code>{e(" ".join(given) if isinstance(given, list) else given)}</code>')
+        selected = run.get('selection') if isinstance(run.get('selection'), dict) else {}
+        for key in TESTENV_SELECTORS:
+            if selected.get(key):
+                shown.append(f'{key}: <code>{e(str(selected[key])[:200])}</code>')
+        if run.get('report') in ('add', 'new'):
+            shown.append(f'report: <code>{e(run["report"])}</code>')
         for key in ('deploy_check', 'stage_write_safe'):
             if run.get(key):
                 shown.append(badge(key, 'warn'))
@@ -5861,7 +5913,31 @@ class Page:
                                                          if session.get('url') else '')),
                 ('Memory', f'{int(memory)} MB counted, Playwright {int(session.get("playwright_memory_mb") or 0)} MB'
                            if isinstance(memory, int) else '<span class="muted">not recorded (an older session)</span>'),
-                ('By', e(session.get('created_by') or '—'))]
+                ('By', e(session.get('created_by') or '—') + (f' <span class="muted">client_run_id '
+                                                               f'<code>{e(session["client_run_id"])}</code></span>'
+                                                               if session.get('client_run_id') else '')),
+                ('Times', f'created {self.testenv_time(session.get("created_at"))}'
+                          + (f' · ready {self.testenv_time(session.get("ready_at"))}' if session.get('ready_at') else '')
+                          + (f' · ended {self.testenv_time(session.get("ended_at"))}' if session.get('ended_at') else ''))]
+        setup = session.get('setup') if isinstance(session.get('setup'), dict) else {}
+        if setup or session.get('framework') is not None:
+            rows.append(('Setup', (f'<code>{e(setup.get("tag") or str(setup.get("commit") or "?")[:12])}</code>' if setup else '—')
+                         + (' <span class="muted">· its images built first (setup changed since the last session on its '
+                            'host)</span>' if session.get('setup_rebuilt') else '')
+                         + (' · shared test framework' + (f', prepared {self.testenv_time(session.get("autotest_prepared_at"))}'
+                                                          if session.get('autotest_prepared_at') else ', not prepared yet')
+                            if session.get('framework') else ' · no shared test framework'
+                            if session.get('framework') is False else '')))
+        media = session.get('media') if isinstance(session.get('media'), dict) else None
+        if media:
+            rows.append(('Media', (f'set <code>{e(media.get("set") or "?")}</code>, made '
+                                   f'{self.testenv_time(media.get("created_at"))}, {e(media.get("files") or "?")} files'
+                                   if media.get('present') else f'<span class="muted">no media set '
+                                   f'{e(media.get("set") or "")} – the shop has no images of its own</span>')))
+        dropped = session.get('shop_dropped')
+        if isinstance(dropped, dict) and dropped:
+            rows.append(('Left out', '<span class="muted">of the shop code:</span> '
+                                     + ', '.join(f'{e(str(reason)[:100])} {e(count)}' for reason, count in sorted(dropped.items())[:20])))
         rows.append(('Outbound', self.testenv_egress(session.get('egress'), session.get('egress_source'))))
         if session.get('error'):
             rows.append(('Error', f'<span class="bad">{e(session["error"])}</span>'))
@@ -6044,10 +6120,13 @@ class Page:
             [('stage', 'stage'), ('live', 'live')]
         targets = ''.join(f'<option value="{value}">{e(label)}</option>' for value, label in choices)
         session_field = (f'<input type="hidden" name="session" value="{e(session.get("id"))}">' if live else '')
+        kinds = ''.join(f'<option value="{kind}">{e(kind)}{" (default)" if kind == "e2e" else ""}</option>'
+                        for kind in TESTENV_KINDS)
         forms += self.form('testenv-run', 'Run the suite',
                            hidden + session_field +
                            f'<label><span>Target</span><select name="target">{targets}</select></label>' +
-                           self.text_field('workers', 'Workers (1–8; empty: the project\'s AUTOTEST_WORKERS_DEFAULT)', 'default') +
+                           f'<label><span>Kind (test)</span><select name="kind">{kinds}</select></label>' +
+                           self.text_field('workers', 'Workers (1–8 or auto; empty: the project\'s default)', 'default') +
                            self.text_field('grep', 'Only tests matching (grep, optional)', '@smoke|cart') +
                            self.text_field('grep_invert', 'Skip tests matching (grep_invert, optional)', '@slow') +
                            '<label><span>Spec files (optional, one per line, FILE[:LINE])</span><textarea name="files" '
@@ -6055,11 +6134,37 @@ class Page:
                            '<label class="check"><input type="checkbox" name="deploy_check" value="yes"> only @deploy tests '
                            '(deploy_check)</label>'
                            '<label class="check"><input type="checkbox" name="stage_write_safe" value="yes"> stage: the '
-                           '@stage-write tests too (stage_write_safe; only for a STAGE safe for writes)</label>',
+                           '@stage-write tests too (stage_write_safe; only for a STAGE safe for writes)</label>'
+                           '<details class="more"><summary>Shared framework: projects, report, tests_ref (test)</summary>'
+                           '<div class="inner">' +
+                           self.text_field('projects', 'Playwright projects (optional, space-separated)',
+                                           'candidate project project-alone') +
+                           '<label><span>Unified report</span><select name="report"><option value="">add (default)</option>'
+                           '<option value="add">add</option><option value="new">new – start it again</option></select></label>' +
+                           self.text_field('tests_ref', 'Test framework ref (tests_ref, optional)', 'a branch, tag or commit') +
+                           '</div></details>'
+                           '<details class="more"><summary>A check kind\'s selection (kind other than e2e)</summary>'
+                           '<div class="inner">' +
+                           ''.join(self.text_field(key, f'{key} (optional)', placeholder) for key, placeholder in
+                                   (('area', 'checkout'), ('module', 'a module name'), ('asana', 'a task id'),
+                                    ('changed', 'origin/master'), ('suite', 'a suite id'), ('case', 'a case id'))) +
+                           '</div></details>'
+                           '<details class="more"><summary>Continue a run, a patch, an environment ref</summary>'
+                           '<div class="inner">' +
+                           self.text_field('rerun_failed', 'Rerun the failed tests of (rerun_failed, test)', 'run-…') +
+                           self.text_field('rerun_not_run', 'Run the tests that did not run of (rerun_not_run, test)', 'run-…') +
+                           self.text_field('env_ref', 'Environment ref (env_ref; stage/live: a trusted ref)', 'the deploy branch') +
+                           '<label><span>Patch (test; a unified diff of tests/playwright or config/playwright, relative to '
+                           'app/)</span><textarea name="patch" autocomplete="off" spellcheck="false" '
+                           'placeholder="diff --git a/tests/playwright/…"></textarea></label>'
+                           '</div></details>',
                            note='The tag rule decides what each target runs (test: every test; stage: @stage and @live, '
                                 '@stage-write only with stage_write_safe; live: @live). grep, grep_invert and the files only '
                                 'narrow it. Each worker beyond the first adds TEST_RUN_WORKER_MEMORY_MB to the run\'s '
-                                'memory, checked when it starts (AUTOTEST_WORKERS reaches the run).',
+                                'memory, checked when it starts (AUTOTEST_WORKERS reaches the run); auto chooses by the '
+                                'host\'s memory. A check kind (phpstan, …) runs make test kind=<kind> with its selection '
+                                'and takes no grep, files, projects or workers. The shared framework\'s fields need setup\'s '
+                                'session-autotest-v1. A patch here is limited by the form (256 KiB); the API takes 1 MiB.',
                            command='POST /api/v1/runs')
         if forms:
             body += '<div class="deck">' + forms + '</div>'
@@ -6089,10 +6194,37 @@ class Page:
                  (f' · <code>{e(run.get("url"))}</code>' if run.get('url') else '')),
                 ('Suite', self.testenv_selection(run)), ('Results', self.testenv_counts(run)),
                 ('Commits', f'env <code>{e(str(run.get("env_commit") or "?")[:12])}</code> · specs '
-                            f'<code>{e(str(run.get("tests_commit") or "?")[:12])}</code>'),
+                            f'<code>{e(str(run.get("tests_commit") or "?")[:12])}</code>'
+                            + (f' <span class="muted">(tests_ref {e(run["tests_ref"])}; the project\'s own specs '
+                               f'<code>{e(str(run.get("specs_commit") or "?")[:12])}</code>)</span>' if run.get('tests_ref') else
+                               f' · project specs <code>{e(str(run["specs_commit"])[:12])}</code>'
+                               if run.get('specs_commit') and run.get('specs_commit') != run.get('tests_commit') else '')
+                            + (f' · shop <code>{e(str(run["shop_commit"])[:12])}</code>' if run.get('shop_commit') else '')),
                 ('By', e(run.get('created_by') or '—') + (f' · cancelled by {e(run["cancelled_by"])}' if run.get('cancelled_by') else '')),
-                ('Times', f'{self.testenv_time(run.get("created_at"))} → {self.testenv_time(run.get("finished_at"))}' +
+                ('Times', f'{self.testenv_time(run.get("created_at"))}'
+                          + (f' · started {self.testenv_time(run.get("started_at"))}' if run.get('started_at') else '')
+                          + f' → {self.testenv_time(run.get("finished_at"))}' +
                  (f' · {e(round(float((run.get("summary") or {}).get("duration_s") or 0)))} s' if (run.get('summary') or {}).get('duration_s') else ''))]
+        if run.get('queued') or run.get('queue_note'):
+            rows.append(('Queue', (f'position {int(run.get("position") or 0)} in its session\'s queue' if run.get('queued') else '')
+                         + (f' <span class="warn">{e(run["queue_note"])}</span>' if run.get('queue_note') else '')))
+        chosen = run.get('workers_auto')
+        if isinstance(chosen, dict):
+            less = '; '.join(str(item)[:200] for item in (chosen.get('less') or [])[:5] if item) \
+                if isinstance(chosen.get('less'), list) else str(chosen.get('less') or '')
+            parts = [f'base {e(chosen.get("base"))}' + (f' ({e(chosen["base_for"])})' if chosen.get('base_for') else '')]
+            if less:
+                parts.append(f'one less: {e(less)}')
+            if chosen.get('available_mb') is not None:
+                parts.append(f'{e(chosen["available_mb"])} MB available')
+            if chosen.get('gate'):
+                parts.append(f'{e(chosen["gate"])}')
+            rows.append(('Workers auto', ' · '.join(parts)))
+        if run.get('autotest_retried'):
+            rows.append(('Prepared again', 'make e2e was refused (containers changed since make autotest-prepare): '
+                                           'prepared once more and run again'))
+        if isinstance(run.get('memory_available_min_mb'), int):
+            rows.append(('Host memory', f'lowest MemAvailable while it ran: {int(run["memory_available_min_mb"])} MB'))
         if run.get('executed') is not None:
             rows.append(('Executed', 'yes – tests ran' if run['executed'] else 'no – no test ran'))
         egress = run.get('egress')
@@ -6126,16 +6258,20 @@ class Page:
         body += self.testenv_test_pager(identifier, run)
         if tests:
             body += '<div class="scroll"><table class="board"><thead><tr><th scope="col">Test</th>' \
-                    '<th scope="col">State</th><th scope="col">Error</th><th scope="col">Artifacts</th></tr></thead><tbody>'
+                    '<th scope="col">State</th><th scope="col">Annotations</th><th scope="col">Error</th>' \
+                    '<th scope="col">Artifacts</th></tr></thead><tbody>'
             for item in tests:
                 links = ' '.join(self.testenv_artifact_link(identifier, name) for name in (item.get('artifacts') or [])
                                  if isinstance(name, str))
-                body += (f'<tr class="is-{self.testenv_kind("failed" if item.get("status") in ("failed", "timedOut") else item.get("status"))}">'
-                         f'<td data-label="Test"><b>{e(item.get("title") or "?")}</b><br><span class="muted">{e(item.get("file") or "")}'
-                         f'{" · " + e(item.get("project")) if item.get("project") else ""}</span></td>'
-                         f'<td data-label="State">{badge(item.get("status") or "?", "bad" if item.get("status") != "skipped" else "muted")}'
-                         f' <span class="muted">{e(item.get("attempts") or "")}×</span></td>'
-                         f'<td data-label="Error">{term(item.get("error") or "", "")}</td>'
+                title, annotations = self.testenv_test_cells(item)
+                state = item.get('status') or '?'
+                body += (f'<tr class="is-{self.testenv_kind("failed" if state in ("failed", "timedOut") else state)}">'
+                         f'<td data-label="Test">{title}</td>'
+                         f'<td data-label="State">{badge(state, "ok" if state == "passed" else "muted" if state == "skipped" else "bad")}'
+                         f' <span class="muted">{e(item.get("attempts") or "")}×</span>'
+                         f'{" " + badge("not run", "muted") if item.get("not_run") is True else ""}</td>'
+                         f'<td data-label="Annotations">{annotations}</td>'
+                         f'<td data-label="Error">{term(item.get("error") or "", "") if item.get("error") else "—"}</td>'
                          f'<td data-label="Artifacts">{links or "—"}</td></tr>')
             body += '</tbody></table></div>'
         artifacts = [item for item in (run.get('artifacts') or []) if isinstance(item, dict) and item.get('name')]
@@ -6646,8 +6782,13 @@ class Page:
             path = API_PREFIX + plan.route
             for place, value in plan.places.items():
                 path = path.replace(place, value)
+            shown = {key: item for key, item in plan.body.items() if key != 'patch'}
+            if 'patch' in plan.body:
+                shown['patch'] = f'({len(plan.body["patch"].encode())} bytes, below)'
             body = (f'<p>The request the API takes: <code>{e(plan.method)} {e(path)}</code></p>' +
-                    (f'<pre class="json">{e(json.dumps(plan.body, indent=2, ensure_ascii=False))}</pre>' if plan.body else ''))
+                    (f'<pre class="json">{e(json.dumps(shown, indent=2, ensure_ascii=False))}</pre>' if plan.body else '') +
+                    ('<p class="block-label">Patch</p>' + diff_term(plan.body['patch'].splitlines()[:2000])
+                     if 'patch' in plan.body else ''))
         if plan.danger:
             body += f'<div class="tape"><span>{e(plan.danger)}</span></div>'
         body += (f'<form class="action" method="post" action="/run"><input type="hidden" name="csrf" value="{e(self.token)}">'
