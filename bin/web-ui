@@ -6661,7 +6661,16 @@ class Page:
         body = (f'<div class="callout bad"><p>{e(text or f"HTTP {code}")}</p></div>' if code >= 400 else
                 '<div class="callout"><p>Done.</p></div>')
         if isinstance(data, dict) and data.get('reason'):
-            body += facts([('Reason', e(data['reason']))])
+            rows = [('Reason', e(data['reason']))]
+            found = str(data.get('session') or '')
+            if re.fullmatch(TESTENV_SESSION, found):
+                # session_exists: the session to use (or destroy first); cleanup_pending: the one still being removed.
+                rows.append(('Session', f'<a href="/testenv/sessions/{e(found)}">{e(found)}</a>'
+                                        + (' <span class="muted">one live session per project: run in it, or destroy it '
+                                           'first</span>' if data['reason'] == 'session_exists' else '')))
+            if data.get('capacity'):
+                rows.append(('Retry', 'no room now: try again later'))
+            body += facts(rows)
         body += f'<p><a class="btn go" href="{e(back)}">← Back</a></p>'
         return self.layout(plan.title, body, section=section)
 
@@ -7588,7 +7597,7 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
                                      timeout=TESTENV_TIMEOUT + (int(wait) if wait else 0)), None)
     if route == '/runs/{run}/cancel':
         status, data = test_session_helper(['cancel', ('--id', run), ('--by', caller)])
-        return status, data, f'cancel id={run} result={(data.get("run") or {}).get("status", "-")} status={status}'
+        return status, data, f'cancel id={run} result={data["run"].get("status", "-") if isinstance(data.get("run"), dict) else "-"} status={status}'
     if route == '/test-sessions/{session}' and method == 'DELETE':
         status, data = test_session_helper(['destroy', ('--id', session), ('--by', caller)])
         return (202 if status == 200 else status), data, f'destroy id={session} status={status}'
@@ -7607,7 +7616,9 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
                 return 400, {'error': 'ttl_minutes: an integer', 'status': 400}, None
             arguments.append(('--ttl', str(body['ttl_minutes'])))
         status, data = test_session_helper(arguments)
-        made = (data.get('session') or {}).get('id')
+        # A refusal names the existing session as a string (409 session_exists, 503 cleanup_pending), an answer as an
+        # object: reading the one as the other crashed the handler, which a reverse proxy answered with 502.
+        made = data['session'].get('id') if isinstance(data.get('session'), dict) else None
         # 202: made now; 200 with "created": false: the session this client_run_id made already.
         return (202 if status == 200 and data.get('created', True) else status), data, \
             f'create project={body.get("project")} db={body.get("db")} id={made or "-"} status={status}'
@@ -7634,7 +7645,7 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
         status, data = test_session_helper(['cancel-key', ('--project', body['project']),
                                             ('--client-run-id', body['client_run_id']), ('--by', caller)])
         return status, data, (f'cancel-key project={body["project"]} client_run_id={body["client_run_id"]} '
-                              f'run={(data.get("run") or {}).get("id", "-")} status={status}')
+                              f'run={data["run"].get("id", "-") if isinstance(data.get("run"), dict) else "-"} status={status}')
     if route in ('/runs', '/snapshots', '/test-sessions/{session}/snapshot'):
         request = dict(body)
         if route == '/test-sessions/{session}/snapshot':
@@ -7647,7 +7658,7 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
         command = 'run' if route == '/runs' else 'snapshot'
         status, data = test_session_helper([command, ('--by', caller), '--manage'], request,
                                            TESTENV_TIMEOUT if command == 'run' else TESTENV_SNAPSHOT_TIMEOUT)
-        shown = data.get('run') or {}
+        shown = data['run'] if isinstance(data.get('run'), dict) else {}  # a refusal names a run as a string
         audit = (f'{command} project={shown.get("project") or request.get("project")} target={request.get("target")} '
                  f'id={shown.get("id", "-")} session={shown.get("session", "-")} patch_sha256={shown.get("patch_sha256", "-")} '
                  f'client_run_id={shown.get("client_run_id", "-")} new={data.get("created", "-")} status={status}')

@@ -1866,8 +1866,9 @@ and the shop has no images of its own). The shop code of a branch is counted fro
 the Git listing before anything is read (at most `TEST_CONTENT_FILES` 400 000 files, `TEST_CONTENT_MB` 4096; twice that
 free on the disk), the specs likewise (`TEST_SPECS_FILES` 5000, `TEST_SPECS_MB` 50); what was left out (symlinks,
 special files) is the session's `shop_dropped`. Only `db: "dataset:<name>"`; `backup:prod` is refused (`400`). One live
-session per project; a `failed` one is replaced by the next create (`503 cleanup_pending` while its tree cannot be
-removed yet). It expires after `ttl_minutes` (default 120); `extend` adds minutes up to 6 h after its creation (at that
+session per project: a second create is refused at once, before anything slow (the build root's fetch, the test host's
+checks), with `409 session_exists` naming the session (`session`) – the UI says so with a link to it; a `failed` one is
+replaced by the next create (`503 cleanup_pending`, naming it, while its tree cannot be removed yet). It expires after `ttl_minutes` (default 120); `extend` adds minutes up to 6 h after its creation (at that
 limit it answers `200` with the same `expires_at`). The compose project name is kept in `session.json`, the command a
 create is running too, so a destroy or the timer stops it.
 - **`expired`**: the timer reached `expires_at` and tore the session down itself. **`destroyed`**: the same after a

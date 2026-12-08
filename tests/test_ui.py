@@ -2332,6 +2332,35 @@ class WebUiTest(Worker):
         status, _, answer = self.api_call("/api/v1/test-sessions/ts-0123456789ab", token)
         self.assertEqual(answer["session"]["diagnostics"]["step"], "test-prepare")
 
+    def test_a_second_session_is_a_clear_refusal_on_the_page_and_in_the_api(self):
+        self.testenv_fixture()
+        self.write_session()
+        status, _, body = self.preview("testenv-create", project="alpha_shop", dataset="dev")
+        self.assertEqual(status, 200, body)
+        pending = re.search(r'name="pending" value="([^"]+)"', body)[1]
+        moment = time.monotonic()
+        status, _, body = self.request("POST", "/run", {"csrf": self.csrf(), "pending": pending})
+        self.assertLess(time.monotonic() - moment, 20, "at once, not after the build root's fetch")
+        self.assertEqual(status, 409, body)
+        self.assertIn("alpha_shop has a test session already (ts-0123456789ab, ready)", body)
+        self.assertIn('<a href="/testenv/sessions/ts-0123456789ab">ts-0123456789ab</a>', body)
+        self.assertIn("one live session per project", body)
+        token, _ = self.new_token("agent", [self.agents_group(testenv="manage")])
+        status, _, answer = self.json_call("POST", "/api/v1/test-sessions", token, {"project": "alpha_shop", "db": "dataset:dev"})
+        self.assertEqual((status, answer["reason"], answer["session"]), (409, "session_exists", "ts-0123456789ab"))
+        # Every refusal that names its run or session as a string is answered, never a crashed handler (a proxy's 502).
+        web_ui = load_web_ui()
+        for route, refusal in (("/runs", {"error": "x", "status": 409, "reason": "client_run_id_conflict", "run": "run-0123456789ab"}),
+                               ("/test-sessions", {"error": "x", "status": 503, "reason": "cleanup_pending", "session": "ts-0123456789ab"})):
+            with self.subTest(route=route), patch.object(web_ui, "test_session_helper", lambda *a, **k: (refusal["status"], refusal)):
+                self.assertEqual(web_ui.testenv_request("POST", route, {}, {}, {"project": "alpha_shop", "target": "stage"},
+                                                        "user:admin")[0], refusal["status"])
+            with patch.object(web_ui, "test_session_helper", lambda *a, **k: (404, {"error": "x", "status": 404, "run": "run-1"})):
+                self.assertEqual(web_ui.testenv_request("POST", "/runs/{run}/cancel", {"{run}": "run-0123456789ab"}, {}, {},
+                                                        "user:admin")[0], 404)
+                self.assertEqual(web_ui.testenv_request("POST", "/runs/cancel", {}, {}, {"project": "a", "client_run_id": "b"},
+                                                        "user:admin")[0], 404)
+
     def test_a_running_runs_failures_so_far_are_on_its_page(self):
         self.testenv_fixture()
         directory = self.write_session()

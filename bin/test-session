@@ -2242,6 +2242,11 @@ def create(options):
     ttl = options.ttl or limits['TEST_SESSION_TTL_MINUTES']
     if not 1 <= ttl <= limits['TEST_SESSION_MAX_MINUTES']:
         raise Refusal(400, f'ttl_minutes: 1–{limits["TEST_SESSION_MAX_MINUTES"]}')
+    # Before anything slow (the build root's fetch, the test host's checks over SSH): a project with a session answers
+    # at once, not after a minute a reverse proxy gives up on (502). Checked again under the lock below.
+    known = refuse_existing(options.project, client)
+    if known:
+        return public_session(known), False
     docker_directory(root)
     remote = test_target(root)
     if remote:
@@ -2268,16 +2273,9 @@ def create(options):
     except ValueError as error:  # an invalid TEST_EGRESS_DENY of this host
         raise Refusal(503, f'TEST_EGRESS_DENY: {error}', 'host_unconfigured') from None
     with locked(SESSIONS / '.lock'), locked(RUNS / '.lock'):
-        refuse_tombstone(options.project, client)
-        existing = read_json(session_dir(options.project) / 'session.json')
-        if existing and client is not None and existing.get('client_run_id') == client:
-            return public_session(existing), False  # the same request again: the session it made
-        if existing and existing.get('status') == 'destroying':
-            raise Refusal(503, f'the previous session of {options.project} ({existing["id"]}) is still being torn down',
-                          'cleanup_pending', session=existing['id'])
-        if existing and existing.get('status') not in ('destroyed', 'expired', 'failed'):
-            raise Refusal(409, f'{options.project} has a test session already ({existing["id"]}, {existing["status"]})',
-                          'session_exists', session=existing['id'])
+        known = refuse_existing(options.project, client)
+        if known:
+            return public_session(known), False
         if deploy_running(root):
             raise Refusal(409, f'a deploy of {options.project} is running; try again when it has finished', 'deploy_locked')
         with on_host(remote):  # the gates measure the host the session runs on
@@ -2306,6 +2304,23 @@ def create(options):
         data['worker'] = identity(detach('create-worker', f'--id={data["id"]}'))
         write_json(directory / 'session.json', data)
     return public_session(data), True
+
+
+def refuse_existing(project, client):
+    """A create's refusals that need nothing but the project's record: a cancelled client_run_id (409 cancelled), a
+    session being torn down (503 cleanup_pending), a live one (409 session_exists, naming it). The record when it is
+    the session this client_run_id made (the same request again), else None."""
+    refuse_tombstone(project, client)
+    existing = read_json(session_dir(project) / 'session.json')
+    if existing and client is not None and existing.get('client_run_id') == client:
+        return existing  # the same request again: the session it made
+    if existing and existing.get('status') == 'destroying':
+        raise Refusal(503, f'the previous session of {project} ({existing["id"]}) is still being torn down',
+                      'cleanup_pending', session=existing['id'])
+    if existing and existing.get('status') not in ('destroyed', 'expired', 'failed'):
+        raise Refusal(409, f'{project} has a test session already ({existing["id"]}, {existing["status"]}): use it, or '
+                           'destroy it first (one live session per project)', 'session_exists', session=existing['id'])
+    return None
 
 
 def detach(*arguments):

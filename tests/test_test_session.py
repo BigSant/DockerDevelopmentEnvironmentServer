@@ -794,6 +794,22 @@ class SessionLifecycleTest(Base):
         self.assertNotEqual(made["id"], "ts-0123456789ab")
         answer = self.refused(409, self.ts.create, self.options(), reason="session_exists")
         self.assertNotIn("capacity", answer)
+        self.assertEqual(answer["session"], made["id"], "it names the session to use")
+
+    def test_a_second_create_is_refused_before_anything_slow(self):
+        """A second create of a project answered 502 from the reverse proxy: the fetch of the build root and the test
+        host's checks ran first (a minute and more), the session_exists refusal only after them."""
+        made = self.ts.create(self.options())[0]
+        slow = lambda *a, **k: self.fail("nothing slow before the refusal")  # noqa: E731
+        with patch.object(self.ts, "fetch_build_root", slow), patch.object(self.ts, "require_engine", slow), \
+                patch.object(self.ts, "host_separation", slow), patch.object(self.ts, "require_setup", slow):
+            moment = time.monotonic()
+            answer = self.refused(409, self.ts.create, self.options(), reason="session_exists")
+            self.assertLess(time.monotonic() - moment, 5)
+            self.assertEqual(answer["session"], made["id"])
+            self.assertIn("destroy it first", answer["error"])
+            self.ts.update_session("alpha", made["id"], status="destroying")
+            self.refused(503, self.ts.create, self.options(), reason="cleanup_pending")
 
     def test_destroy_while_creating_is_not_undone_by_the_worker(self):
         made = self.ts.create(self.options())[0]
