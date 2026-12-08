@@ -2159,8 +2159,8 @@ image directly (nothing is cloned or installed; `503 gate_unknown` when this hos
 above) tears expired and oversized sessions down itself, retries failed teardowns, fails a session whose creating
 process died, finishes cancels, ends runs whose process died, cancels runs past their timeout, removes run containers
 without an active run and the Compose projects under the sessions' directory that no live session owns (a live
-session's `-test` and `-local` projects are its own), starts the first run of a session's queue when there is room, and
-deletes old runs and tombstones.
+session's `-test` and `-local` projects are its own) and the networks labelled `setup.session` of a session that is not
+live, starts the first run of a session's queue when there is room, and deletes old runs and tombstones.
 
 **Endpoints** (`/api/v1`; JSON bodies, `Content-Type: application/json`, at most 2 MiB; `/api/v1/openapi.json` has the
 schemas):
@@ -2389,6 +2389,26 @@ Measured: one session uses about **3.7 GB**; a run's Playwright container `TEST_
 `TEST_RUN_WORKER_MEMORY_MB` for each worker beyond the first (2 workers peaked at about 1.5 GB). **16 GB RAM and 4
 cores** are enough for one session with 2 workers; **150 GB or more of SSD** (images, the build cache, the session
 trees and databases).
+
+**Docker's address pools.** Every network takes a subnet from the daemon's address pools, and a session takes several
+(its stack's internal networks, the egress proxy's outbound one), a deploy's stack one or more. Docker's defaults give
+about 31 networks (`172.17–31.0.0/16`, one each, and `192.168.0.0/16` in `/20`s); when they run out, `docker network
+create` fails and with it the next session or deploy. Give the daemon smaller networks from a larger block, in
+`/etc/docker/daemon.json` (then `sudo systemctl restart docker`, in a quiet moment: it restarts every container
+without a restart policy too):
+
+```json
+{"default-address-pools": [{"base": "10.200.0.0/16", "size": 24}]}
+```
+
+– 256 networks of 254 addresses, which a session's networks have plenty of. Choose a block no network of the host
+uses (not the VPN's `10.8.0.0/24`, not a LAN's); existing networks keep their subnets. The Overview shows how many of
+them are free (*docker networks free*, from `bin/server-status`'s `docker_networks`: the daemon's networks, how many
+are test sessions', the pools' capacity, used and free; the API's `/api/v1/overview` too; this host's own daemon,
+not a `TEST_DOCKER_HOST` or a remote test target) and warns in "Needs attention" when a quarter or less is left
+(red at a tenth). The timer's reconcile removes networks labelled
+`setup.session=<id>` of a session that is no longer live (a teardown that lost them): only networks with that label,
+on this host's daemon (`TEST_DOCKER_HOST`'s when set).
 
 ### 7. Point a project at it, check it, smoke-test it
 

@@ -40,6 +40,7 @@ import base64
 from datetime import datetime, timezone
 import errno
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -1041,6 +1042,70 @@ def disk():
     return {'path': str(ROOT), 'size': stats.f_blocks * stats.f_frsize, 'available': stats.f_bavail * stats.f_frsize}
 
 
+DOCKER_CONFIG = Path(os.environ.get('SETUP_SERVER_DOCKER_CONFIG') or '/etc/docker/daemon.json')
+# Docker's own default-address-pools (libnetwork): 172.17-31.0.0/16 one network each, 192.168.0.0/16 in /20s.
+DOCKER_DEFAULT_POOLS = [{'base': f'172.{number}.0.0/16', 'size': 16} for number in range(17, 32)] + \
+    [{'base': '192.168.0.0/16', 'size': 20}]
+
+
+def docker_used(found):
+    """Whether this host runs containers: an environment that is not files only, a project's test target, or the test
+    sessions' settings. A host of files targets alone asks Docker nothing."""
+    return any((state.get('mode') or 'docker') != 'files' for entry in found for state in (entry.get('environments') or {}).values()) \
+        or any(entry.get('test_target') for entry in found) or (CONFIG / 'test-sessions.env').is_file()
+
+
+def docker_networks():
+    """The local Docker daemon's networks against its address pools: how many networks the pools (daemon.json's
+    default-address-pools, else Docker's defaults) give, how many of them are taken, how many are free, and how many
+    networks belong to test sessions (label setup.session). Each test session takes several networks, each deploy's
+    stack one or more; when the pools run out, a new network (a session, a deploy) fails."""
+    try:
+        configured = json.loads(DOCKER_CONFIG.read_text()).get('default-address-pools')
+    except FileNotFoundError:
+        configured = None
+    except (OSError, ValueError, AttributeError) as error:
+        return {'error': f'{DOCKER_CONFIG}: {error}'}
+    pools = []
+    for item in configured if isinstance(configured, list) and configured else DOCKER_DEFAULT_POOLS:
+        try:
+            base, size = ipaddress.ip_network(str(item.get('base')), strict=False), int(item.get('size'))
+        except (ValueError, TypeError, AttributeError):
+            continue
+        if base.version == 4 and base.prefixlen <= size <= 32:
+            pools.append((base, size))
+    code, output, error = run(['docker', 'network', 'ls', '-q'], timeout=30)
+    if code:
+        return {'error': f'docker network ls: {error.strip()[:200] or f"exit {code}"}'}
+    ids = output.split()
+    found = []
+    if ids:
+        code, output, error = run(['docker', 'network', 'inspect', '--format',
+                                   '{{.Name}}\t{{.Driver}}\t{{index .Labels "setup.session"}}\t'
+                                   '{{range .IPAM.Config}}{{.Subnet}} {{end}}', *ids], timeout=60)
+        if code:
+            return {'error': f'docker network inspect: {error.strip()[:200] or f"exit {code}"}'}
+        for line in output.splitlines():
+            fields = line.split('\t')
+            if len(fields) == 4:
+                found.append({'name': fields[0], 'driver': fields[1], 'session': fields[2] if fields[2] not in ('', '<no value>')
+                              else None, 'subnets': fields[3].split()})
+    taken = set()
+    for item in found:
+        for text in item['subnets']:
+            try:
+                subnet = ipaddress.ip_network(text, strict=False)
+            except ValueError:
+                continue
+            for index, (base, size) in enumerate(pools):
+                if subnet.version == 4 and subnet.subnet_of(base):
+                    taken.add((index, int(subnet.network_address) >> (32 - size)))
+    capacity = sum(1 << (size - base.prefixlen) for base, size in pools)
+    return {'networks': len(found), 'sessions': sum(1 for item in found if item['session']), 'capacity': capacity,
+            'used': len(taken), 'free': max(0, capacity - len(taken)), 'configured': bool(configured),
+            'pools': [f'{base} in /{size}' for base, size in pools][:20]}
+
+
 def as_account(arguments, failed, timeout=120):
     """This command with these arguments as the setup account (root re-runs itself): its JSON, or
     failed(error text) when it gives none."""
@@ -1199,7 +1264,8 @@ def overview():
     return {'generated': int(time.time()), 'root': str(ROOT), 'versions': shown, 'units': found, 'github_runners': scopes,
             'github_runner_details': runner_details(scopes, groups),
             'bitbucket_runners': bitbucket, 'bitbucket_runner_details': bitbucket_details(bitbucket),
-            'disk': disk(), 'deploy_key': deploy_key(), 'projects': part['projects'], 'keys': part.get('keys', []),
+            'disk': disk(), 'docker_networks': docker_networks() if docker_used(part['projects']) else None,
+            'deploy_key': deploy_key(), 'projects': part['projects'], 'keys': part.get('keys', []),
             'tool_access': tool_access(),
             'errors': list(dict.fromkeys(errors + part['errors'] + ERRORS))}
 

@@ -3021,6 +3021,16 @@ class RoundFourTest(Base):
         with patch.object(self.ts, "remove_tree", lambda path: None if Path(path).name == "content" else real(path)):
             self.assertFalse(self.ts.teardown(self.ts.find_session("ts-0123456789ab"), self.root / "log"))
 
+    def test_reconcile_removes_the_networks_of_sessions_that_are_not_live(self):
+        self.session()  # ts-0123456789ab, ready
+        (self.root / "fakebin/networks.txt").write_text(
+            "aaaaaaaaaaaa\tts-0123456789ab\nbbbbbbbbbbbb\tts-00000000000f\ncccccccccccc\t\nnot-an-id\tts-00000000000e\n")
+        done = self.ts.reconcile()["reconciled"]
+        self.assertIn("removed the orphaned network bbbbbbbbbbbb of ts-00000000000f", done)
+        removed = [line for line in self.docker_calls() if line.startswith("network rm")]
+        self.assertEqual(removed, ["network rm bbbbbbbbbbbb"], "a live session's, an unlabelled one and a bad id stay")
+        self.assertIn("network ls --filter label=setup.session --format {{.ID}}\t{{.Label \"setup.session\"}}", self.docker_calls())
+
     def test_an_oversized_session_tree_is_destroyed(self):
         self.session()
         (self.ts.SESSIONS / "alpha/big").write_bytes(b"x" * 3 * 1024 * 1024)

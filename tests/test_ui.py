@@ -96,6 +96,10 @@ exit "$(cat "$STUB_DIR/exit" 2>/dev/null || echo 0)"
 # Docker: the project containers of the default context (compose label, name, state, status).
 DOCKER_STUB = r'''
 echo "$*" >> "$STUB_DIR/docker.calls"
+case "$1 $2" in
+  "network ls") cat "$STUB_DIR/networks.ls" 2>/dev/null; exit 0;;
+  "network inspect") cat "$STUB_DIR/networks.inspect" 2>/dev/null; exit 0;;
+esac
 case "$1" in info) echo /; exit 0;; version) echo 29.0.0; exit 0;; rm|image|compose|network) exit 0;; esac
 case "$1 $2" in "ps -aq") exit 0;; esac
 case " $* " in *" logs "*) for last; do :; done; echo "2026-10-12T00:00:01Z first line of $last"
@@ -216,6 +220,31 @@ class ServerStatusTest(Worker):
                                 env={**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
                                      "SETUP_SERVER_ROOT": str(self.tree.root), "SETUP_SERVER_LIBRARY": str(self.library)})
         return result
+
+    def networks(self, subnets, sessions=0):
+        """The stub daemon's networks: one per subnet, the first `sessions` of them a test session's."""
+        (self.stubs / "networks.ls").write_text("".join(f"{index:012x}\n" for index in range(len(subnets))))
+        (self.stubs / "networks.inspect").write_text("".join(
+            f"net{index}\tbridge\t{'ts-0123456789ab' if index < sessions else '<no value>'}\t{subnet} \n"
+            for index, subnet in enumerate(subnets)))
+
+    def test_docker_networks_are_counted_against_the_address_pools(self):
+        self.networks(["172.17.0.0/16", "172.18.0.0/16", "192.168.16.0/20", "10.9.0.0/24"], sessions=2)
+        result = self.status()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        found = json.loads(result.stdout)["docker_networks"]
+        self.assertEqual({key: found[key] for key in ("networks", "sessions", "capacity", "used", "free", "configured")},
+                         {"networks": 4, "sessions": 2, "capacity": 31, "used": 3, "free": 28, "configured": False},
+                         "Docker's own pools without default-address-pools; a network outside them takes none")
+        daemon = self.root / "daemon.json"
+        daemon.write_text(json.dumps({"default-address-pools": [{"base": "10.200.0.0/16", "size": 24}]}))
+        self.networks(["10.200.0.0/24", "10.200.1.0/24", "172.17.0.0/16"], sessions=2)
+        result = subprocess.run([str(ROOT / "bin/server-status")], capture_output=True, text=True, timeout=60,
+                                env={**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "SETUP_SERVER_ROOT": str(self.tree.root),
+                                     "SETUP_SERVER_LIBRARY": str(self.library), "SETUP_SERVER_DOCKER_CONFIG": str(daemon)})
+        found = json.loads(result.stdout)["docker_networks"]
+        self.assertEqual((found["capacity"], found["used"], found["free"], found["configured"], found["pools"]),
+                         (256, 2, 254, True, ["10.200.0.0/16 in /24"]))
 
     def test_each_environment_has_its_backup_policy(self):
         config = self.root / "host" / self.HOST_PATHS["SETUP_SERVER_CONFIG"]  # SETUP_SERVER_CONFIG (ScriptTest)
@@ -2527,6 +2556,19 @@ class WebUiTest(Worker):
                                   "API_ONLY_REQUEST_FIELDS with the reason")
         for (route, field), why in API_ONLY_REQUEST_FIELDS.items():
             self.assertIn(field, requests[route]["properties"], f"API_ONLY_REQUEST_FIELDS: {route} has no field {field}")
+
+    def test_the_overview_says_how_many_docker_networks_are_free_and_warns_when_few_are(self):
+        (self.stubs / "networks.ls").write_text("".join(f"{index:012x}\n" for index in range(29)))
+        (self.stubs / "networks.inspect").write_text("".join(
+            f"net{index}\tbridge\t{'ts-0123456789ab' if index < 20 else '<no value>'}\t172.{17 + index}.0.0/16 \n"
+            for index in range(15)) + "".join(f"more{index}\tbridge\t<no value>\t192.168.{16 * index}.0/20 \n" for index in range(14)))
+        body = self.request("GET", "/")[2]
+        self.assertIn("<b>2 / 31</b><span>docker networks free</span>", body)
+        self.assertIn("Only 2 of 31 Docker networks are free (15 of test sessions)", body)
+        token, _ = self.new_token("watcher", [self.agents_group(overview="view")])
+        answer = self.api_call("/api/v1/overview", token)[2]
+        self.assertEqual((answer["docker_networks"]["free"], answer["docker_networks"]["sessions"]), (2, 15))
+        self.assertTrue(any("Docker networks are free" in item["text"] and item["level"] == "bad" for item in answer["attention"]))
 
     def test_a_snapshot_a_runs_whole_log_and_the_deploy_branch_from_the_pages(self):
         self.testenv_fixture()

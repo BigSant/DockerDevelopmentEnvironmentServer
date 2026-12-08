@@ -3628,8 +3628,11 @@ class Page:
         projects = data.get('projects', [])
         disk = data.get('disk') or {}
         share = disk['available'] / disk['size'] if disk.get('size') else None
+        networks = data.get('docker_networks') if isinstance(data.get('docker_networks'), dict) else {}
         stats = [(len(projects), 'projects'), (sum(len(item.get('environments', {})) for item in projects), 'environments'),
                  (f'{share:.0%}' if share is not None else '?', 'disk free'),
+                 *([(f'{networks["free"]} / {networks["capacity"]}', 'docker networks free')]
+                   if isinstance(networks.get('free'), int) and isinstance(networks.get('capacity'), int) else []),
                  (versions.get('installed') or '?', 'Server OPS'), (versions.get('setup') or '?', 'setup')]
         body = '<div class="stats">' + ''.join(f'<div class="stat"><b>{e(number)}</b><span>{e(label)}</span></div>'
                                                for number, label in stats) + '</div>'
@@ -3730,6 +3733,16 @@ class Page:
         disk = data.get('disk') or {}
         if disk.get('size') and disk['available'] / disk['size'] <= 0.15:
             items.append((None, 'bad', f'Only {size(disk["available"])} free on the disk', '/'))
+        networks = data.get('docker_networks') if isinstance(data.get('docker_networks'), dict) else {}
+        free, capacity = networks.get('free'), networks.get('capacity')
+        if isinstance(free, int) and isinstance(capacity, int) and capacity and free <= max(3, capacity // 4):
+            # A test session takes several networks, a deploy's stack one or more: when the pools run out, they fail.
+            items.append((None, 'bad' if free <= max(1, capacity // 10) else 'warn',
+                          f'Only {free} of {capacity} Docker networks are free ({networks.get("sessions") or 0} of test '
+                          'sessions): new sessions and stacks fail when none is left (default-address-pools, README)',
+                          '/testenv'))
+        elif networks.get('error'):
+            items.append((None, 'warn', f'Docker networks could not be read: {networks["error"]}', '/logs'))
         for entry in data.get('projects', []):
             link = f'/project/{quote(entry["name"])}'
             for environment, state in entry.get('environments', {}).items():
@@ -7178,6 +7191,9 @@ def api_overview(data, now):
             'disk': {'path': disk.get('path'), 'size_bytes': disk.get('size'), 'available_bytes': disk.get('available'),
                      'available_percent': round(100 * disk['available'] / disk['size'], 1) if disk.get('size') else None}
             if disk else None,
+            # This host's Docker networks against its address pools (bin/server-status): networks, sessions (labelled
+            # setup.session), capacity, used, free, configured (daemon.json's default-address-pools), pools; or error.
+            'docker_networks': data.get('docker_networks') if isinstance(data.get('docker_networks'), dict) else None,
             'errors': list(data.get('errors') or [])}
 
 

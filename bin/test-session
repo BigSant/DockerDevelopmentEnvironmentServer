@@ -5592,6 +5592,7 @@ def reconcile():
         subprocess.run(['docker', 'compose', '-p', name, 'down', '--volumes', '--remove-orphans', '--timeout', '10'],
                        capture_output=True, env=child_environment(), timeout=300)
         done.append(f'removed orphan {name}')
+    done += remove_orphan_networks(live)
     for path in RUNS.glob('*/run.json') if RUNS.is_dir() else []:
         try:
             done += reconcile_run(path, limits, containers)
@@ -5626,6 +5627,25 @@ def reconcile():
             if held.get('status') not in ACTIVE:
                 slot.unlink(missing_ok=True)
     return {'reconciled': done}
+
+
+def remove_orphan_networks(live):
+    """Networks labelled setup.session=<id> of a session that is not live (a teardown that lost them, a crash): removed,
+    they take an address pool each (Docker refuses one a container still uses). Only networks with that label; this
+    host's daemon (TEST_DOCKER_HOST's), not a remote test target's."""
+    listing = subprocess.run(['docker', 'network', 'ls', '--filter', 'label=setup.session', '--format',
+                              '{{.ID}}\t{{.Label "setup.session"}}'], capture_output=True, text=True, timeout=60,
+                             env=child_environment())
+    done = []
+    for line in listing.stdout.splitlines() if listing.returncode == 0 else []:
+        network, _, owner = line.strip().partition('\t')
+        if not re.fullmatch(r'[0-9a-f]{12,64}', network) or not SESSION_ID.fullmatch(owner) or owner in live:
+            continue
+        removed = subprocess.run(['docker', 'network', 'rm', network], capture_output=True, text=True, timeout=60,
+                                 env=child_environment())
+        if removed.returncode == 0:
+            done.append(f'removed the orphaned network {network[:12]} of {owner}')
+    return done
 
 
 def reconcile_session(data, limits, floor):
