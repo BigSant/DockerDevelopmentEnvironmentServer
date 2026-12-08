@@ -2604,6 +2604,31 @@ class WebUiTest(Worker):
         self.assertEqual(status, 200, body)
         self.assertTrue(self.sudo_calls("add-project --check --deploy-branch release --name alpha_shop"))
 
+    def test_a_busy_sessions_extensions_limit_and_queue_are_shown(self):
+        self.testenv_fixture()
+        moment = int(time.time())
+        (self.root / "config/test-sessions.env").write_text("TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk\n"
+                                                             "TEST_SESSION_BUSY_MAX_MINUTES=480\n")
+        self.write_session(created_at=moment - 400 * 60, expires_at=moment + 7200, ttl_minutes=120, auto_extensions=7,
+                           auto_extended_at=moment - 60)
+        self.write_run("run-0123456789ab", status="running", started_at=moment - 600, summary=None, finished_at=None)
+        for number in range(3):
+            self.write_run(f"run-0123456789b{number}", status="queued", waiting=True, queued_at=moment + number,
+                           summary=None, finished_at=None)
+        body = self.request("GET", "/testenv/sessions/ts-0123456789ab")[2]
+        for text in ("extended automatically while busy (7×", "absolute limit", "TEST_SESSION_BUSY_MAX_MINUTES)",
+                     "a run running, 3 waiting · about", "does not fit", "its idle time 120 min from its last run"):
+            self.assertIn(text, body)
+        token, _ = self.new_token("agent", [self.agents_group(testenv="view")])
+        shown = self.api_call("/api/v1/test-sessions/ts-0123456789ab", token)[2]["session"]
+        self.assertEqual((shown["auto_extensions"], shown["queue"]["queued"], shown["queue"]["fits"]), (7, 3, False))
+        self.assertIsNotNone(shown["busy_max_expires_at"])
+        self.write_run("run-0123456789c0", status="cancelled", executed=False, end_reason="session_ending",
+                       error="session_ending: it would not finish before its session's limit")
+        body = self.request("GET", "/testenv/runs/run-0123456789c0")[2]
+        self.assertIn('<span class="chip warn">session ending</span> its session\'s end (not executed)', body)
+        self.assertIn("TEST_SESSION_BUSY_MAX_MINUTES", self.request("GET", "/testenv/settings")[2])
+
     def test_a_second_session_is_a_clear_refusal_on_the_page_and_in_the_api(self):
         self.testenv_fixture()
         self.write_session()

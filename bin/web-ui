@@ -5963,8 +5963,7 @@ class Page:
                     f' <span class="muted">{e(session["db_backup"].get("file", ""))}, made '
                     f'{e(session["db_backup"].get("created_at", ""))}</span>'
                     if isinstance(session.get('db_backup'), dict) else '')),
-                ('Expires', f'{self.testenv_time(session.get("expires_at"))} <span class="muted">(at most '
-                            f'{self.testenv_time(session.get("max_expires_at"))})</span>'),
+                ('Expires', self.testenv_expiry(session)),
                 ('URL', e(session.get('url') or '—') + (f' <span class="muted">{e(session.get("reachable"))}</span>'
                                                          if session.get('url') else '')),
                 ('Memory', f'{int(memory)} MB counted, Playwright {int(session.get("playwright_memory_mb") or 0)} MB'
@@ -6025,6 +6024,33 @@ class Page:
             rows.append(('Log', f'<a href="/testenv/sessions/{e(session["id"])}/log">the create, its steps and the '
                                 'after-load scripts\' output</a>'))
         return facts(rows)
+
+    def testenv_expiry(self, session):
+        """When a session expires: idle, its idle ceiling (TEST_SESSION_MAX_MINUTES); while busy it extends itself, up
+        to its absolute limit (TEST_SESSION_BUSY_MAX_MINUTES), and its queue's estimate against that limit."""
+        text = (f'{self.testenv_time(session.get("expires_at"))} <span class="muted">(idle: at most '
+                f'{self.testenv_time(session.get("max_expires_at"))}'
+                + (f', its idle time {int(session["ttl_minutes"])} min from its last run' if isinstance(session.get('ttl_minutes'), int) else '')
+                + ')</span>')
+        if isinstance(session.get('auto_extensions'), int) and session['auto_extensions']:
+            text += (f'<br>{badge("busy", "run") if (session.get("queue") or {}).get("running") or (session.get("queue") or {}).get("queued") else ""}'
+                     f' extended automatically while busy ({int(session["auto_extensions"])}×, last '
+                     f'{self.testenv_time(session.get("auto_extended_at"))})')
+        queue = session.get('queue') if isinstance(session.get('queue'), dict) else {}
+        if session.get('busy_max_expires_at'):
+            left = queue.get('left_s')
+            text += (f'<br>absolute limit {self.testenv_time(session["busy_max_expires_at"])}'
+                     + (f' <span class="muted">({e(self.testenv_duration(left))} left; TEST_SESSION_BUSY_MAX_MINUTES)</span>'
+                        if isinstance(left, int) else ''))
+        if queue.get('running') or queue.get('queued'):
+            work = (f'{"a run running, " if queue.get("running") else ""}{int(queue.get("queued") or 0)} waiting · about '
+                    f'{e(self.testenv_duration(queue.get("estimate_s")))} of work <span class="muted">(a run about '
+                    f'{e(self.testenv_duration(queue.get("run_estimate_s")))}: {e(queue.get("basis") or "")})</span>')
+            text += f'<br>{work}' + ('' if queue.get('fits', True) else
+                                     f' {badge("does not fit", "warn")} <span class="warn">the queue does not end before the '
+                                     'absolute limit: a run that cannot finish is not started (session_ending), the running '
+                                     'one is stopped there with its report kept</span>')
+        return text
 
     @staticmethod
     def testenv_egress(entries, source):
@@ -6303,6 +6329,9 @@ class Page:
             rows.append(('Error', f'<span class="bad">{e(run["error"])}</span>'))
         if run.get('note'):
             rows.append(('Note', f'<span class="warn">{e(run["note"])}</span>'))
+        if run.get('end_reason') in ('session_ending', 'session_ended'):
+            rows.append(('Ended by', badge(run['end_reason'].replace('_', ' '), 'warn') + ' its session\'s end'
+                         + (' (not executed)' if run.get('executed') is False else ' (stopped, its report kept)')))
         if isinstance(run.get('not_run'), int) and run['not_run']:
             rows.append(('Not run', f'{int(run["not_run"])} tests – the run stopped before them'))
         for key, label in (('rerun_failed', 'Reruns the failed tests of'), ('rerun_not_run', 'Runs the tests that did not run of')):
@@ -8202,7 +8231,7 @@ TESTENV_SCHEMAS = {
                                               'content_too_large', 'client_run_id_conflict', 'tombstones_full',
                                               'host_unconfigured', 'project_unconfigured', 'no_test_target',
                                               'storage_state_unsupported', 'egress_invalid', 'fetch_failed', 'job_running',
-                                              'refused'],
+                                              'refused', 'session_ending'],
                    'description': 'a 409/503 the client can act on'},
         'capacity': {'type': 'boolean', 'description': 'true: no room now (memory, disk, run_active, deploy_locked); retry '
                                                        'later. Absent otherwise: retrying the same request does not help.'},
@@ -8235,6 +8264,14 @@ TESTENV_SCHEMAS = {
         'setup': {'type': ['object', 'null'], 'description': 'the setup it was created with: commit, tag'},
         'setup_rebuilt': {'type': ['boolean', 'null'], 'description': 'its create ran make build ENV=test first: setup had '
                                                                       'changed since the last session on its host'},
+        'ttl_minutes': {'type': ['integer', 'null'], 'description': 'its idle time: how long it lives from its last run'},
+        'auto_extensions': {'type': ['integer', 'null'], 'description': 'how often it extended itself while busy'},
+        'auto_extended_at': {'type': ['string', 'null'], 'format': 'date-time'},
+        'busy_max_expires_at': {'type': ['string', 'null'], 'format': 'date-time',
+                                'description': 'its absolute limit (TEST_SESSION_BUSY_MAX_MINUTES from its creation; '
+                                               'null: none); max_expires_at is an idle session\'s'},
+        'queue': {'type': 'object', 'description': 'a live session\'s work: running (run id), queued, estimate_s, '
+                                                   'run_estimate_s, basis, fits (before the absolute limit), left_s'},
         'cleanup': {'type': ['string', 'null'], 'description': 'while a teardown is not complete (destroying): why, e.g. '
                                                                'its remote test host cannot be reached'},
         'diagnostics': {'type': ['object', 'null'], 'description': 'a failed create\'s diagnostics, collected before its '
@@ -8276,6 +8313,9 @@ TESTENV_SCHEMAS = {
         'report': {'type': 'string', 'enum': ['add', 'new'], 'description': 'how it wrote the session\'s unified report'},
         'rerun_failed': {'type': 'string', 'description': 'the run whose failed tests it runs again'},
         'rerun_not_run': {'type': 'string', 'description': 'the stopped run whose tests that never started it runs'},
+        'end_reason': {'type': 'string', 'enum': ['session_ending', 'session_ended'],
+                       'description': 'it ended with its session: session_ending (its absolute limit: not started, or '
+                                      'stopped as a timeout with its report kept), session_ended (not executed)'},
         'not_run': {'type': 'integer', 'description': 'how many of its tests never started (it stopped first: a timeout '
                                                       'or a cancel); rerun_not_run runs them'},
         'tests_ref': {'type': 'string', 'description': 'the test-framework ref its spec directories came from; tests_commit '

@@ -1900,8 +1900,23 @@ free on the disk), the specs likewise (`TEST_SPECS_FILES` 5000, `TEST_SPECS_MB` 
 special files) is the session's `shop_dropped`. Only `db: "dataset:<name>"`; `backup:prod` is refused (`400`). One live
 session per project: a second create is refused at once, before anything slow (the build root's fetch, the test host's
 checks), with `409 session_exists` naming the session (`session`) – the UI says so with a link to it; a `failed` one is
-replaced by the next create (`503 cleanup_pending`, naming it, while its tree cannot be removed yet). It expires after `ttl_minutes` (default 120); `extend` adds minutes up to 6 h after its creation (at that
-limit it answers `200` with the same `expires_at`). The compose project name is kept in `session.json`, the command a
+replaced by the next create (`503 cleanup_pending`, naming it, while its tree cannot be removed yet). It expires after `ttl_minutes` (default 120: its **idle time**); `extend` adds minutes up to 6 h after its creation
+(`TEST_SESSION_MAX_MINUTES`, the ceiling of an idle session; at that limit it answers `200` with the same `expires_at`,
+and it never shortens a session). **A busy session does not end:** while a run of it runs or waits in its queue, it
+extends itself – at each run's start and every minute by the timer – to its idle time from now, past
+`TEST_SESSION_MAX_MINUTES`, up to its absolute limit `TEST_SESSION_BUSY_MAX_MINUTES` (1440 from its creation; 0: none;
+Test settings); each extension is counted (`auto_extensions`, `auto_extended_at`) and a line of its log. When its
+queue empties, its idle time counts from the end of the last run, then it expires as before. The safeguards stay: each
+run's `TEST_RUN_TIMEOUT_MINUTES`, the disk floor and the tree size teardown, the memory gates. Only at the absolute limit
+does its work end, gracefully: from about 4 minutes before it (`RUN_STOP_GRACE` and the stop's grace) the runs waiting
+end not executed (`cancelled`, `executed: false`, `end_reason: session_ending`), a running one is stopped as a timeout
+is (SIGINT first: its report, tests and artifacts kept; `timed_out`, `end_reason: session_ending`), and a queued run
+that would not finish before the limit (a run's estimate: the mean of the session's finished runs, else
+`TEST_RUN_TIMEOUT_MINUTES`) is not started (as the first in line: `409 session_ending`, nothing created). A run asked for
+when the work ahead of it does not fit says so in its `note`. Runs a destroy or an expiry takes out of the queue carry
+`end_reason: session_ended`. The session shows `busy_max_expires_at` and `queue` (`running`, `queued`, `estimate_s`,
+`run_estimate_s`, `basis`, `fits`, `left_s`); the UI its expiry, "extended automatically while busy", the absolute
+limit with the time left, the queue's estimate and a warning when it does not fit. The compose project name is kept in `session.json`, the command a
 create is running too, so a destroy or the timer stops it.
 - **`expired`**: the timer reached `expires_at` and tore the session down itself. **`destroyed`**: the same after a
   `DELETE`, or by the timer when free space under `$WORK` or Docker's data root fell below `TEST_DISK_FLOOR_MB` (4096) or
@@ -2046,8 +2061,9 @@ session's next runs **wait in its queue** (below); one at a time per project for
   first, as Ctrl-C would (SIGINT to its own processes in the container, not to `npx`, PID 1, which passes nothing on): it
   stops, marks what had not run skipped and writes its report within `RUN_STOP_GRACE` (60 s). That report is kept: a
   timed-out run ends `timed_out`, a cancelled one `cancelled`, each with the summary, tests and artifacts of what had run.
-  Starting a run extends its session so the run's timeout fits (up to `TEST_SESSION_MAX_MINUTES`, 360; the run's `note`
-  says when even that is short). Then, as for a run over its disk quota (`TEST_RUN_DISK_MB` of results,
+  A session extends itself while a run of it runs or waits (above: up to `TEST_SESSION_BUSY_MAX_MINUTES`; the run's
+  `note` says when the work ahead does not fit before it, and at that limit a running run is stopped as on its timeout,
+  `end_reason: session_ending`). Then, as for a run over its disk quota (`TEST_RUN_DISK_MB` of results,
   looked at every 20 s and once more when it ends), the run's command is stopped (SIGTERM, SIGKILL after 15 s) and
   removes its containers (`docker rm -f`; every container a run or session starts is named or labelled
   `setup.owner=<id>`, the one-off `npm ci` of `make e2e-install` too). A **cancel** first sets `cancelling` (the run keeps
@@ -2229,7 +2245,8 @@ Session fields beyond those: `step`, `error` (credentials redacted), `cleanup` (
 that failed after it says it too), `reachable`, `shop_ref_used` (the ref the shop code came from: `shop_ref`, else, in
 one repository, the deploy branch, with a code repository of its own that repository's current branch in the build
 root – its `HEAD` as `git symbolic-ref` reads it, the commit when detached; never assumed), `framework`,
-`autotest_prepared_at`, `setup` (`commit`, `tag` it was created with), `setup_rebuilt`, `diagnostics` (a failed create's,
+`autotest_prepared_at`, `setup` (`commit`, `tag` it was created with), `setup_rebuilt`, `ttl_minutes`, `auto_extensions`,
+`auto_extended_at`, `busy_max_expires_at`, `queue` (a live one's), `diagnostics` (a failed create's,
 above). Run fields beyond those:
 `step`, `session`/`environment`, `url`, `tests_commit`, `shop_commit`, `cancelled_by`, `grep`/`grep_invert` (what
 Playwright got), `files`, `deploy_check`, `stage_write_safe`, `patch_sha256`, `patch_files`, `client_run_id`, `roles`,
@@ -2239,13 +2256,14 @@ skipped, duration_s}`, `tests` (each: `test_id`, `id`, `file`, `line`, `title`, 
 (how many), `artifacts` (`name`, `size`, `content_type`,
 `test_id`), `snapshot`, `memory_available_min_mb`; a session run with setup's `session-autotest-v1` also `test_kind`,
 `selection`, `projects`, `report`, `rerun_failed`, `rerun_not_run`, `tests_ref`, `tests_source`, `specs_commit`, `workers_auto`,
-`queued`/`position`/`queue_note` while it waits, `autotest_retried`.
+`queued`/`position`/`queue_note` while it waits, `autotest_retried`, `end_reason` (`session_ending`, `session_ended`).
 
 Refusals are `{"error", "status", "reason"?, "capacity"?}`: `409` reasons `memory`, `disk`, `run_active` (stage/live, a
 snapshot), `job_running` (the server's own actions),
 `deploy_locked` carry `"capacity": true` (no room now, retry later); `session_exists`, `session_not_ready`,
 `session_ended`, `storage_state_missing`, `storage_state_expired`, `cancelled`, `client_run_id_conflict`,
-`tombstones_full`, `refused` (a server action's command refused it: its words in `error`) do not; `400 content_too_large` (a branch's specs or shop code over the limits).
+`tombstones_full`, `refused` (a server action's command refused it: its words in `error`), `session_ending` (the session's
+absolute limit comes before the run could finish) do not; `400 content_too_large` (a branch's specs or shop code over the limits).
 
 ```bash
 H=(-H "Authorization: Bearer $OPS_TOKEN" -H "Content-Type: application/json")

@@ -21,7 +21,9 @@ root's checkout, whose deploy lock it never takes. Its env/test.env (TEST_TLS=se
 published port, an internal network; CRON_SCHEDULE=off; the container limits session_memory) is this program's.
 One session per project; creating one is refused (409) when the memory or disk gate fails, the project has a live one or
 a deploy of it runs; a failed one is replaced. It lives TEST_SESSION_TTL_MINUTES (default 120), may be extended up to
-TEST_SESSION_MAX_MINUTES (360) from its creation, and is torn down by reconcile when it expires (status expired).
+TEST_SESSION_MAX_MINUTES (360) from its creation, and is torn down by reconcile when it expires (status expired). While
+a run of it runs or waits it extends itself (its idle time from now, up to TEST_SESSION_BUSY_MAX_MINUTES, 1440), and
+its idle time counts from the end of its last run.
 
 A run is make e2e json=1 with the selection this program builds: the target's tag rule, which the caller can only
 narrow. One run at a time per session (its further runs wait in its queue) and per project's external clone; each in
@@ -158,7 +160,7 @@ DEFAULTS = {'TEST_SESSION_RESERVE_MB': 2048, 'TEST_SESSION_DISK_MB': 5120, 'TEST
             'TEST_STORAGE_STATE_MAX_AGE': 900, 'TEST_SNAPSHOT_TIMEOUT': 240, 'TEST_SPECS_FILES': 5000, 'TEST_SPECS_MB': 50,
             'TEST_CONTENT_FILES': 400000, 'TEST_CONTENT_MB': 4096, 'TEST_DISK_FLOOR_MB': 4096, 'TEST_LOG_MB': 20,
             'TEST_WORKER_MEMORY_MB': 1536, 'TEST_TOMBSTONES': 200, 'TEST_SESSION_TREE_MB': 12288,
-            'TEST_BUILD_CACHE_GB': 10, 'TEST_RUN_WORKER_MEMORY_MB': 512}
+            'TEST_BUILD_CACHE_GB': 10, 'TEST_RUN_WORKER_MEMORY_MB': 512, 'TEST_SESSION_BUSY_MAX_MINUTES': 1440}
 # The container limits of a session's services (env/test.env, MB): what the memory gate counts for a session, with
 # TEST_RUN_MEMORY_MB for its Playwright container. A service the project does not use costs nothing but is counted.
 # DOCTRINE: setup's php-doctrine-migrations, fixed at 512 MB (not a setting); METRICS is never in a session.
@@ -258,7 +260,12 @@ SETTING_TEXTS = {
     'TEST_SESSION_RESERVE_MB': 'Memory (MB) the memory gate leaves free after every session and run.',
     'TEST_SESSION_DISK_MB': 'Free disk (MB) a new session needs.',
     'TEST_SESSION_TTL_MINUTES': 'A session\'s lifetime when its create gives none (minutes).',
-    'TEST_SESSION_MAX_MINUTES': 'The longest a session lives, extended or not (minutes from its creation).',
+    'TEST_SESSION_MAX_MINUTES': 'The longest an idle session lives, extended or not (minutes from its creation); a busy '
+                                'one extends itself past it (TEST_SESSION_BUSY_MAX_MINUTES).',
+    'TEST_SESSION_BUSY_MAX_MINUTES': 'The longest a session lives while a run of it runs or waits (minutes from its '
+                                     'creation; 0: no limit). It extends itself while busy (its idle time from now), and '
+                                     'near this limit stops its run (its report kept, timed_out) and its queue '
+                                     '(session_ending).',
     'TEST_RUN_TIMEOUT_MINUTES': 'A run is stopped after this many minutes.',
     'TEST_RUN_MEMORY_MB': 'Memory (MB) of a run\'s Playwright container; a session takes the value at its create.',
     'TEST_RUN_WORKER_MEMORY_MB': 'Memory (MB) each Playwright worker beyond the first adds to a run\'s container '
@@ -2001,6 +2008,120 @@ def run_gates(limits, memory=None, workers=1):
 SESSION_FORMAT = 4  # session.json of this program's layout (content/ data directories, setup's session mode, owner label)
 
 
+SESSION_ENDING_LEAD = RUN_STOP_GRACE + STOP_GRACE + 120  # seconds before the busy limit a session's work is stopped
+
+
+def busy_cap(data, limits):
+    """The absolute limit of a session (created_at + TEST_SESSION_BUSY_MAX_MINUTES), or None (0: no limit)."""
+    minutes = limits['TEST_SESSION_BUSY_MAX_MINUTES']
+    return int(data.get('created_at') or 0) + minutes * 60 if minutes else None
+
+
+def idle_seconds(data, limits):
+    """A session's idle time: its own ttl_minutes (an older record: TEST_SESSION_TTL_MINUTES), at least a minute."""
+    return max(60, int(data.get('ttl_minutes') or limits['TEST_SESSION_TTL_MINUTES']) * 60)
+
+
+def session_runs(session_id):
+    """(its run holding the slot or None, its runs waiting in the queue, its finished runs of tests) in one look."""
+    running, waiting, finished = None, [], []
+    for path in RUNS.glob('*/run.json') if RUNS.is_dir() else []:
+        data = read_json(path)
+        if not isinstance(data, dict) or data.get('session') != session_id or not RUN_ID.fullmatch(str(data.get('id'))):
+            continue
+        if data.get('waiting') and data.get('status') == 'queued':
+            waiting.append(data)
+        elif data.get('status') in ACTIVE:
+            running = data
+        elif data.get('kind') == 'run' and data.get('status') in TERMINAL:
+            finished.append(data)
+    return running, sorted(waiting, key=lambda item: (float(item.get('queued_at') or 0), item['id'])), finished
+
+
+def run_estimate(finished, limits):
+    """(seconds a run of the session takes, why): the mean of its finished runs that ran (their duration), else
+    TEST_RUN_TIMEOUT_MINUTES (the longest one may take)."""
+    durations = [float((item.get('summary') or {}).get('duration_s') or 0) for item in finished
+                 if item.get('executed') and isinstance(item.get('summary'), dict)]
+    durations = [value for value in durations if value > 0]
+    if durations:
+        return int(sum(durations) / len(durations)) + 60, f'the mean of its {len(durations)} finished runs'
+    return limits['TEST_RUN_TIMEOUT_MINUTES'] * 60, 'TEST_RUN_TIMEOUT_MINUTES (no finished run yet)'
+
+
+def queue_view(data, limits, moment=None):
+    """A session's work against its absolute limit: the running run, how many wait, about how long all of it takes,
+    and whether it fits before the limit (with the time to stop gracefully)."""
+    moment = moment or now()
+    running, waiting, finished = session_runs(data['id'])
+    each, basis = run_estimate(finished, limits)
+    left = len(waiting) * each
+    if running:
+        started = int(running.get('started_at') or running.get('created_at') or moment)
+        left += max(60, min(each, limits['TEST_RUN_TIMEOUT_MINUTES'] * 60) - (moment - started))
+    cap = busy_cap(data, limits)
+    return {'running': running['id'] if running else None, 'queued': len(waiting), 'estimate_s': left, 'run_estimate_s': each,
+            'basis': basis, 'fits': cap is None or moment + left <= cap - SESSION_ENDING_LEAD,
+            'busy_max_expires_at': iso(cap) if cap else None, 'left_s': max(0, cap - moment) if cap else None}
+
+
+def keep_busy(data, limits, why):
+    """A session with a run running or waiting: expires_at at least its idle time from now, up to its absolute limit
+    (TEST_SESSION_BUSY_MAX_MINUTES), past TEST_SESSION_MAX_MINUTES; each extension recorded (auto_extended_at,
+    auto_extensions) and said in its log. The record afterwards, or None when nothing changed."""
+    if data.get('status') != 'ready':
+        return None
+    running, waiting, _ = session_runs(data['id'])
+    if not running and not waiting:
+        return None
+    target = now() + idle_seconds(data, limits)
+    cap = busy_cap(data, limits)
+    target = min(target, cap) if cap else target
+    if target <= int(data.get('expires_at') or 0):
+        return None
+    changed = update_session(data['project'], data['id'], ('ready',), expires_at=target, auto_extended_at=now(),
+                             auto_extensions=int(data.get('auto_extensions') or 0) + 1)
+    if changed:
+        say(session_dir(data['project']) / 'log', f'extended automatically while busy ({why}; '
+                                                  f'{"run " + running["id"] if running else "no run"} running, '
+                                                  f'{len(waiting)} waiting): it expires at {iso(target)}')
+    return changed
+
+
+def idle_again(session_id, limits):
+    """When a session's last run has ended and none waits: its idle time from now (never shorter than it was), up to
+    its absolute limit."""
+    try:
+        data = find_session(session_id)
+    except Refusal:
+        return
+    running, waiting, _ = session_runs(session_id)
+    if data.get('status') != 'ready' or running or waiting:
+        return
+    target = now() + idle_seconds(data, settings())
+    cap = busy_cap(data, settings())
+    target = min(target, cap) if cap else target
+    if target > int(data.get('expires_at') or 0):
+        update_session(data['project'], session_id, ('ready',), expires_at=target)
+
+
+def end_busy_session(data, limits):
+    """Near a busy session's absolute limit (SESSION_ENDING_LEAD before it): its queue ends (not executed,
+    end_reason session_ending) and its running run is stopped as a timeout is (SIGINT first: its report and tests are
+    kept, status timed_out, end_reason session_ending), before the teardown at the limit. The work done."""
+    done = []
+    why = (f'session_ending: its session {data["id"]} reached TEST_SESSION_BUSY_MAX_MINUTES '
+           f'({settings()["TEST_SESSION_BUSY_MAX_MINUTES"]}) from its creation')
+    for identifier in cancel_queue(data['id'], why + ' before this run started', 'reconcile', end_reason='session_ending'):
+        done.append(f'not started {identifier} (session ending)')
+    running, _, _ = session_runs(data['id'])
+    if running and running.get('status') in ('queued', 'running'):
+        update_run(running['id'], ('queued', 'running'), end_reason='session_ending')
+        cancel_run(running['id'], why + ': stopped as a timeout is, its report kept', 'reconcile', final='timed_out')
+        done.append(f'stopped {running["id"]} (session ending)')
+    return done
+
+
 def session_dir(project):
     return SESSIONS / project
 
@@ -2103,8 +2224,14 @@ def public_session(data):
                                             'shop_dropped', 'step', 'error', 'created_by', 'active_run', 'domain',
                                             'client_run_id', 'memory_mb', 'playwright_memory_mb', 'host_problem',
                                             'egress', 'egress_source', 'fetch_note', 'media', 'setup', 'setup_rebuilt',
-                                            'framework', 'diagnostics', 'cleanup')}
+                                            'framework', 'diagnostics', 'cleanup', 'ttl_minutes', 'auto_extensions')}
     shown['autotest_prepared_at'] = iso(data.get('autotest_prepared_at'))
+    shown['auto_extended_at'] = iso(data.get('auto_extended_at'))
+    limits = settings()
+    cap = busy_cap(data, limits)
+    shown['busy_max_expires_at'] = iso(cap) if cap else None
+    if data.get('status') in ('creating', 'ready'):
+        shown['queue'] = queue_view(data, limits)
     shown['host'] = data.get('host') or 'local'
     shown.update(created_at=iso(data.get('created_at')), expires_at=iso(data.get('expires_at')),
                  ready_at=iso(data.get('ready_at')), ended_at=iso(data.get('ended_at')),
@@ -2291,7 +2418,7 @@ def create(options):
                 'env_ref': options.env_ref or branch, 'env_commit': commit, 'env_branch': branch,
                 # Known now when env_ref is trusted (the specs are that commit's); else once creating has fetched them.
                 'tests_commit': commit if (trusted_ref or not options.env_ref) else None,
-                'shop_ref': options.shop_ref, 'created_at': moment, 'expires_at': moment + ttl * 60,
+                'shop_ref': options.shop_ref, 'created_at': moment, 'expires_at': moment + ttl * 60, 'ttl_minutes': ttl,
                 'created_by': options.by, 'step': 'queued', 'client_run_id': client, 'format': SESSION_FORMAT,
                 'memory_mb': session_memory_mb(limits), 'playwright_memory_mb': limits['TEST_RUN_MEMORY_MB'],
                 # Where it runs, fixed at its creation (a later change of the test target moves the next session).
@@ -2961,7 +3088,7 @@ def extend(identifier, minutes):
     if not 1 <= minutes <= limits['TEST_SESSION_MAX_MINUTES']:
         raise Refusal(400, f'minutes: 1–{limits["TEST_SESSION_MAX_MINUTES"]}')
     ceiling = data['created_at'] + limits['TEST_SESSION_MAX_MINUTES'] * 60
-    expires = min(ceiling, max(data['expires_at'], now()) + minutes * 60)
+    expires = max(data['expires_at'], min(ceiling, max(data['expires_at'], now()) + minutes * 60))
     changed = update_session(data['project'], identifier, ('creating', 'ready'), expires_at=expires)
     if not changed:
         raise Refusal(409, f'session {identifier} has ended', 'session_ended')
@@ -3257,7 +3384,7 @@ def public_run(data, full=True, positions=None):
                                             'tests_counts', 'artifacts_total', 'resources', 'note', 'test_kind',
                                             'selection', 'projects', 'report', 'rerun_failed', 'rerun_not_run', 'tests_ref',
                                             'tests_source', 'specs_commit', 'workers_auto', 'queue_note',
-                                            'memory_available_min_mb', 'autotest_retried', 'not_run')}
+                                            'memory_available_min_mb', 'autotest_retried', 'not_run', 'end_reason')}
     shown['host'] = data.get('host') or 'local'
     if data.get('waiting') and data.get('status') == 'queued' and data.get('session'):
         shown['position'] = (positions if positions is not None else queue_positions(data['session'])).get(data['id'])
@@ -3967,6 +4094,17 @@ def start_queued(session_id, new=None):
             raise Refusal(409, f'session {session_id} is {session["status"] if session else "gone"}', 'session_not_ready')
         return None
     limits = settings()
+    cap = busy_cap(session, limits)
+    if cap:
+        each, _ = run_estimate(session_runs(session_id)[2], limits)
+        if now() + each > cap - SESSION_ENDING_LEAD:
+            why = (f'session_ending: it would not finish before its session\'s limit {iso(cap)} '
+                   f'(TEST_SESSION_BUSY_MAX_MINUTES; a run takes about {each // 60} min here): not started')
+            if head['id'] == new:
+                cancel_waiting(head['id'], why, end_reason='session_ending')
+                raise Refusal(409, why, 'session_ending')
+            cancel_queue(session_id, why, end_reason='session_ending')
+            return None
     try:
         with on_host(session.get('remote')):
             workers, memory, why = run_sizing(head, session, limits)
@@ -4001,7 +4139,7 @@ def start_queued(session_id, new=None):
     return head['id']
 
 
-def cancel_waiting(identifier, why, by=None, final='cancelled'):
+def cancel_waiting(identifier, why, by=None, final='cancelled', end_reason=None):
     """A run still waiting in its session's queue ended at once (it has no worker, slot or container yet): True; False
     when it is not waiting (any more)."""
     path = run_dir(identifier) / 'run.json'
@@ -4012,13 +4150,16 @@ def cancel_waiting(identifier, why, by=None, final='cancelled'):
         for key in ('waiting', 'preparing'):
             data.pop(key, None)
         data.update(status=final, error=why, cancelled_by=by, finished_at=now(), executed=False, step=None)
+        if end_reason:
+            data['end_reason'] = end_reason  # session_ended, session_ending: not executed because its session ended
         write_json(path, data)
     return True
 
 
-def cancel_queue(session_id, why, by=None):
-    """Every run waiting in a session's queue cancelled: their ids."""
-    return [item['id'] for item in waiting_runs(session_id) if cancel_waiting(item['id'], why, by)]
+def cancel_queue(session_id, why, by=None, end_reason='session_ended'):
+    """Every run waiting in a session's queue cancelled (not executed: end_reason says it was its session's end): their
+    ids."""
+    return [item['id'] for item in waiting_runs(session_id) if cancel_waiting(item['id'], why, by, end_reason=end_reason)]
 
 
 def start_run(request, by, manage, states, kind='run'):
@@ -4070,16 +4211,21 @@ def start_run(request, by, manage, states, kind='run'):
         session = usable_session(request.get('session') or '', root.name)
         data['session'] = session['id']
         data['url'] = f'https://{session["domain"]}' if session.get('domain') else None
-        # The session outlives the run: extended so the run's timeout fits, up to TEST_SESSION_MAX_MINUTES.
-        needed = now() + limits['TEST_RUN_TIMEOUT_MINUTES'] * 60 + 900
-        if int(session.get('expires_at') or 0) < needed and kind == 'run':
-            ceiling = int(session.get('created_at') or now()) + limits['TEST_SESSION_MAX_MINUTES'] * 60
-            longer = min(ceiling, needed)
+        # The session outlives its work: while a run of it runs or waits it extends itself (keep_busy, every minute
+        # by reconcile), up to TEST_SESSION_BUSY_MAX_MINUTES; now at least its idle time from now.
+        if kind == 'run':
+            cap = busy_cap(session, limits)
+            longer = now() + idle_seconds(session, limits)
+            longer = min(longer, cap) if cap else longer
             if longer > int(session.get('expires_at') or 0):
-                update_session(root.name, session['id'], ('ready',), expires_at=longer)
-            if longer < needed:
-                data['note'] = (f'its session ends at {iso(longer)} (TEST_SESSION_MAX_MINUTES), before this run could reach '
-                                f'TEST_RUN_TIMEOUT_MINUTES ({limits["TEST_RUN_TIMEOUT_MINUTES"]})')
+                update_session(root.name, session['id'], ('ready',), expires_at=longer, auto_extended_at=now(),
+                               auto_extensions=int(session.get('auto_extensions') or 0) + 1)
+            ahead = queue_view(session, limits)
+            if cap and now() + ahead['estimate_s'] + ahead['run_estimate_s'] > cap - SESSION_ENDING_LEAD:
+                data['note'] = (f'it may not finish before its session\'s limit {iso(cap)} (TEST_SESSION_BUSY_MAX_MINUTES): '
+                                f'the work ahead of it takes about {ahead["estimate_s"] // 60} min and a run about '
+                                f'{ahead["run_estimate_s"] // 60} min ({ahead["basis"]}); a run that cannot finish is not '
+                                'started (session_ending), a running one is stopped with its report kept')
         data.update(env_ref=session.get('env_ref'), env_commit=session.get('env_commit'),
                     tests_commit=session.get('tests_commit'), shop_commit=session.get('shop_commit'),
                     host=session.get('host') or 'local', remote=session.get('remote'))
@@ -4852,6 +4998,8 @@ def finish_run_here(identifier):
             # The next run of the session's queue (its gates on the session's host).
             with contextlib.suppress(Refusal, OSError, RuntimeError, subprocess.SubprocessError):
                 start_queued(data['session'])
+            with contextlib.suppress(Refusal, OSError):
+                idle_again(data['session'], settings())  # the last one: its idle time from now
 
 
 RECORD_LIMIT = 2 * 1024 * 1024  # a run's record at most (its tests are cut to fit, tests_truncated says so)
@@ -5670,6 +5818,13 @@ def reconcile_session(data, limits, floor):
 
 def reconcile_session_here(data, limits, floor):
     moment, project, identifier = now(), data['project'], data['id']
+    ended = []
+    if data['status'] == 'ready' and not floor:
+        data = keep_busy(data, limits, 'reconcile') or data
+        cap = busy_cap(data, limits)
+        if cap and moment >= cap - SESSION_ENDING_LEAD:
+            ended = end_busy_session(data, limits)
+            data = find_session(identifier)
     over = data['status'] in ('creating', 'ready') and (floor or session_too_large(data, limits))
     if over:
         # The teardown comes first: on a full disk the record may not be writable until it has freed the space.
@@ -5683,7 +5838,9 @@ def reconcile_session_here(data, limits, floor):
         return [f'destroyed {identifier} ({over})']
     if data['status'] in ('creating', 'ready') and moment >= data.get('expires_at', 0):
         destroy(identifier, 'reconcile', 'expired', wait=True)
-        return [f'expired {identifier}']
+        return ended + [f'expired {identifier}']
+    if ended:
+        return ended
     if data['status'] == 'creating' and not alive(data.get('worker')) and moment - data['created_at'] > 60:
         if update_session(project, identifier, ('creating',), status='destroying', end_reason='failed',
                           error='the creating process ended without a result'):

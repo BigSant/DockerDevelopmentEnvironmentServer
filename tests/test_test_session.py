@@ -1905,20 +1905,70 @@ class StoppedRunTest(Base):
         self.assertEqual((ended["status"], ended["summary"]["passed"], ended["executed"]), ("cancelled", 40, True),
                          "cancelled, with the results of the tests that had run")
 
-    def test_a_session_is_extended_to_outlive_its_runs_timeout(self):
+    def test_a_busy_session_extends_itself_past_its_maximum_and_ends_its_work_gracefully_at_the_absolute_limit(self):
         session, _ = self.ready_session()
-        self.ts.update_session("alpha", session["id"], expires_at=int(time.time()) + 600)
+        moment = int(time.time())
+        # Created 5 h 55 min ago: 5 min before TEST_SESSION_MAX_MINUTES (360), which a busy session goes past.
+        self.ts.update_session("alpha", session["id"], created_at=moment - 355 * 60, expires_at=moment + 300, ttl_minutes=120)
         with patch.object(self.ts, "make", lambda *a, **k: 0):
             run, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
-        extended = self.ts.find_session(session["id"])["expires_at"]
-        self.assertGreaterEqual(extended, int(time.time()) + 60 * 60, "a 60-minute run fits in it")
-        self.assertIsNone(self.ts.find_run(run["id"]).get("note"))
-        self.ts.update_run(run["id"], status="cancelled", finished_at=int(time.time()))
+            waiting, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
+        data = self.ts.find_session(session["id"])
+        self.assertGreaterEqual(data["expires_at"], moment + 120 * 60, "its idle time from now, past the 360 minutes")
+        self.assertIsNone(self.ts.find_run(run["id"]).get("note"), "it fits before TEST_SESSION_BUSY_MAX_MINUTES (1440)")
+        self.ts.update_session("alpha", session["id"], expires_at=moment + 30)
+        self.ts.update_run(run["id"], status="running", started_at=moment, worker=None)
+        self.ts.reconcile_session_here(self.ts.find_session(session["id"]), self.ts.settings(), None)
+        data = self.ts.find_session(session["id"])
+        self.assertGreaterEqual(data["expires_at"], moment + 119 * 60, "reconcile keeps a busy session alive")
+        self.assertEqual(data["status"], "ready")
+        self.assertGreaterEqual(data["auto_extensions"], 2)
+        shown = self.ts.public_session(data)
+        self.assertEqual((shown["queue"]["running"], shown["queue"]["queued"], shown["queue"]["fits"]), (run["id"], 1, True))
+        self.assertIsNotNone(shown["auto_extended_at"])
+        self.assertIn("extended automatically while busy", (self.ts.SESSIONS / "alpha/log").read_text())
+        # The queue empties: the idle time counts from the end of the last run.
+        self.ts.cancel_waiting(waiting["id"], "x")
+        self.ts.update_session("alpha", session["id"], expires_at=moment + 60)
+        self.ts.update_run(run["id"], status="passed", finished_at=moment)
         self.ts.finish_run(run["id"])
-        self.config("TEST_RUN_TIMEOUT_MINUTES=600\n")
+        self.assertGreaterEqual(self.ts.find_session(session["id"])["expires_at"], moment + 119 * 60)
+        # At the absolute limit: a queued run that cannot finish is not started, a running one stopped as a timeout is.
+        self.config("TEST_SESSION_BUSY_MAX_MINUTES=360\n")
         with patch.object(self.ts, "make", lambda *a, **k: 0):
-            longer, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
-        self.assertIn("TEST_SESSION_MAX_MINUTES", self.ts.find_run(longer["id"])["note"], "said when even the maximum is short")
+            answer = self.refused(409, self.ts.start_run, {"target": "test", "session": session["id"]}, "t", True, {},
+                                  reason="session_ending")
+        self.assertIn("would not finish before its session's limit", answer["error"])
+        self.config("TEST_SESSION_BUSY_MAX_MINUTES=420\n")  # 65 min left: a 60-minute run fits, a second one does not
+        with patch.object(self.ts, "make", lambda *a, **k: 0):
+            first, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
+            second, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
+        self.assertIn("may not finish before its session's limit", self.ts.find_run(second["id"])["note"])
+        self.ts.update_run(first["id"], status="running", started_at=moment, worker=None)
+        self.config("TEST_SESSION_BUSY_MAX_MINUTES=358\n")  # 3 min left: within SESSION_ENDING_LEAD
+        stopped = []
+        with patch.object(self.ts, "cancel_run", lambda identifier, why, by=None, final="cancelled": stopped.append(
+                (identifier, why, final))):
+            done = self.ts.reconcile_session_here(self.ts.find_session(session["id"]), self.ts.settings(), None)
+        self.assertIn(f"not started {second['id']} (session ending)", done)
+        self.assertEqual([(item[0], item[2]) for item in stopped], [(first["id"], "timed_out")], "its report kept")
+        self.assertTrue(stopped[0][1].startswith("session_ending:"))
+        ended = self.ts.public_run(self.ts.find_run(second["id"]))
+        self.assertEqual((ended["status"], ended["executed"], ended["end_reason"]), ("cancelled", False, "session_ending"))
+        self.assertEqual(self.ts.find_run(first["id"])["end_reason"], "session_ending")
+        self.config("TEST_SESSION_BUSY_MAX_MINUTES=355\n")  # the absolute limit is now: busy or not, it ends
+        self.ts.update_session("alpha", session["id"], expires_at=1)
+        self.ts.reconcile_session_here(self.ts.find_session(session["id"]), self.ts.settings(), None)
+        self.assertIn(self.ts.find_session(session["id"])["status"], ("expired", "destroying"), "then it expires as before")
+
+    def test_a_manual_extend_never_shortens_a_session_that_extended_itself(self):
+        session, _ = self.ready_session()
+        moment = int(time.time())
+        self.ts.update_session("alpha", session["id"], created_at=moment - 400 * 60, expires_at=moment + 3600)
+        self.assertEqual(self.ts.extend(session["id"], 10)["expires_at"], self.ts.public_session(
+            self.ts.find_session(session["id"]))["expires_at"])
+        self.assertEqual(self.ts.find_session(session["id"])["expires_at"], moment + 3600)
+
 
 class MediaSetTest(Base):
     """Item 4: a data set's media set: refreshed in the background (setup's make media-set from ENV=prod), listed with
