@@ -878,6 +878,70 @@ class FakeBitbucket(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Handler)
 
 
+# Web parity of the test-environment API (README: Test environments in the web UI): every route of TESTENV_ROUTES has its
+# place in the web UI (WEB_COUNTERPARTS, checked against the rendered pages) and every field of a request body (the
+# request schemas of TESTENV_REQUESTS and ADMIN_BODIES) a field in that action's form - or it is listed below with the
+# reason the web UI does not need it. A new route or field fails test_every_testenv_route_and_request_field_has_a_web_counterpart
+# until one of the two is done.
+API_ONLY_ROUTES = {
+    ('POST', '/runs/cancel'): 'cancels by an agent\'s client_run_id, also before its run exists (a tombstone); a person '
+                              'cancels the run itself: Cancel on its page (POST /runs/{run}/cancel)',
+}
+API_ONLY_REQUEST_FIELDS = {
+    ('/test-sessions', 'client_run_id'): 'an agent\'s idempotency key for retries; a web action is previewed and runs once',
+    ('/runs', 'client_run_id'): 'an agent\'s idempotency key for retries; a web action is previewed and runs once',
+    ('/runs', 'storage_states'): 'Vault\'s handoff files that root reads for an agent\'s run (operation uuids); no person '
+                                 'has them to type',
+    ('/test-sessions/{session}/snapshot', 'role'): 'only "guest" exists, the default the form takes',
+    ('/snapshots', 'role'): 'only "guest" exists, the default the form takes',
+    ('/runs', 'target'): None, ('/runs', 'project'): None, ('/runs', 'session'): None,  # replaced below: hidden fields
+    ('/setup/update', 'check'): 'the web previews every action with its --check before Run',
+    ('/server/update', 'check'): 'the web previews every action with its --check before Run',
+    ('/projects/{project}/targets', 'check'): 'the web previews every action with its --check before Run',
+    ('/projects/{project}/branch', 'check'): 'the web previews every action with its --check before Run',
+}
+for _key in [key for key, why in API_ONLY_REQUEST_FIELDS.items() if why is None]:
+    del API_ONLY_REQUEST_FIELDS[_key]  # target, project and session are fields of the run form: not API-only
+# (method, route) -> where the web UI has it: ('page', path) answers 200; ('link', path, href) - the page links it;
+# ('action', path, action) - the page has the action's form (previewed, then run); ('job', path) - the job page of an
+# action run from the web. {session}, {run}, {project} and {job} are the fixture's.
+WEB_COUNTERPARTS = {
+    ('GET', '/test-sessions'): ('page', '/testenv'),
+    ('POST', '/test-sessions'): ('action', '/testenv/project/{project}?none', 'testenv-create'),
+    ('GET', '/test-sessions/{session}'): ('page', '/testenv/sessions/{session}'),
+    ('GET', '/test-sessions/{session}/report'): ('page', '/testenv/sessions/{session}/report'),
+    ('GET', '/test-sessions/{session}/report.zip'): ('link', '/testenv/sessions/{session}', '/testenv/sessions/{session}/report.zip'),
+    ('GET', '/test-sessions/{session}/log'): ('page', '/testenv/sessions/{session}/log'),
+    ('GET', '/test-sessions/{session}/diagnostics'): ('page', '/testenv/sessions/{session}/diagnostics'),
+    ('POST', '/test-sessions/{session}/extend'): ('action', '/testenv/project/{project}', 'testenv-extend'),
+    ('DELETE', '/test-sessions/{session}'): ('action', '/testenv/project/{project}', 'testenv-destroy'),
+    ('POST', '/test-sessions/{session}/snapshot'): ('action', '/testenv/project/{project}', 'testenv-snapshot'),
+    ('POST', '/snapshots'): ('action', '/testenv/project/{project}', 'testenv-snapshot'),
+    ('GET', '/media-sets'): ('link', '/testenv/project/{project}', 'testenv-media'),
+    ('POST', '/media-sets/refresh'): ('action', '/testenv/project/{project}', 'testenv-media'),
+    ('GET', '/runs'): ('link', '/testenv/project/{project}', '/testenv/runs/{run}'),
+    ('POST', '/runs'): ('action', '/testenv/project/{project}', 'testenv-run'),
+    ('GET', '/runs/{run}'): ('page', '/testenv/runs/{run}'),
+    ('GET', '/runs/{run}/log'): ('page', '/testenv/runs/{run}/log'),
+    ('POST', '/runs/{run}/cancel'): ('action', '/testenv/runs/{running}', 'testenv-cancel'),
+    ('GET', '/runs/{run}/artifacts/{name}'): ('link', '/testenv/runs/{run}', '/testenv/runs/{run}/artifacts/001-trace.zip'),
+    ('POST', '/setup/update'): ('action', '/update', 'update-setup'),
+    ('GET', '/setup/update/{job}'): ('job', '/job/{job}'),
+    ('POST', '/server/update'): ('action', '/update', 'update'),
+    ('GET', '/server/update/{job}'): ('job', '/job/{job}'),
+    ('GET', '/projects/{project}/targets'): ('link', '/project/{project}', 'Set the test target'),
+    ('POST', '/projects/{project}/targets'): ('action', '/project/{project}', 'project-target'),
+    ('GET', '/projects/{project}/targets/{job}'): ('job', '/job/{job}'),
+    ('POST', '/projects/{project}/branch'): ('action', '/project/{project}', 'project-branch'),
+    ('GET', '/projects/{project}/branch/{job}'): ('job', '/job/{job}'),
+}
+# A request field whose form field has another name, or is in another action's form of the page: (route, field) -> the
+# form's name, or (action, name).
+WEB_FIELD_NAMES = {('/test-sessions', 'ttl_minutes'): 'ttl', ('/setup/update', 'tag'): 'setup_tag',
+                   ('/setup/update', 'ref'): ('update', 'setup_ref'), ('/server/update', 'ref'): 'server_ref',
+                   ('/snapshots', 'environment'): 'target'}
+
+
 class WebUiTest(Worker):
     def setUp(self):
         super().setUp()
@@ -2379,6 +2443,119 @@ class WebUiTest(Worker):
                      '<span class="chip bad">defect</span> the voucher is ignored', '<span class="chip warn">question</span>'):
             self.assertIn(text, body)
         self.assert_board_cells_labelled(body)
+
+    @staticmethod
+    def forms_of(body):
+        """{action: the names of its fields} of a page's forms (every form of one action together)."""
+        found = {}
+        for form in re.findall(r'<form\b.*?</form>', body, re.S):
+            action = re.search(r'name="action" value="([^"]+)"', form)
+            if action:
+                found.setdefault(action[1], set()).update(re.findall(r'\bname="([^"]+)"', form))
+        return found
+
+    def test_every_testenv_route_and_request_field_has_a_web_counterpart(self):
+        web_ui = load_web_ui()
+        self.testenv_fixture()
+        places = {"{project}": "alpha_shop", "{session}": "ts-0123456789ab", "{run}": "run-0123456789ab",
+                  "{running}": "run-0123456789ac"}
+        pages = {"/testenv/project/alpha_shop?none": self.request("GET", "/testenv/project/alpha_shop")[2]}  # no session yet
+        directory = self.write_session(diagnostics={"step": "build", "containers": []})
+        (directory / "diagnostics").write_text("the session failed at build\n")
+        (directory / "repo/app/.generated/test/data/playwright/report").mkdir(parents=True)
+        (directory / "repo/app/Makefile").write_text("")
+        (directory / "repo/app/.generated/test/data/playwright/report/report.json").write_text('{"cases": {}}')
+        run = self.write_run("run-0123456789ab", artifacts=[{"name": "001-trace.zip", "size": 3}],
+                             tests=[{"test_id": "t", "title": "t", "status": "failed", "artifacts": ["001-trace.zip"]}])
+        (run / "log").write_text("start\n")
+        self.write_run("run-0123456789ac", status="running")
+        pending = re.search(r'name="pending" value="([^"]+)"', self.preview("update-setup")[2])[1]
+        status, headers, _ = self.request("POST", "/run", {"csrf": self.csrf(), "pending": pending})
+        self.assertEqual(status, 303)
+        places["{job}"] = headers["Location"].rsplit("/", 1)[1]  # a job run from the web: its page is /job/<id>
+        def body(path):
+            for place, given in places.items():
+                path = path.replace(place, given)
+            if path not in pages:
+                status, _, pages[path] = self.request("GET", path)
+                self.assertEqual(status, 200, f"{path}: {pages[path][:300]}")
+            return pages[path]
+        routes = {(method, route) for method, route, *_ in web_ui.TESTENV_ROUTES}
+        self.assertFalse(set(API_ONLY_ROUTES) - routes, "an API_ONLY_ROUTES entry names no route")
+        self.assertFalse(set(WEB_COUNTERPARTS) - routes, "a WEB_COUNTERPARTS entry names no route")
+        for key in sorted(routes):
+            with self.subTest(route=key):
+                if key in API_ONLY_ROUTES:
+                    self.assertTrue(API_ONLY_ROUTES[key], "an API-only route says why")
+                    continue
+                self.assertIn(key, WEB_COUNTERPARTS, f"{key[0]} {key[1]} has no place in the web UI: add one (and to "
+                                                     "WEB_COUNTERPARTS), or list it in API_ONLY_ROUTES with the reason")
+                kind, path, *detail = WEB_COUNTERPARTS[key]
+                page = body(path)
+                if kind == "link":
+                    target = detail[0]
+                    for place, given in places.items():
+                        target = target.replace(place, given)
+                    self.assertIn(target, page, f"{path} does not lead to {target}")
+                elif kind == "action":
+                    self.assertIn(detail[0], self.forms_of(page), f"{path} has no form of {detail[0]}")
+        # Every field of a request body has its form field (or the reason it has none).
+        requests = {route: web_ui.TESTENV_SCHEMAS[name] for route, name in web_ui.TESTENV_REQUESTS.items()}
+        requests.update(web_ui.ADMIN_BODIES)
+        posted = {route for method, route in routes if method == "POST" and route not in ("/runs/{run}/cancel",)}
+        self.assertEqual(posted - set(requests), set(), "a POST route without a request schema (TESTENV_REQUESTS)")
+        self.assertFalse({route for route, _ in API_ONLY_REQUEST_FIELDS} - set(requests), "a stale API_ONLY_REQUEST_FIELDS entry")
+        for route, schema in sorted(requests.items()):
+            if ("POST", route) in API_ONLY_ROUTES:
+                continue
+            _, path, action = WEB_COUNTERPARTS[("POST", route)]
+            forms = self.forms_of(body(path))
+            for field in sorted(schema["properties"]):
+                with self.subTest(route=route, field=field):
+                    if (route, field) in API_ONLY_REQUEST_FIELDS:
+                        self.assertTrue(API_ONLY_REQUEST_FIELDS[(route, field)])
+                        continue
+                    named = WEB_FIELD_NAMES.get((route, field), field)
+                    where, named = named if isinstance(named, tuple) else (action, named)
+                    self.assertIn(named, forms.get(where, set()),
+                                  f"{route}'s {field} has no field in the form {where} of {path}: add one, or list it in "
+                                  "API_ONLY_REQUEST_FIELDS with the reason")
+        for (route, field), why in API_ONLY_REQUEST_FIELDS.items():
+            self.assertIn(field, requests[route]["properties"], f"API_ONLY_REQUEST_FIELDS: {route} has no field {field}")
+
+    def test_a_snapshot_a_runs_whole_log_and_the_deploy_branch_from_the_pages(self):
+        self.testenv_fixture()
+        self.write_session()
+        status, _, body = self.preview("testenv-snapshot", project="alpha_shop", target="test", session="ts-0123456789ab",
+                                       path="/cart?step=2")
+        self.assertEqual(status, 200, body)
+        self.assertIn("POST /api/v1/test-sessions/ts-0123456789ab/snapshot", body)
+        self.assertIn("&quot;path&quot;: &quot;/cart?step=2&quot;", body)
+        status, _, body = self.preview("testenv-snapshot", project="alpha_shop", target="live", path="/")
+        self.assertIn("POST /api/v1/snapshots", body)
+        self.assertIn("&quot;environment&quot;: &quot;live&quot;", body)
+        self.assertIn('class="tape"', body, "LIVE: said above Run")
+        for fields in ({"target": "test", "path": "/"}, {"target": "prod", "path": "/"}, {"target": "live", "path": "//evil"}):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.preview("testenv-snapshot", project="alpha_shop", **fields)[0], 400)
+        directory = self.write_run("run-0123456789ab")
+        (directory / "log").write_text("".join(f"line {number} https://u:pw@x.example\n" for number in range(20000)))
+        body = self.request("GET", "/testenv/runs/run-0123456789ab")[2]
+        self.assertIn('href="/testenv/runs/run-0123456789ab/log?offset=0">The whole log, page by page', body)
+        status, _, body = self.request("GET", "/testenv/runs/run-0123456789ab/log?offset=0")
+        self.assertEqual(status, 200, body)
+        self.assertIn("line 0 https://***@x.example", body)
+        self.assertIn('href="/testenv/runs/run-0123456789ab/log?offset=', body)
+        self.assertNotIn("pw@", body)
+        body = self.request("GET", "/testenv/runs/run-0123456789ab/log")[2]
+        self.assertIn("line 19999", body, "without an offset: its last page")
+        watcher, _ = self.user_with("watcher", testenv="view")
+        self.assertEqual(self.request("GET", "/testenv/runs/run-0123456789ab/log?offset=0", login=watcher)[0], 403)
+        body = self.request("GET", "/project/alpha_shop")[2]
+        self.assertIn('name="action" value="project-branch"', body)
+        status, _, body = self.preview("project-branch", project="alpha_shop", branch="release")
+        self.assertEqual(status, 200, body)
+        self.assertTrue(self.sudo_calls("add-project --check --deploy-branch release --name alpha_shop"))
 
     def test_a_second_session_is_a_clear_refusal_on_the_page_and_in_the_api(self):
         self.testenv_fixture()

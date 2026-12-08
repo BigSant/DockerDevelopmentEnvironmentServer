@@ -1487,6 +1487,15 @@ and `bin/test-session`, the same validation and audit lines), each action previe
   *Rerun the N failed* (`rerun_failed`), each previewed as its `POST /runs`; a run that continues another links it.
   Playwright's HTML report is not served: the page is built from its JSON (the session's unified report has its own
   page and zip, above).
+- **A snapshot** (*A snapshot of a page* on the project page, "manage"): of the session (target test) or of the STAGE or
+  LIVE site, a path of the site; it waits for the page (up to 4 minutes) and opens the snapshot's run page (its
+  accessibility tree, screenshot). **A run's whole log** page by page: `/testenv/runs/<id>/log` (the last page;
+  `?offset=` any; "manage"), linked under the end of the log on the run page.
+- **Parity with the API.** Every route of the test-environment API and every field of its request bodies has its page,
+  link or form field here; `tests/test_ui.py` holds them against each other (`WEB_COUNTERPARTS`) and fails on a new one
+  without it. API-only, each with its reason there: `POST /runs/cancel` (an agent's `client_run_id`; a person cancels
+  the run itself), `client_run_id` (an agent's retry key), `storage_states` (Vault's handoff, read by root for an
+  agent), a snapshot's `role` (only `guest`) and the server actions' `check` (the UI previews every action first).
 - **`/testenv/settings`** – the group *Administrators* only: every key of `/etc/setup-server/test-sessions.env` with what it
   does, its value in the file, the default and the effective value; a change is previewed, then written by
   `bin/test-session settings-set` as root (each value checked first; other lines kept). `UI_ALLOWED_HOSTS` and the tests
@@ -1494,7 +1503,8 @@ and `bin/test-session`, the same validation and audit lines), each action previe
   the UI never runs it.
 - **Projects:** *Add a project* has the field "test (where test sessions run)" beside the deploy targets (`local` or
   `ssh://USER@HOST/PATH`; it may be the only one); the project page shows the test target with *Set the test target* /
-  *Remove the test target*, and adds a stage/prod target later (*Add an environment*).
+  *Remove the test target*, adds a stage/prod target later (*Add an environment*) and moves the deploy branch (*Deploy
+  branch*: `bin/add-project --deploy-branch`, as `POST /projects/{name}/branch`).
 - **Where a session runs:** every session and run shows its host; *Check the test server* (manage) checks a project's
   test target; Test settings has `TEST_TARGET_DEFAULT` and the per-host acceptance `TEST_SHARED_HOSTS`.
 

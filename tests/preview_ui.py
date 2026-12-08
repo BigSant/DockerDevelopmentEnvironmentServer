@@ -9,6 +9,7 @@ import base64
 import getpass
 import hashlib
 import http.client
+import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -122,6 +123,7 @@ def fixture():
             git('tag', f'v{version}')
     git('update-ref', 'refs/remotes/origin/master', 'HEAD')
     git('checkout', '-q', '--detach', 'HEAD')
+    testenv(case)
     # "Run" of a key change writes the tree's authorized_keys for real (the test stub only records): the real
     # bin/add-backup-key, as this user, with its root checks answered.
     helper = case.root / 'preview-add-backup-key'
@@ -146,6 +148,98 @@ with patch.object(module.os, 'geteuid', return_value=0), patch.object(module.os,
                                              '  */server-status) shift; exec "$SERVER_STATUS" "$@";;\n'
                                              f'  */add-backup-key) shift; exec {helper} "$@";;'))
     return case
+
+
+def testenv(case):
+    """Tests (/testenv): alpha_shop's ready session with its unified report, an ended one whose create failed (with its
+    diagnostics), a finished run with annotated failures, a running one with failures so far, a stopped one."""
+    case.testenv_fixture()
+    moment = int(time.time())
+    directory = case.write_session(created_at=moment - 5400, ready_at=moment - 4800, expires_at=moment + 3600,
+                                   framework=True, autotest_prepared_at=moment - 4800, domain='alpha.test.local',
+                                   setup={'commit': 'a' * 40, 'tag': 'v10.4.0'}, env_commit='b' * 40, tests_commit='b' * 40,
+                                   shop_commit='c' * 40, env_branch='master', memory_mb=4448, playwright_memory_mb=1024,
+                                   media={'set': 'dev', 'present': True, 'created_at': '2026-12-01T10:00:00Z', 'files': 4210})
+    results = directory / 'repo/app/.generated/test/data/playwright'
+    (results / 'report').mkdir(parents=True)
+    (directory / 'repo/app/Makefile').write_text('')
+    cases = {f'e2e:HOME-{number}': {'id': f'e2e:HOME-{number}', 'kind': 'e2e', 'title': f'[CODE] HOME-{number} opens',
+                                     'outcome': 'passed', 'file': 'specs/FO/home.spec.ts', 'line': 3 + number}
+             for number in range(40)}
+    cases.update({
+        'e2e:CART-7': {'id': 'e2e:CART-7', 'kind': 'e2e', 'title': '[CODE] CART-7 pays with a voucher', 'outcome': 'failed',
+                       'file': 'specs/FO/cart.spec.ts', 'line': 12, 'project': 'candidate',
+                       'error': {'message': 'expect(locator).toHaveText(expected)\nExpected: "10.00"\nReceived: "12.00"'},
+                       'annotations': [{'type': 'defect', 'description': 'the cart total ignores the voucher'}]},
+        'e2e:GT-6': {'id': 'e2e:GT-6', 'kind': 'e2e', 'title': '[CODE] GT-6 tracks the order', 'outcome': 'failed',
+                     'file': 'modules/tracking/FO/order.spec.ts', 'line': 40,
+                     'annotations': [{'type': 'environment', 'description': 'no API key on this copy'}]},
+        'e2e:REG-3': {'id': 'e2e:REG-3', 'kind': 'e2e', 'title': '[CODE] REG-3 registers twice', 'outcome': 'blocked',
+                      'annotations': [{'type': 'question', 'description': 'is a second account with one e-mail allowed?'}]},
+        'phpstan:a': {'id': 'phpstan:a', 'kind': 'phpstan', 'title': 'modules/example/example.php:4', 'outcome': 'failed',
+                      'file': 'modules/example/example.php', 'line': 4, 'error': {'message': 'Call to an undefined method'}},
+        'e2e:SKIP-1': {'id': 'e2e:SKIP-1', 'kind': 'e2e', 'title': '[CODE] SKIP-1 needs a module', 'outcome': 'n/a'}})
+    (results / 'report/report.json').write_text(json.dumps({
+        'cases': cases, 'gate': {'verdict': 'fail', 'reasons': ['3 failed', '1 blocked']},
+        'kinds': {'e2e': {'status': 'failed', 'counts': {'passed': 40, 'failed': 2, 'blocked': 1}},
+                  'phpstan': {'status': 'failed', 'counts': {'failed': 1}}},
+        'run': {'started': '2026-12-08T09:00:00Z', 'ended': '2026-12-08T09:45:00Z'}}))
+    history = case.tree.root / 'test-sessions/.history'
+    history.mkdir(parents=True)
+    failed = 'ts-00000000000a'
+    (history / f'{failed}.json').write_text(json.dumps({
+        'id': failed, 'project': 'alpha_shop', 'status': 'failed', 'step': 'autotest-prepare', 'db': 'backup:stage',
+        'created_at': moment - 9000, 'ended_at': moment - 7800,
+        'error': 'make autotest-prepare failed (see the session log)',
+        'diagnostics': {'step': 'autotest-prepare', 'error': 'make autotest-prepare failed (see the session log)',
+                        'collected_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(moment - 7900)), 'bytes': 420,
+                        'containers': [{'name': 'alpha-0000000a-test-php-fpm-1', 'status': 'running', 'restarts': '0',
+                                        'oom': False, 'exit': '0'},
+                                       {'name': 'alpha-0000000a-test-nginx-proxy-1', 'status': 'restarting', 'restarts': '7',
+                                        'oom': False, 'exit': '1'},
+                                       {'name': 'alpha-0000000a-test-database-1', 'status': 'running', 'restarts': '0',
+                                        'oom': False, 'exit': '0'}],
+                        'shop_logs': ['var/logs/prod-2026-12-08.log']}}))
+    (history / f'{failed}.diagnostics').write_text(
+        'the session failed at autotest-prepare: make autotest-prepare failed (see the session log)\n'
+        '== alpha-0000000a-test-nginx-proxy-1: restarting, restarts 7, OOM-killed false, exit 1\n'
+        '  nginx: [emerg] could not build server_names_hash\n'
+        '== shop log var/logs/prod-2026-12-08.log (in alpha-0000000a-test-php-fpm-1)\n'
+        '  [2026-12-08 09:12:01] app.CRITICAL: Uncaught PrestaShopException: DB_PASSWORD=*** at classes/Db.php:120\n')
+    failures = [{'test_id': 'specs/FO/cart.spec.ts › [CODE] CART-7 pays with a voucher', 'id': 'CART-7',
+                 'file': 'specs/FO/cart.spec.ts', 'line': 12, 'title': '[CODE] CART-7 pays with a voucher', 'status': 'failed',
+                 'attempts': 2, 'error': 'Expected: "10.00"\nReceived: "12.00"', 'step': 'specs/FO/cart.spec.ts:20',
+                 'project': 'candidate', 'artifacts': ['001-trace.zip'],
+                 'annotations': [{'type': 'defect', 'description': 'the cart total ignores the voucher'}]},
+                {'test_id': 'modules/tracking/FO/order.spec.ts › [CODE] GT-6 tracks the order', 'id': 'GT-6',
+                 'file': 'modules/tracking/FO/order.spec.ts', 'line': 40, 'title': '[CODE] GT-6 tracks the order',
+                 'status': 'timedOut', 'attempts': 1, 'error': 'Test timeout of 30000ms exceeded.', 'project': 'project',
+                 'annotations': [{'type': 'environment', 'description': 'no API key on this copy'}], 'artifacts': []}]
+    finished = case.write_run('run-0000000000a1', status='timed_out', test_kind='e2e', report='add', workers=3,
+                              memory_mb=2048, created_at=moment - 4000, started_at=moment - 3990, finished_at=moment - 1200,
+                              env_commit='b' * 40, tests_commit='b' * 40, specs_commit='b' * 40, not_run=212,
+                              workers_auto={'base': 3, 'less': [], 'available_mb': 7200, 'gate': None},
+                              summary={'passed': 140, 'failed': 2, 'flaky': 1, 'skipped': 212, 'duration_s': 2700},
+                              tests_counts={'failed': 1, 'timedOut': 1, 'interrupted': 0, 'flaky': 1, 'skipped': 212,
+                                            'passed': 140},
+                              tests=failures, artifacts=[{'name': '001-trace.zip', 'size': 120000,
+                                                          'content_type': 'application/zip'}])
+    (finished / 'log').write_text(''.join(f'  ✓  {number} [project] › specs/FO/home.spec.ts:3 › [CODE] HOME-{number} opens\n'
+                                          for number in range(400)))
+    running = case.write_run('run-0000000000a2', status='running', test_kind='e2e', report='add', workers=3,
+                             rerun_not_run='run-0000000000a1', created_at=moment - 600, started_at=moment - 590,
+                             finished_at=None, summary=None, env_commit='b' * 40, tests_commit='b' * 40)
+    (running / 'log').write_text('Running 212 tests using 3 workers\n')
+    inbox = results / 'report/inbox/e2e'
+    inbox.mkdir(parents=True)
+    (inbox / '1.json').write_text(json.dumps({
+        'title': '[CODE] CHK-4 pays by card', 'file': 'specs/FO/checkout.spec.ts', 'line': 30, 'project': 'candidate',
+        'expectedStatus': 'passed', 'annotations': [{'type': 'question', 'description': 'which payment module is live?'}],
+        'results': [{'status': 'failed', 'errors': [{'message': 'locator.click: Timeout 15000ms exceeded.'}],
+                     'attachments': [{'name': 'screenshot'}, {'name': 'trace'}]}]}))
+    case.write_run('run-0000000000a3', status='queued', queued=True, waiting=True, test_kind='phpstan',
+                   selection={'module': 'example'}, created_at=moment - 300, finished_at=None, summary=None,
+                   queue_note='not enough memory now: 1800 MB free, the run needs 2048 MB')
 
 
 def main():

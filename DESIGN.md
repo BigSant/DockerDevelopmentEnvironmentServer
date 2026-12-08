@@ -303,6 +303,9 @@ text. Always say what is missing and how to add it.
 - [ ] At 390 px there is no horizontal page scroll. Wide tables scroll inside `.scroll` or `.list`. Forms
       stack. Buttons are ≥ 40 px tall.
 - [ ] Nothing animates in. Any new motion is a status signal and stops under `prefers-reduced-motion`.
+- [ ] A test-environment API route (`TESTENV_ROUTES`) or request field (`TESTENV_REQUESTS`, `ADMIN_BODIES`) has its
+      page, link or form field in the UI: `WEB_COUNTERPARTS` in `tests/test_ui.py`, or `API_ONLY_ROUTES` /
+      `API_ONLY_REQUEST_FIELDS` there with the reason (the parity test fails otherwise).
 - [ ] Tests in `tests/test_ui.py` cover the markup, permissions and the preview path:
       `python3 -m unittest discover -s tests`.
 - [ ] Look at it: run the `web-ui` launch config (`python3 tests/preview_ui.py`, at 127.0.0.1:9178), add the

@@ -373,7 +373,7 @@ ACTION_SECTIONS = {'pipeline': ('overview',), 'unit': ('overview',), 'remove-pro
                    'tool-person': ('access',), 'tool-ips': ('access',), 'tool-apply': ('access',),
                    'testenv-create': ('testenv',), 'testenv-run': ('testenv',), 'testenv-cancel': ('testenv',),
                    'testenv-extend': ('testenv',), 'testenv-destroy': ('testenv',), 'testenv-settings': ('testenv',),
-                   'testenv-fetch': ('testenv', 'projects'), 'testenv-media': ('testenv',)}
+                   'testenv-fetch': ('testenv', 'projects'), 'testenv-media': ('testenv',), 'testenv-snapshot': ('testenv',)}
 # Actions that change this host's settings: an administrator's only (the group administrators), whatever the sections.
 ADMIN_ACTIONS = ('testenv-settings',)
 ADMINISTRATORS = 'administrators'
@@ -1671,6 +1671,28 @@ def plan_testenv_run(form, status):
     return TestenvPlan('testenv-run', f'{what} on {where}', 'POST', '/runs', {}, body, testenv_project_back(project), danger)
 
 
+TESTENV_PAGE_PATH = re.compile(r'/(?![/\\])[A-Za-z0-9._~%/?&=+,;:@!$*()-]{0,999}')  # bin/test-session's PAGE_PATH
+
+
+def plan_testenv_snapshot(form, status):
+    """A page as an agent sees it (its ARIA snapshot, trimmed DOM, screenshot): of the session (POST
+    /test-sessions/{session}/snapshot) or of the project's STAGE or LIVE site (POST /snapshots). Synchronous: the answer
+    comes when the page has been read (up to TEST_SNAPSHOT_TIMEOUT)."""
+    project = value(form, 'project', NAME, 'Project', required=True)
+    target = form.get('target', 'test')
+    path = value(form, 'path', TESTENV_PAGE_PATH, 'Page path (one leading /)', limit=1000) or '/'
+    if target == 'test':
+        session = value(form, 'session', re.compile(TESTENV_SESSION), 'Session', required=True)
+        return TestenvPlan('testenv-snapshot', f'A snapshot of {path} in session {session}', 'POST',
+                           '/test-sessions/{session}/snapshot', {'{session}': session}, {'path': path},
+                           testenv_project_back(project))
+    if target not in ('stage', 'live'):
+        raise Invalid('Target: test (the session), stage or live.')
+    return TestenvPlan('testenv-snapshot', f'A snapshot of {path} on {target} of {project}', 'POST', '/snapshots', {},
+                       {'project': project, 'environment': target, 'path': path}, testenv_project_back(project),
+                       'One GET of the LIVE site (nothing submitted).' if target == 'live' else None)
+
+
 def plan_testenv_cancel(form, status):
     run = value(form, 'run', re.compile(TESTENV_RUN), 'Run', required=True)
     project = value(form, 'project', NAME, 'Project') or ''
@@ -1745,7 +1767,7 @@ ACTIONS = {'add-project': plan_add_project, 'remove-project': plan_remove_projec
            'testenv-create': plan_testenv_create, 'testenv-run': plan_testenv_run,
            'testenv-cancel': plan_testenv_cancel, 'testenv-extend': plan_testenv_extend,
            'testenv-destroy': plan_testenv_destroy, 'testenv-settings': plan_testenv_settings,
-           'testenv-fetch': plan_testenv_fetch, 'testenv-media': plan_testenv_media}
+           'testenv-fetch': plan_testenv_fetch, 'testenv-media': plan_testenv_media, 'testenv-snapshot': plan_testenv_snapshot}
 
 
 # --- Running commands ----------------------------------------------------------------------------
@@ -4312,6 +4334,13 @@ class Page:
                                note='Deletes target.ENV.env (and the Docker context of a remote one); the environment then '
                                     'deploys to the shared target.env. What runs on the old target stays there.',
                                command=f'bin/add-project --remove-target ENV --name {name}', danger=True)
+        forms += self.form('project-branch', 'Deploy branch',
+                           f'<input type="hidden" name="project" value="{e(name)}">' +
+                           self.text_field('branch', 'Branch (as origin names it)', 'master', entry.get('branch') or ''),
+                           note='The build root\'s origin/HEAD: what deploys default to and test sessions trust. Fetched '
+                                'first; a branch origin does not have is refused, and so is a change while a deploy of the '
+                                'project runs.',
+                           command=f'bin/add-project --deploy-branch BRANCH --name {name}')
         if forms:
             body += '<div class="deck">' + forms + '</div>'
         return body
@@ -6166,6 +6195,14 @@ class Page:
                                 'and takes no grep, files, projects or workers. The shared framework\'s fields need setup\'s '
                                 'session-autotest-v1. A patch here is limited by the form (256 KiB); the API takes 1 MiB.',
                            command='POST /api/v1/runs')
+        forms += self.form('testenv-snapshot', 'A snapshot of a page',
+                           hidden + session_field +
+                           f'<label><span>Target</span><select name="target">{targets}</select></label>' +
+                           self.text_field('path', 'Page path (one leading /)', '/'),
+                           note='One GET navigation as a guest in a fresh browser: the page\'s accessibility tree, its DOM '
+                                'without scripts and a screenshot (the run\'s page). Nothing of another origin is loaded and '
+                                'nothing is submitted. It waits for the page (up to 4 minutes).',
+                           command='POST /api/v1/test-sessions/{session}/snapshot · POST /api/v1/snapshots')
         if forms:
             body += '<div class="deck">' + forms + '</div>'
         body += '<h2>Runs</h2>' + self.testenv_runs_table(runs)
@@ -6291,7 +6328,9 @@ class Page:
                      '<h3>Accessibility tree</h3>' + term(snapshot.get('aria') or ''))
         if log is not None:
             body += ('<h2>Log</h2>' + (f'<p class="note">The last {size(len(log.get("log", "").encode()))} of '
-                                       f'{size(int(log.get("size") or 0))}.</p>' if log.get('truncated') else '') +
+                                       f'{size(int(log.get("size") or 0))}. <a href="/testenv/runs/{e(identifier)}/log?offset=0">'
+                                       'The whole log, page by page →</a></p>' if log.get('truncated') else
+                                       f'<p class="note"><a href="/testenv/runs/{e(identifier)}/log">The log as a page →</a></p>') +
                      term(log.get('log') or '', '(no log)'))
         elif self.can('testenv'):
             body += '<p class="note">The log needs the permission "manage" of Test environments.</p>'
@@ -6519,11 +6558,12 @@ class Page:
                              for item in last[:20]) + '</ul>')
         return body
 
-    def testenv_session_log(self, identifier, page, error, kind='log'):
-        """A page of a session's log or of a failed create's diagnostics (the last one unless ?offset=), with the pages
-        before and after it."""
-        body = f'<p><a href="/testenv/sessions/{e(identifier)}">← Session {e(identifier)}</a></p>'
-        title = 'Session log' if kind == 'log' else 'Session diagnostics'
+    def testenv_session_log(self, identifier, page, error, kind='log', run=False):
+        """A page of a session's log, of a failed create's diagnostics or of a run's log (the last one unless ?offset=),
+        with the pages before and after it."""
+        owner = 'runs' if run else 'sessions'
+        body = f'<p><a href="/testenv/{owner}/{e(identifier)}">← {"Run" if run else "Session"} {e(identifier)}</a></p>'
+        title = 'Run log' if run else 'Session log' if kind == 'log' else 'Session diagnostics'
         if error or not isinstance(page, dict):
             return self.layout(title, body + f'<div class="callout bad"><p>{e(error or "no answer")}</p></div>',
                                section='testenv')
@@ -6534,15 +6574,17 @@ class Page:
         offset, following, total = number('offset'), number('next_offset'), number('size')
         links = []
         if offset:
-            links.append(f'<a href="/testenv/sessions/{e(identifier)}/{kind}?offset={max(0, offset - 65536)}">← earlier</a>')
+            links.append(f'<a href="/testenv/{owner}/{e(identifier)}/{kind}?offset={max(0, offset - 65536)}">← earlier</a>')
         if following < total:
-            links.append(f'<a href="/testenv/sessions/{e(identifier)}/{kind}?offset={following}">later →</a>')
-        links.append(f'<a href="/testenv/sessions/{e(identifier)}/{kind}">the end</a>')
+            links.append(f'<a href="/testenv/{owner}/{e(identifier)}/{kind}?offset={following}">later →</a>')
+        links.append(f'<a href="/testenv/{owner}/{e(identifier)}/{kind}">the end</a>')
+        if offset:
+            links.insert(0, f'<a href="/testenv/{owner}/{e(identifier)}/{kind}?offset=0">the start</a>')
         lines = str(page.get('log') or '').splitlines() or ['(empty)']
-        body += (f'<p class="note">Session <code>{e(identifier)}</code>: bytes {offset}–{following} of {total} '
-                 f'(credentials redacted). {" · ".join(links)}</p>'
+        body += (f'<p class="note">{"Run" if run else "Session"} <code>{e(identifier)}</code>: bytes {offset}–{following} of '
+                 f'{total} (credentials redacted). {" · ".join(links)}</p>'
                  '<div class="term"><ol>' + ''.join(f'<li>{e(line)}</li>' for line in lines) + '</ol></div>')
-        return self.layout(f'Session {identifier}: {kind}', body, section='testenv')
+        return self.layout(f'{"Run" if run else "Session"} {identifier}: {kind}', body, section='testenv')
 
     def testenv_sessions_table(self, sessions):
         """A project's sessions, newest first: the live one and the ended ones still readable (24 h), each to its page."""
@@ -8249,6 +8291,22 @@ TESTENV_SCHEMAS = {
                           'description': 'a run of the session that stopped (timed_out, cancelled): the tests it never '
                                          'started (not_run), as rerun_failed runs the failed ones; not with rerun_failed'},
         'tests_ref': {'type': 'string', 'description': 'a test-framework branch, tag or commit'}}},
+    'SessionRequest': {'type': 'object', 'required': ['project'], 'properties': {
+        'project': {'type': 'string'},
+        'db': {'type': 'string', 'description': 'dataset:<name> or backup:<env>; default the project\'s TEST_DB_DEFAULT'},
+        'env_ref': {'type': 'string', 'description': 'a branch, tag or commit of the environment repository'},
+        'shop_ref': {'type': 'string', 'description': 'a branch, tag or commit of the code'},
+        'ttl_minutes': {'type': 'integer', 'minimum': 1}, 'client_run_id': {'type': 'string', 'pattern': '^[A-Za-z0-9._:-]{1,100}$'}}},
+    'ExtendRequest': {'type': 'object', 'properties': {'minutes': {'type': 'integer', 'minimum': 1, 'default': 120}}},
+    'SnapshotRequest': {'type': 'object', 'required': ['path'], 'properties': {
+        'path': {'type': 'string', 'description': 'a path of the site, one leading /'}, 'role': {'const': 'guest'}}},
+    'SiteSnapshotRequest': {'type': 'object', 'required': ['project', 'environment', 'path'], 'properties': {
+        'project': {'type': 'string'}, 'environment': {'type': 'string', 'enum': ['stage', 'live']},
+        'path': {'type': 'string'}, 'role': {'const': 'guest'}}},
+    'MediaRefreshRequest': {'type': 'object', 'required': ['project'], 'properties': {
+        'project': {'type': 'string'}, 'set': {'type': 'string', 'default': 'dev'}}},
+    'CancelKeyRequest': {'type': 'object', 'required': ['project', 'client_run_id'], 'properties': {
+        'project': {'type': 'string'}, 'client_run_id': {'type': 'string'}}},
     'Job': {'type': 'object', 'required': ['id', 'action', 'running'], 'properties': {
         'id': {'type': 'string', 'pattern': f'^{TESTENV_JOB}$'}, 'action': {'type': 'string'}, 'title': {'type': 'string'},
         'running': {'type': 'boolean'}, 'exit': {'type': ['integer', 'null'], 'description': '0: done; null while running'},
@@ -8267,6 +8325,11 @@ TESTENV_SCHEMAS = {
         'test': {'type': ['object', 'null'], 'description': 'where test sessions run: target (local or ssh://USER@HOST/PATH), '
                                                             'file, mode (local, ssh), ssh, path'}}},
 }
+# The request body of each POST of TESTENV_ROUTES (the server's own actions: ADMIN_BODIES): the OpenAPI document's and
+# what the web UI's parity test (tests/test_ui.py) holds each form against.
+TESTENV_REQUESTS = {'/test-sessions': 'SessionRequest', '/test-sessions/{session}/extend': 'ExtendRequest',
+                    '/test-sessions/{session}/snapshot': 'SnapshotRequest', '/snapshots': 'SiteSnapshotRequest',
+                    '/media-sets/refresh': 'MediaRefreshRequest', '/runs': 'RunRequest', '/runs/cancel': 'CancelKeyRequest'}
 # The request bodies of the server's own actions (admin_request).
 ADMIN_BODIES = {
     '/setup/update': {'type': 'object', 'properties': {
@@ -8328,7 +8391,7 @@ def testenv_openapi():
                     'note': {'type': 'string'}} if route.startswith('/server/') else
                    {'branch': {'type': ['string', 'null'], 'description': 'the deploy branch (origin/HEAD)'}}
                    if '/branch' in route else {'targets': {'type': 'array'}, 'test': {'type': ['object', 'null']}})}}}}
-        elif route == '/runs/{run}/log':
+        elif route.endswith(('/log', '/diagnostics')):
             ok = {'application/json': {'schema': {'type': 'object', 'required': ['log', 'offset', 'next_offset', 'size', 'eof'],
                                                   'properties': {'log': {'type': 'string'}, 'offset': {'type': 'integer'},
                                                                  'next_offset': {'type': 'integer'}, 'size': {'type': 'integer'},
@@ -8358,7 +8421,7 @@ def testenv_openapi():
             'parameters': parameters,
             'responses': dict(sorted(responses.items()))}
         if method == 'POST' and route != '/runs/{run}/cancel':
-            schema = {'$ref': '#/components/schemas/RunRequest'} if route == '/runs' else {'type': 'object'}
+            schema = {'$ref': f'#/components/schemas/{TESTENV_REQUESTS[route]}'} if route in TESTENV_REQUESTS else {'type': 'object'}
             schema = ADMIN_BODIES.get(route, schema)
             operation['requestBody'] = {'required': route not in ('/test-sessions/{session}/extend', '/setup/update',
                                                                   '/server/update'),
@@ -9307,12 +9370,23 @@ def handler(accounts):
             if match:
                 if not self.allowed(page, 'testenv', 'manage'):
                     return
-                at = query.get('at', [''])[0]
-                if not at.isdigit() or len(at) > 13:
-                    return self.reply(400, page.invalid('at: a byte offset in the log.'))
-                code, data = test_session_helper(['run-log', ('--id', match[1]), ('--at', at), '--manage'])
-                return self.reply(200 if code == 200 else code, page.testenv_log_window(
-                    match[1], data if code == 200 else None, data.get('error') if code != 200 else None))
+                at, offset = query.get('at', [''])[0], query.get('offset', [''])[0]
+                if at:
+                    if not at.isdigit() or len(at) > 13:
+                        return self.reply(400, page.invalid('at: a byte offset in the log.'))
+                    code, data = test_session_helper(['run-log', ('--id', match[1]), ('--at', at), '--manage'])
+                    return self.reply(200 if code == 200 else code, page.testenv_log_window(
+                        match[1], data if code == 200 else None, data.get('error') if code != 200 else None))
+                # The whole log page by page (GET /runs/{run}/log): ?offset=, else its last page.
+                if offset and (not offset.isdigit() or len(offset) > 13):
+                    return self.reply(400, page.invalid('offset: a byte offset in the log.'))
+                if not offset:
+                    code, data = test_session_helper(['run-log', ('--id', match[1]), '--manage'])
+                    offset = str(max(0, int(data.get('size') or 0) - 65536)) if code == 200 else '0'
+                code, data = test_session_helper(['run-log', ('--id', match[1]), ('--offset', offset), ('--limit', '65536'),
+                                                  '--manage'])
+                return self.reply(200 if code == 200 else code, page.testenv_session_log(
+                    match[1], data if code == 200 else None, data.get('error') if code != 200 else None, 'log', run=True))
             match = re.fullmatch(r'/testenv/runs/(' + TESTENV_RUN + ')', path)
             if match:
                 code, data = test_session_helper(['run-show', ('--id', match[1]), *manage, *run_page_options(query)])
@@ -9364,7 +9438,7 @@ def handler(accounts):
                     record(caller, self.client(), 'testenv', audit)
             if code in (200, 202):
                 made = (data.get('run') or {}).get('id') if isinstance(data, dict) else None
-                if plan.action == 'testenv-run' and made and re.fullmatch(TESTENV_RUN, made):
+                if plan.action in ('testenv-run', 'testenv-snapshot') and made and re.fullmatch(TESTENV_RUN, made):
                     return self.redirect(f'/testenv/runs/{made}')
                 return self.redirect(plan.back[0])
             return self.reply(code, page.testenv_result(plan, code, data))
