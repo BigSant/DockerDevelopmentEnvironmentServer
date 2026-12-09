@@ -4876,28 +4876,50 @@ def parse_php_memory_mb(raw):
     return value
 
 
+DEFAULT_PHP_FPM_PROCESS_MB = 96
+DEFAULT_PHP_OPCACHE_MB = 512
+DEFAULT_PHP_FPM_RESERVED_MB = 128
+
+
 def session_php_profile(session, limits):
-    """PHP-FPM capacity of a session: PHP_CPUS, PHP_MEMORY, PHP_MEMORY_LIMIT and estimated pm.max_children
-    (requiring pm.max_children >= workers * 2 and workers <= PHP_CPUS * 2)."""
+    """PHP-FPM capacity of a session: PHP_CPUS, PHP_MEMORY, and estimated pm.max_children matching setup's ENV=test
+    pool sizing (requiring pm.max_children >= workers * 2 and workers <= PHP_CPUS * 2)."""
     php_memory_mb = int(session.get('php_memory_mb') or session_memory(limits)['PHP'])
     php_cpus = float(session.get('php_cpus') or session_cpus(limits)['PHP'])
-    php_limit_mb = None
+    cache_mode = (session.get('cache_mode') or limits.get('TEST_CACHE_MODE') or 'on').lower()
+    opcache_on = cache_mode != 'off'
+    opcache_mb = None
+    process_mb = None
     explicit_children = None
     with contextlib.suppress(Refusal, OSError):
         app = session_app(session)
         for rel in ('env/test.env', 'env/common.env'):
-            if php_limit_mb is None:
-                php_limit_mb = parse_php_memory_mb(env_value(app / rel, 'PHP_MEMORY_LIMIT'))
+            raw_cache = env_value(app / rel, 'CACHE_MODE')
+            if raw_cache and rel == 'env/test.env':
+                opcache_on = raw_cache.lower() != 'off'
+            raw_opcache = env_value(app / rel, 'PHP_OPCACHE')
+            if raw_opcache:
+                opcache_on = raw_opcache.lower() == 'on'
+            if opcache_mb is None:
+                opcache_mb = parse_php_memory_mb(env_value(app / rel, 'PHP_OPCACHE_MEMORY'))
+            if process_mb is None:
+                process_mb = parse_php_memory_mb(env_value(app / rel, 'PHP_FPM_PROCESS_MEMORY'))
             if explicit_children is None:
                 raw_children = env_value(app / rel, 'PHP_FPM_MAX_CHILDREN') or env_value(app / rel, 'PHP_PM_MAX_CHILDREN')
                 if raw_children and raw_children.isdigit() and int(raw_children) > 0:
                     explicit_children = int(raw_children)
-    php_limit_mb = php_limit_mb or DEFAULT_PHP_MEMORY_LIMIT_MB
-    estimated_max_children = explicit_children or max(1, php_memory_mb // php_limit_mb)
+    process_mb = process_mb or DEFAULT_PHP_FPM_PROCESS_MB
+    if opcache_on:
+        opcache_mb = opcache_mb or min(DEFAULT_PHP_OPCACHE_MB, php_memory_mb // 2)
+    else:
+        opcache_mb = 0
+    reserved_mb = max(DEFAULT_PHP_FPM_RESERVED_MB, opcache_mb)
+    estimated_max_children = explicit_children or min(256, max(2, (php_memory_mb - reserved_mb) // process_mb))
     return {
         'php_cpus': php_cpus,
         'php_memory_mb': php_memory_mb,
-        'php_memory_limit_mb': php_limit_mb,
+        'php_memory_limit_mb': process_mb,
+        'php_reserved_mb': reserved_mb,
         'estimated_max_children': estimated_max_children,
         'max_workers_by_pm': max(1, estimated_max_children // 2),
         'max_workers_by_cpu': max(1, int(php_cpus * 2)),
@@ -4936,8 +4958,8 @@ def auto_workers(data, session, limits=None):
         reasons = []
         if chosen > profile['max_workers_by_pm']:
             reasons.append(f'estimated pm.max_children {profile["estimated_max_children"]} '
-                           f'({profile["php_memory_mb"]} MB / {profile["php_memory_limit_mb"]} MB) needs >= workers * 2 '
-                           f'(max {profile["max_workers_by_pm"]})')
+                           f'(({profile["php_memory_mb"]} MB - {profile["php_reserved_mb"]} MB) / {profile["php_memory_limit_mb"]} MB) '
+                           f'needs >= workers * 2 (max {profile["max_workers_by_pm"]})')
         if chosen > profile['max_workers_by_cpu']:
             reasons.append(f'PHP_CPUS={profile["php_cpus"]:g} (max {profile["max_workers_by_cpu"]})')
         php_cap = f'capped {chosen} -> {php_limit}: ' + '; '.join(reasons)
