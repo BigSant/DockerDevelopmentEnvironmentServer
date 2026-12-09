@@ -6304,6 +6304,23 @@ const [, , target, output, limit] = process.argv;
     if (!context.routeWebSocket) throw new Error('this Playwright cannot close WebSockets (routeWebSocket, 1.48+)');
     await context.routeWebSocket(/.*/, (socket) => { result.blocked += 1; socket.close(); });
     const page = await context.newPage();
+    // What the page's own scripts said: uncaught errors with their stack, console errors and warnings (at most 50 each).
+    result.page_errors = [];
+    result.console = [];
+    page.on('pageerror', (error) => {
+      if (result.page_errors.length < 50) {
+        result.page_errors.push({ message: String(error && error.message || error).slice(0, 2000),
+                                  stack: String(error && error.stack || '').slice(0, 4000) });
+      }
+    });
+    page.on('console', (message) => {
+      const type = message.type();
+      if ((type === 'error' || type === 'warning') && result.console.length < 50) {
+        const where = message.location() || {};
+        result.console.push({ type, text: message.text().slice(0, 2000),
+                              location: where.url ? `${where.url}:${where.lineNumber || 0}:${where.columnNumber || 0}`.slice(0, 500) : null });
+      }
+    });
     const response = await page.goto(wanted.href, { waitUntil: 'load', timeout: 60000 });
     result.status = response ? response.status() : null;
     result.url = page.url();
@@ -6417,6 +6434,14 @@ def snapshot_worker(identifier):
                                                      'error', 'blocked')}
         if isinstance(snapshot.get('error'), str):
             snapshot['error'] = redact(snapshot['error'])
+        # The page's own errors (uncaught, with their stack) and console errors/warnings: bounded and redacted here too.
+        snapshot['page_errors'] = [{'message': redact(str(item.get('message') or ''))[:2000],
+                                    'stack': redact(str(item.get('stack') or ''))[:4000]}
+                                   for item in (result.get('page_errors') or [])[:50] if isinstance(item, dict)]
+        snapshot['console'] = [{'type': item.get('type') if item.get('type') in ('error', 'warning') else 'error',
+                                'text': redact(str(item.get('text') or ''))[:2000],
+                                'location': redact(str(item['location']))[:500] if item.get('location') else None}
+                               for item in (result.get('console') or [])[:50] if isinstance(item, dict)]
         update_run(identifier, ('running',), status='error' if result.get('error') else 'done', step=None, finished_at=now(),
                    artifacts=artifacts, snapshot=snapshot, error=snapshot.get('error'), executed=not result.get('error'),
                    worker=None)

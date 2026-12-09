@@ -2318,6 +2318,11 @@ class WebUiTest(Worker):
         status, headers, data = self.request("GET", "/testenv/runs/run-0123456789ab/artifacts/001-trace.zip")
         self.assertEqual((status, data), (200, "zip"))
         self.assertEqual(headers["Content-Security-Policy"], "default-src 'none'; sandbox")
+        # An artifact past the record's first RECORD_ARTIFACTS (artifacts.json keeps every one) is served too.
+        (directory / "artifacts/250-error-context.md").write_text("# context")
+        status, _, data = self.request("GET", "/testenv/runs/run-0123456789ab/artifacts/250-error-context.md")
+        self.assertEqual((status, data), (200, "# context"), "not only the artifacts run.json lists")
+        self.assertEqual(self.request("GET", "/testenv/runs/run-0123456789ab/artifacts/251-gone.md")[0], 404)
         watcher, _ = self.user_with("watcher", testenv="view")
         status, _, body = self.request("GET", "/testenv/runs/run-0123456789ab", login=watcher)
         self.assertEqual(status, 200)

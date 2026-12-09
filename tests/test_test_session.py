@@ -1000,7 +1000,11 @@ class WorkerTest(Base):
             left = "/elsewhere" in command
             (work / "snapshot.json").write_text(json.dumps(
                 {"requested": "/", "url": "https://alpha.test.local/", "status": 200, "title": "Fixture", "aria": "- heading",
-                 "dom": "<!doctype html>", **({"error": "the page went to http://169.254.169.254, not the site"} if left else {})}))
+                 "dom": "<!doctype html>", **({"error": "the page went to http://169.254.169.254, not the site"} if left else {}),
+                 "page_errors": [{"message": "Cannot read properties of undefined (reading 'active')",
+                                  "stack": "TypeError: x\n    at menu.js:10:5"}] * 60,
+                 "console": [{"type": "error", "text": "GET https://alpha.test.local/api?token=abc failed", "location": "https://alpha.test.local/menu.js:10:5"},
+                             {"type": "log", "text": "x", "location": None}, "junk"]}))
             (work / "screenshot.png").write_bytes(b"png")
             return 0
         with patch.object(self.ts, "make", fake_make):
@@ -1009,6 +1013,12 @@ class WorkerTest(Base):
                                         kind="snapshot")
         self.assertEqual((done["status"], done["snapshot"]["title"], done["artifacts"][0]["name"]), ("done", "Fixture", "screenshot.png"))
         self.assertEqual((left["status"], left.get("artifacts")), ("error", []))
+        errors = done["snapshot"]["page_errors"]
+        self.assertEqual((len(errors), errors[0]["stack"]), (50, "TypeError: x\n    at menu.js:10:5"), "bounded, with its stack")
+        console = done["snapshot"]["console"]
+        self.assertEqual([item["type"] for item in console], ["error", "error"], "a junk entry is dropped, an odd type is error")
+        self.assertNotIn("abc", console[0]["text"], "redacted")
+        self.assertEqual(console[0]["location"], "https://alpha.test.local/menu.js:10:5")
 
     def test_a_create_that_fails_is_torn_down_and_can_be_replaced(self):
         made = self.ts.create(self.options())[0]

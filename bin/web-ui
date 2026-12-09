@@ -7752,7 +7752,9 @@ TESTENV_ROUTES = (
                                                      'destroying.',
      (202, 400, 404, 500, 503)),
     ('POST', '/test-sessions/{session}/snapshot', 'manage', 'A page of the session as an agent needs it: {path, role?: '
-                                                            '"guest"} → its ARIA snapshot, trimmed DOM and a screenshot artifact. '
+                                                            '"guest"} → its ARIA snapshot, trimmed DOM, a screenshot artifact and what its scripts said '
+                                                            '(page_errors: uncaught errors with their stack; console: errors and '
+                                                            'warnings with their location; at most 50 each, redacted). '
                                                             'path is a path of the site (one leading /); the page may load '
                                                             'nothing of another origin.', (200, 400, 404, 409, 413, 500, 503)),
     ('POST', '/snapshots', 'manage', 'The same of a real site: {project, environment: "stage"|"live", path, role?} '
@@ -9000,12 +9002,11 @@ def handler(accounts):
                 self.api_logged(kind, name, 403)
                 return self.json_reply(403, {'error': 'the shop logs of a run need the permission "manage" of Test environments',
                                              'status': 403})
-            listed = next((item for item in (shown.get('artifacts') or []) if item.get('name') == artifact), None)
-            if listed is None:
-                code = code if code != 200 else 404
+            if code != 200:  # no such run (404) or the helper failed: its answer
                 self.api_logged(kind, name, code)
-                return self.json_reply(code, data if code != 404 or 'error' in data else
-                                       {'error': f'run {run} has no artifact {artifact}', 'status': 404})
+                return self.json_reply(code, data)
+            # Whether the run has it is bin/test-session artifact's to say (404): the record lists only the first
+            # RECORD_ARTIFACTS of a run's artifacts (artifacts.json has every one), so the listing is no test of it.
             argv = ['sudo', '-n', str(LIBRARY / 'bin/test-session'), 'artifact', f'--id={run}', f'--name={artifact}']
             return self.api_stream(kind, name, argv, artifact)
 

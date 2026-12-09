@@ -2258,7 +2258,8 @@ cannot run there: `env/test.env` has no database password before `make test-init
 **A snapshot** (synchronous, up to `TEST_SNAPSHOT_TIMEOUT`, 240 s): one GET navigation to `path` (one leading `/`, never
 `//`) in a fresh browser context confined as above; then the page's ARIA snapshot, its DOM without scripts, styles,
 comments, `style`/`on…` attributes and SVG contents (at most 200 000 characters, `dom_truncated`), a full-page screenshot
-artifact and `blocked` (how many requests were refused). Only `role: "guest"`. A stage/live snapshot runs the Playwright
+artifact, `blocked` (how many requests were refused), `page_errors` (the page's uncaught errors with their stack) and
+`console` (its console errors and warnings with their location), at most 50 each and redacted. Only `role: "guest"`. A stage/live snapshot runs the Playwright
 image directly (nothing is cloned or installed; `503 gate_unknown` when this host has no Playwright image yet).
 
 **The timer** `setup-server-test-sessions.timer` (every minute, `bin/test-session reconcile` as root → setup, bounded as
