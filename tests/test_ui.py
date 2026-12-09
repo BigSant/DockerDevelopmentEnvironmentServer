@@ -2734,7 +2734,7 @@ class WebUiTest(Worker):
         # Scoped token can mutate alpha_shop's session...
         code, _, answer = self.api_call("/api/v1/test-sessions/ts-0123456789ab", scoped_token, method="DELETE")
         self.assertEqual(code, 202, answer)
-        self.assertIn("destroy actor=token:alpha-agent id=ts-0123456789ab", self.log.read_text())
+        self.assertIn("destroy id=ts-0123456789ab status=200 actor=token:alpha-agent", self.log.read_text())
         # ...but gets 403 project_scope when mutating beta_docker's session!
         code, _, refused = self.api_call("/api/v1/test-sessions/ts-bbbbbbbbbbbb", scoped_token, method="DELETE")
         self.assertEqual(code, 403, refused)

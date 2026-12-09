@@ -8159,16 +8159,16 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
                                      timeout=TESTENV_TIMEOUT + (int(wait) if wait else 0)), None)
     if route == '/runs/{run}/cancel':
         status, data = test_session_helper(['cancel', ('--id', run), ('--by', caller)])
-        return status, data, f'cancel actor={caller} id={run} result={data["run"].get("status", "-") if isinstance(data.get("run"), dict) else "-"} status={status}'
+        return status, data, f'cancel id={run} result={data["run"].get("status", "-") if isinstance(data.get("run"), dict) else "-"} status={status} actor={caller}'
     if route == '/test-sessions/{session}' and method == 'DELETE':
         status, data = test_session_helper(['destroy', ('--id', session), ('--by', caller)])
-        return (202 if status == 200 else status), data, f'destroy actor={caller} id={session} status={status}'
+        return (202 if status == 200 else status), data, f'destroy id={session} status={status} actor={caller}'
     if route == '/test-sessions/{session}/reset-db':
         status, data = test_session_helper(['reset-db', ('--id', session), ('--by', caller)])
-        return (202 if status == 200 else status), data, f'reset-db actor={caller} id={session} status={status}'
+        return (202 if status == 200 else status), data, f'reset-db id={session} status={status} actor={caller}'
     if route == '/test-sessions/{session}/resume':
         status, data = test_session_helper(['resume', ('--id', session), ('--by', caller)])
-        return status, data, f'resume actor={caller} id={session} status={status}'
+        return status, data, f'resume id={session} status={status} actor={caller}'
     if not isinstance(body, dict):
         return 400, {'error': 'the body must be a JSON object (Content-Type: application/json)', 'status': 400}, None
     if route == '/test-sessions':
@@ -8194,7 +8194,7 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
         made = data['session'].get('id') if isinstance(data.get('session'), dict) else None
         # 202: made now; 200 with "created": false: the session this client_run_id made already.
         return (202 if status == 200 and data.get('created', True) else status), data, \
-            f'create actor={caller} project={body.get("project")} db={body.get("db")} id={made or "-"} status={status}'
+            f'create project={body.get("project")} db={body.get("db")} id={made or "-"} status={status} actor={caller}'
     if route == '/media-sets/refresh':
         project, dataset = body.get('project'), body.get('set', 'dev')
         if not isinstance(project, str) or not NAME.fullmatch(project):
@@ -8204,21 +8204,22 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
         status, data = test_session_helper(['media-refresh', ('--project', project), ('--name', dataset), ('--by', caller),
                                             '--manage'])
         return (202 if status == 200 else status), data, \
-            f'media-refresh actor={caller} project={project} set={dataset} started={data.get("started", "-")} status={status}'
+            f'media-refresh project={project} set={dataset} started={data.get("started", "-")} status={status} actor={caller}'
     if route == '/test-sessions/{session}/extend':
         minutes = body.get('minutes', 120)
         if not isinstance(minutes, int) or isinstance(minutes, bool):
             return 400, {'error': 'minutes: an integer', 'status': 400}, None
         status, data = test_session_helper(['extend', ('--id', session), ('--minutes', str(minutes)), ('--by', caller)])
-        return status, data, f'extend actor={caller} id={session} minutes={minutes} status={status}'
+        return status, data, f'extend id={session} minutes={minutes} status={status} actor={caller}'
     if route == '/runs/cancel':
         for key in ('project', 'client_run_id'):
             if not isinstance(body.get(key), str) or not 0 < len(body[key]) <= 200 or '\0' in body[key]:
                 return 400, {'error': f'{key}: a string', 'status': 400}, None
         status, data = test_session_helper(['cancel-key', ('--project', body['project']),
                                             ('--client-run-id', body['client_run_id']), ('--by', caller)])
-        return status, data, (f'cancel-key actor={caller} project={body["project"]} client_run_id={body["client_run_id"]} '
-                              f'run={data["run"].get("id", "-") if isinstance(data.get("run"), dict) else "-"} status={status}')
+        return status, data, (f'cancel-key project={body["project"]} client_run_id={body["client_run_id"]} '
+                              f'run={data["run"].get("id", "-") if isinstance(data.get("run"), dict) else "-"} '
+                              f'status={status} actor={caller}')
     if route in ('/runs', '/snapshots', '/test-sessions/{session}/snapshot'):
         request = dict(body)
         if route == '/test-sessions/{session}/snapshot':
@@ -8232,9 +8233,9 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
         status, data = test_session_helper([command, ('--by', caller), '--manage'], request,
                                            TESTENV_TIMEOUT if command == 'run' else TESTENV_SNAPSHOT_TIMEOUT)
         shown = data['run'] if isinstance(data.get('run'), dict) else {}  # a refusal names a run as a string
-        audit = (f'{command} actor={caller} project={shown.get("project") or request.get("project")} target={request.get("target")} '
+        audit = (f'{command} project={shown.get("project") or request.get("project")} target={request.get("target")} '
                  f'id={shown.get("id", "-")} session={shown.get("session", "-")} patch_sha256={shown.get("patch_sha256", "-")} '
-                 f'client_run_id={shown.get("client_run_id", "-")} new={data.get("created", "-")} status={status}')
+                 f'client_run_id={shown.get("client_run_id", "-")} new={data.get("created", "-")} status={status} actor={caller}')
         if status == 200 and command == 'run':
             status = 202 if data.get('created') else 200
         return status, data, audit
@@ -9742,8 +9743,8 @@ def handler(accounts):
             if any(not NAME.fullmatch(item) for item in raw_projects):
                 raise Invalid('Projects: valid project names separated by spaces or commas.')
             what = (f'token {token}: {"created" if new else "saved"} groups={",".join(sorted(groups)) or "-"} '
-                    f'projects={",".join(sorted(set(raw_projects))) or "*"} '
-                    f'disabled={"yes" if disabled else "no"}')
+                    f'disabled={"yes" if disabled else "no"}'
+                    + (f' projects={",".join(sorted(set(raw_projects)))}' if raw_projects else ''))
             text = self.change(name, what, lambda: accounts.save_token(token, new, groups, disabled, raw_projects))
             if text:
                 return self.reply(200, page.token_shown(token, text, accounts.snapshot()))
