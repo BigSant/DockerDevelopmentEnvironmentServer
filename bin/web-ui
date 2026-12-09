@@ -1701,6 +1701,9 @@ def plan_testenv_run(form, status):
     tests_ref = git_ref(form, 'tests_ref', 'Test framework ref (tests_ref)')
     if tests_ref:
         body['tests_ref'] = tests_ref
+    specs_ref = git_ref(form, 'specs_ref', 'Project specs ref (specs_ref)')
+    if specs_ref:
+        body['specs_ref'] = specs_ref
     env_ref = git_ref(form, 'env_ref', 'Environment ref (env_ref)')
     if env_ref:
         if target == 'test':
@@ -1712,7 +1715,7 @@ def plan_testenv_run(form, status):
             raise Invalid('Patch: a session\'s run only (target test).')
         body['patch'] = patch if patch.endswith('\n') else patch + '\n'
     if target != 'test':
-        for key in ('projects', 'report', 'tests_ref'):
+        for key in ('projects', 'report', 'tests_ref', 'specs_ref'):
             if key in body:
                 raise Invalid(f'{key}: a session\'s run only (target test).')
     for key, label in (('rerun_failed', 'Rerun the failed tests of'), ('rerun_not_run', 'Run the tests that did not run of')):
@@ -5995,7 +5998,7 @@ class Page:
         if run.get('test_kind') and run['test_kind'] != 'e2e':
             shown.append(f'kind: <code>{e(run["test_kind"])}</code>')
         for key, label in (('grep', 'grep'), ('grep_invert', 'skip'), ('files', 'files'), ('projects', 'projects'),
-                           ('shard', 'shard'), ('tests_ref', 'tests_ref'), ('rerun_failed', 'rerun of'),
+                           ('shard', 'shard'), ('tests_ref', 'tests_ref'), ('specs_ref', 'specs_ref'), ('rerun_failed', 'rerun of'),
                            ('rerun_not_run', 'not run of')):
             given = run.get(key)
             if given:
@@ -6385,6 +6388,7 @@ class Page:
                            '<label><span>Unified report</span><select name="report"><option value="">add (default)</option>'
                            '<option value="add">add</option><option value="new">new – start it again</option></select></label>' +
                            self.text_field('tests_ref', 'Test framework ref (tests_ref, optional)', 'a branch, tag or commit') +
+                           self.text_field('specs_ref', 'Project specs ref (specs_ref, optional)', 'a branch, tag or commit') +
                            '</div></details>'
                            '<details class="more"><summary>A check kind\'s selection (kind other than e2e)</summary>'
                            '<div class="inner">' +
@@ -7928,7 +7932,8 @@ TESTENV_ROUTES = (
                                 'the session\'s one unified report; new), rerun_failed? (a run id of the session: its failed, '
                                 'timed-out and interrupted tests), rerun_not_run? (a run id of the session that stopped – '
                                 'timed out, cancelled –: the tests it never started), tests_ref? (a test-framework branch, tag or commit: its '
-                                'spec directories as data), workers? also "auto" (the default without '
+                                'spec directories as data), specs_ref? (an environment repo branch, tag or commit: its tests/playwright and '
+                                'config/playwright as data), workers? also "auto" (the default without '
                                 'AUTOTEST_WORKERS_DEFAULT)} → 202 {run, created}: a session\'s run while another runs '
                                 'there waits in its queue (status queued, position) and starts in order. 200 with the '
                                 'existing run for a client_run_id given again; 409 reason cancelled when that '
@@ -8095,7 +8100,7 @@ def testenv_intent(method, route, places, body):
     """The audit line of a change before it is made (what is asked; never a patch or a storage state)."""
     body = body if isinstance(body, dict) else {}
     keys = ('project', 'db', 'set', 'env_ref', 'shop_ref', 'target', 'environment', 'session', 'client_run_id', 'path',
-            'minutes', 'kind', 'shard', 'rerun_failed', 'rerun_not_run', 'tests_ref', 'report', 'tag', 'ref', 'branch')
+            'minutes', 'kind', 'shard', 'rerun_failed', 'rerun_not_run', 'tests_ref', 'specs_ref', 'report', 'tag', 'ref', 'branch')
     # A page path without its query string (it may carry a token); nothing else free-form is logged.
     shown = ' '.join(f'{key}={(str(body[key]).split("?")[0] if key == "path" else str(body[key]))[:100]}' for key in keys
                      if isinstance(body.get(key), (str, int)) and not isinstance(body.get(key), bool))
@@ -8693,7 +8698,10 @@ TESTENV_SCHEMAS = {
                                                       'or a cancel); rerun_not_run runs them'},
         'tests_ref': {'type': 'string', 'description': 'the test-framework ref its spec directories came from; tests_commit '
                                                        'is then that commit'},
-        'specs_commit': {'type': 'string', 'description': 'where the project\'s own specs came from (its session\'s tests_commit)'},
+        'specs_ref': {'type': 'string', 'description': 'the environment repo ref its project specs came from; specs_commit '
+                                                       'is then that commit'},
+        'specs_source': {'type': 'string', 'description': 'how specs_ref was resolved'},
+        'specs_commit': {'type': 'string', 'description': 'where the project\'s own specs came from (its session\'s tests_commit or specs_ref)'},
         'memory_available_min_mb': {'type': ['integer', 'null'], 'description': 'the lowest MemAvailable of its host while it ran'},
         'autotest_retried': {'type': 'boolean', 'description': 'make e2e was refused (containers changed since make '
                                                                'autotest-prepare): prepared once more and run again'},
@@ -8750,7 +8758,8 @@ TESTENV_SCHEMAS = {
         'rerun_not_run': {'type': 'string', 'pattern': '^run-[0-9a-f]{12}$',
                           'description': 'a run of the session that stopped (timed_out, cancelled): the tests it never '
                                          'started (not_run), as rerun_failed runs the failed ones; not with rerun_failed'},
-        'tests_ref': {'type': 'string', 'description': 'a test-framework branch, tag or commit'}}},
+        'tests_ref': {'type': 'string', 'description': 'a test-framework branch, tag or commit'},
+        'specs_ref': {'type': 'string', 'description': 'an environment repo branch, tag or commit (overlays tests/playwright and config/playwright)'}}},
     'SessionRequest': {'type': 'object', 'required': ['project'], 'properties': {
         'project': {'type': 'string'},
         'db': {'type': 'string', 'description': 'dataset:<name> or backup:<env>; default the project\'s TEST_DB_DEFAULT'},

@@ -3868,6 +3868,33 @@ class AutotestRunsTest(Base):
         # R12a: shard refused on non-e2e check kind.
         self.refused(400, self.post, session, kind="phpstan", shard="1/2")
 
+    def test_specs_ref_fetches_updated_project_specs_and_opcache_sizing(self):
+        # PHP_OPCACHE_MEMORY=256m written for >= 1024m PHP with cache on (leaves 768m for FPM instead of 512m).
+        content = self.root / "content"
+        self.config("")
+        self.assertNotIn("PHP_OPCACHE_MEMORY=", self.ts.session_env(self.ts.host_settings("local"), content))
+        self.config("TEST_PHP_MEMORY_MB=1024\n")
+        self.assertIn("PHP_OPCACHE_MEMORY=256m\n", self.ts.session_env(self.ts.host_settings("local"), content))
+        self.config("TEST_PHP_MEMORY_MB=1024\nTEST_CACHE_MODE=off\n")
+        self.assertNotIn("PHP_OPCACHE_MEMORY=", self.ts.session_env(self.ts.host_settings("local"), content))
+        # specs_ref fetches a newer branch/commit of the env repo and overlays tests/playwright on a live session.
+        self.config("")
+        session = self.ready()
+        before_commit = session["tests_commit"]
+        new_commit = self.push_branch("specs-update", {
+            "app/tests/playwright/specs/fresh.spec.ts": "export const marker = 'from-specs-ref';\n",
+        })
+        self.assertNotEqual(new_commit, before_commit)
+        run = self.run_one(session, specs_ref="specs-update", workers=1)
+        self.assertEqual(run["specs_ref"], "specs-update")
+        self.assertEqual(run["specs_commit"], new_commit)
+        copied = self.ts.session_dir(session["project"]) / "content/tests/specs/fresh.spec.ts"
+        self.assertTrue(copied.is_file())
+        self.assertIn("from-specs-ref", copied.read_text())
+        # Invalid specs_ref or non-e2e kind refused.
+        self.refused(400, self.post, session, specs_ref="bad ref!!")
+        self.refused(400, self.post, session, kind="phpstan", specs_ref="specs-update")
+
     def test_a_long_poll_answers_when_the_run_is_final(self):
         session = self.ready()
         run = self.post(session)
