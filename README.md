@@ -1865,7 +1865,10 @@ trusted:
   e2e-install` runs `npm ci --ignore-scripts` in a one-off, bounded Playwright container into `.generated/e2e/`, which
   every run mounts read-only over the specs' `node_modules`.
 - *The shared test framework* (`app/tests/test-framework`, a submodule; setup's `test-framework-v1` runs e2e only
-  through it) is always the trusted commit's: the commit its gitlink names, never a caller's `env_ref`, written as
+  through it) is the commit the build root's checkout of it is at – what the project's own deploy pipeline pulled
+  there (`git submodule update --init --remote tests/test-framework`), so a session tests the framework the project
+  updated without a re-pin commit; the commit the trusted commit's gitlink names when the build root has no checkout of
+  it; never a caller's `env_ref`'s. The session records `framework_commit` and `framework_pinned`. It is written as
   regular files to the data directory `content/framework` (empty for a project without one) and handed to setup as
   `E2E_FRAMEWORK_DIRECTORY`, which mounts it read-only at `/e2e/framework`; it is written before `make build`, which
   already reads its stub sets and seeds. setup refuses a session without that
