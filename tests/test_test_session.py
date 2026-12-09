@@ -4033,6 +4033,25 @@ class ResetDbTest(Base):
 class ShopLogsTest(Base):
     """GET /test-sessions/{id}/shop-logs: the shop copy's var/logs and the php-fpm container's output of a ready session."""
 
+    def test_root_passes_since_level_and_lines_on_to_the_account(self):
+        options = self.ts.parser(internal=True).parse_args(
+            ["session-shop-logs", "--id=ts-1", "--since=2026-01-01T00:00:00Z", "--level=all", "--lines=7", "--manage"])
+        given = self.ts.normalized(options)
+        for wanted in ("--since=2026-01-01T00:00:00Z", "--level=all", "--lines=7"):
+            self.assertIn(wanted, given, "the account's part gets what the caller asked, not the defaults")
+
+    def test_container_access_lines_are_not_kept_with_an_error_before_them(self):
+        text = ("2026-01-01T10:00:06.1Z [01-Jan-2026 12:00:06] WARNING: [pool www] server reached pm.max_children\n"
+                "2026-01-01T10:00:07.1Z 192.0.2.8 -  01/Jan/2026:12:00:07 +0200 \"POST /admin/login 302\"\n"
+                "2026-01-01T10:00:08.1Z PHP Fatal error:  Uncaught TypeError: x in /a.php:3\n"
+                "2026-01-01T10:00:08.2Z Stack trace:\n2026-01-01T10:00:08.3Z #0 /a.php(9): f()\n"
+                "2026-01-01T10:00:08.4Z   thrown in /a.php on line 3\n"
+                "2026-01-01T10:00:09.1Z 192.0.2.8 -  01/Jan/2026:12:00:09 +0200 \"GET /x 500\"\n")
+        shown = self.ts.shop_log_file("docker:x", text, False, None, None, "error", 50, docker=True)["lines"]
+        self.assertEqual(len(shown), 5, shown)
+        self.assertFalse([line for line in shown if "192.0.2.8" in line], "an access line is an entry of its own")
+        self.assertIn("thrown in", shown[-1], "the stack trace stays with its error")
+
     def setUp(self):
         super().setUp()
         self.fakebin = self.root / "fakebin"

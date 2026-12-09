@@ -2894,6 +2894,8 @@ LOG_MONTHS = {name: number for number, name in enumerate(
 # A container line that begins an entry although it has no timestamp of its own (docker's prefix is on every line).
 ENTRY_START = re.compile(r'(?:\[|PHP (?:Fatal error|Parse error|Warning|Notice|Deprecated|Catchable fatal error)|'
                          r'(?:NOTICE|WARNING|ERROR|ALERT|DEBUG): |(?:Fatal error|Parse error|Warning|Notice|Deprecated): )')
+# A container line that continues the entry before it (a PHP stack trace).
+CONTINUATION = re.compile(r'(?:\s|#\d|Stack trace:|PHP Stack trace:|PHP\s+\d+\.|thrown in |Next |\}|\)|$)')
 # level=error: Monolog's ERROR/CRITICAL/ALERT/EMERGENCY (channel.LEVEL:), PHP's fatal, parse and uncaught errors, php-fpm's
 # pool warnings and errors and a child that exited.
 ERROR_ENTRY = re.compile(r'\b[\w-]+\.(?:ERROR|CRITICAL|ALERT|EMERGENCY):|^\*ERROR\*|\b(?:Fatal error|Parse error|Catchable fatal error)\b|'
@@ -2957,7 +2959,11 @@ def log_stamp(line, docker):
     own = PS16_STAMP.search(body[:60]) if body.startswith('*') else None
     if own:
         return log_moment(own.groups(), None), body, True, True
-    return moment, body, bool(docker and moment is not None and ENTRY_START.match(body)), False
+    # In a container's output every line has docker's stamp; one that is no continuation (a stack trace's indented or
+    # '#N' lines, PHP's 'Stack trace:' / 'thrown in') begins an entry of its own, so php-fpm's access lines are never
+    # kept as the rest of an error before them.
+    begins = bool(docker and moment is not None and (ENTRY_START.match(body) or not CONTINUATION.match(body)))
+    return moment, body, begins, False
 
 
 def zone_shift(lines, modified):
@@ -7056,7 +7062,7 @@ def normalized(options):
     given = [options.command]
     for key in ('project', 'db', 'env_ref', 'shop_ref', 'id', 'session', 'name', 'client_run_id', 'ttl', 'minutes', 'by',
                 'offset', 'limit', 'at', 'status', 'test_id', 'artifacts_offset', 'artifacts_limit', 'wait', 'format',
-                'timing_sort', 'timing_offset'):
+                'timing_sort', 'timing_offset', 'since', 'level', 'lines'):
         value = getattr(options, key)
         if value is not None:
             given.append(f'--{key.replace("_", "-")}={value}')
