@@ -3802,6 +3802,11 @@ class AutotestRunsTest(Base):
         e2e_args = [args for target, args in self.made if target == "e2e"][-1]
         self.assertIn("cpus=4", e2e_args)
         self.assertIn("memory=2048m", e2e_args)
+        # 1536m PHP with CACHE_MODE=on estimates (1536 - 512) // 96 = 10 pm.max_children (up to 5 workers).
+        self.config("TEST_PHP_MEMORY_MB=1536\nTEST_PHP_CPUS=2\n")
+        prof = self.ts.session_php_profile({"host": "local", "php_memory_mb": 1536, "php_cpus": 2.0, "cache_mode": "on"},
+                                           self.ts.host_settings("local"))
+        self.assertEqual((prof["estimated_max_children"], prof["max_workers_by_pm"], prof["max_workers_by_cpu"]), (10, 5, 4))
 
     def test_test_tmpfs_reaches_env_test_env_and_the_memory_gate_counts_its_caps(self):
         content = self.root / "content"
