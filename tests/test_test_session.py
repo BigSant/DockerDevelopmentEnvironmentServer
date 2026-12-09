@@ -304,7 +304,7 @@ class TrustTest(Base):
         git(self.project, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q")
         return pinned, newer
 
-    def test_the_test_framework_is_the_trusted_commits_gitlink_in_its_own_data_directory(self):
+    def test_the_test_framework_is_the_build_roots_checkout_never_the_callers_gitlink(self):
         pinned, newer = self.framework_submodule()
         # A branch moves the gitlink to the newer framework commit and adds a file: only its specs count.
         git(self.work, "checkout", "-q", "-B", "evil", "master")
@@ -319,7 +319,8 @@ class TrustTest(Base):
         self.assertEqual(session["status"], "ready", session)
         content = self.ts.SESSIONS / "alpha/content"
         self.assertEqual((content / "framework/runner/contract.json").read_text(), '{"contract": "tf-runner/1"}\n',
-                         "the commit the trusted commit's gitlink pins, not the branch's")
+                         "the build root's checkout (at the pin here), not the branch's gitlink")
+        self.assertEqual((session["framework_commit"], session["framework_pinned"]), (pinned, pinned))
         self.assertTrue((content / "tests/branch.spec.ts").is_file())
         self.assertFalse((content / "framework/.git").exists(), "files only")
         app = self.ts.SESSIONS / "alpha/repo/app"
@@ -327,13 +328,27 @@ class TrustTest(Base):
             self.assertIn(f"E2E_FRAMEWORK_DIRECTORY={content}/framework\n", (app / f"env/{name}").read_text())
         self.assertEqual(calls[0][3], ["framework/runner/contract.json"],
                          "the trusted framework is there for make build (setup reads its stub sets), nothing of the caller's")
-        # An external (stage/live) run's tree has it too.
-        data = {"id": "run-00000000000f", "project": "alpha", "env_commit": git(self.project, "rev-parse", "origin/master")}
+        # The project's deploy pipeline pulls the framework's master into the build root (git submodule update
+        # --remote): the next session and an external run take that commit, though the project still pins the old one.
+        git(self.project, "-c", "protocol.file.allow=always", "submodule", "update", "--remote", "-q", "app/tests/test-framework")
+        repo = self.ts.SESSIONS / "alpha/repo"
+        clone = repo if (repo / ".git").exists() else repo / "app"
+        trusted = git(self.project, "rev-parse", "origin/master")
+        found = self.ts.framework_code(self.project, clone, self.ts.submodule_dirs(clone), trusted, content, os.devnull)
+        self.assertEqual(found, {"commit": newer, "pinned": pinned})
+        self.assertEqual((content / "framework/runner/contract.json").read_text(), '{"contract": "newer"}\n')
+        data = {"id": "run-00000000000f", "project": "alpha", "env_commit": trusted}
         self.ts.write_json(self.ts.run_dir(data["id"]) / "run.json", data)
         app = self.ts.external_app(data, self.ts.run_dir(data["id"]) / "log")
         external = self.ts.EXTERNAL / "alpha/content"
-        self.assertEqual((external / "framework/runner/contract.json").read_text(), '{"contract": "tf-runner/1"}\n')
+        self.assertEqual((external / "framework/runner/contract.json").read_text(), '{"contract": "newer"}\n')
         self.assertIn(f"E2E_FRAMEWORK_DIRECTORY={external}/framework\n", (app / "env/local.env").read_text())
+        # Without a checkout of it in the build root: the pin.
+        shutil.rmtree(self.project / "app/tests/test-framework")
+        (self.project / "app/tests/test-framework").mkdir()
+        found = self.ts.framework_code(self.project, clone, self.ts.submodule_dirs(clone), trusted, content, os.devnull)
+        self.assertEqual(found, {"commit": pinned, "pinned": pinned})
+        self.assertEqual((content / "framework/runner/contract.json").read_text(), '{"contract": "tf-runner/1"}\n')
 
     def test_a_project_without_the_framework_gets_an_empty_framework_directory(self):
         session, _ = self.ready_session()

@@ -2408,7 +2408,7 @@ def public_session(data):
                                             'client_run_id', 'memory_mb', 'playwright_memory_mb', 'php_memory_mb', 'php_cpus',
                                             'cache_mode', 'tmpfs', 'host_problem',
                                             'egress', 'egress_source', 'fetch_note', 'media', 'setup', 'setup_rebuilt',
-                                            'framework', 'diagnostics', 'cleanup', 'ttl_minutes', 'auto_extensions', 'db_resets',
+                                            'framework', 'framework_commit', 'framework_pinned', 'diagnostics', 'cleanup', 'ttl_minutes', 'auto_extensions', 'db_resets',
                                             'db_reset_step', 'db_reset_by', 'db_reset_error', 'poisoned_by', 'poisoned_reason',
                                             'wait_for_memory', 'pending_memory_reason', 'needed_mb', 'audit')}
     shown['actor'] = data.get('actor') or data.get('created_by')
@@ -2806,11 +2806,31 @@ def shop_code(root, clone_dir, shop_ref, content, log, git_dirs, trusted):
 
 
 def framework_code(root, clone_dir, git_dirs, commit, content, log):
-    """content/framework: the shared test framework (app/tests/test-framework) of the trusted commit, at the commit its
-    gitlink names (the submodule the clone checked out), as regular files only. setup (test-framework-v1) mounts it
-    read-only at /e2e/framework and refuses a session without it. A project without the framework gets an empty
-    directory. What was left out ({reason: count})."""
-    return export_tree(clone_dir, git_dirs, commit, in_repo(root, FRAMEWORK), content / 'framework', log)
+    """content/framework: the shared test framework (app/tests/test-framework), as regular files only, at the commit the
+    build root's checkout of it is at: what the project's own deploy pipeline pulled there (git submodule update
+    --remote), so a session tests the framework the project updated without a re-pin commit; the commit the trusted
+    commit's gitlink names when the build root has no checkout of it. Never a caller's env_ref's. setup
+    (test-framework-v1) mounts it read-only at /e2e/framework and refuses a session without it. A project without the
+    framework gets an empty directory. {commit, pinned} ({} without the framework)."""
+    relative = in_repo(root, FRAMEWORK)
+    nested = git_dirs.get(relative)
+    pinned = None
+    if nested:
+        entry = git(clone_dir, 'ls-tree', '-z', commit, '--', relative, raw='bytes') or b''
+        match = re.match(rb'160000 commit ([0-9a-f]{40})\t', entry)
+        pinned = match[1].decode() if match else None
+    checkout = env_repo(root) / relative
+    head = git(checkout, 'rev-parse', '--verify', '-q', 'HEAD^{commit}', check=False) \
+        if nested and (checkout / '.git').exists() else None
+    if COMMIT.fullmatch(head or ''):
+        ensure_commit(clone_dir, nested, head, log)
+        if peel(clone_dir, head, nested):
+            export_tree(clone_dir / relative, {}, head, '', content / 'framework', log)
+            say(log, f'{relative}: {head[:12]}, the build root\'s checkout (the project pins {(pinned or "nothing")[:12]})')
+            return {'commit': head, 'pinned': pinned}
+        say(log, f'{relative}: the build root\'s {head[:12]} could not be read; the commit the project pins is used')
+    export_tree(clone_dir, git_dirs, commit, relative, content / 'framework', log)
+    return {'commit': pinned, 'pinned': pinned} if pinned else {}
 
 
 def default_shop_ref(root, data):
@@ -2906,8 +2926,9 @@ def create_worker(identifier):
             real_directory_below(content, part)
         # The framework is the trusted commit's (never a caller's env_ref), so it is there before the build: setup reads
         # its stub sets and seeds against tests/project.json from make build on.
-        framework_code(root, clone_dir, git_dirs, data['env_commit'], content, log)
-        advance('env', framework=has_framework(content), base_name=name, compose_project=f'{session_name(data)}-test', git_dirs=git_dirs,
+        framework = framework_code(root, clone_dir, git_dirs, data['env_commit'], content, log)
+        advance('env', framework=has_framework(content), framework_commit=framework.get('commit'),
+                framework_pinned=framework.get('pinned'), base_name=name, compose_project=f'{session_name(data)}-test', git_dirs=git_dirs,
                 clone=str(clone_dir.relative_to(directory)), spec_prefix=in_repo(root, 'app'))
         # The data directories as make sees them: here, or their copies on the remote test target.
         place = Path(remote_of(content)) if HOST.get('ssh') else content
