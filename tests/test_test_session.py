@@ -4078,6 +4078,8 @@ class ShopLogsTest(Base):
 
     def test_only_entries_at_or_after_since_stay_whole_with_their_stack_traces(self):
         (self.logs / "prod-20261209.log").write_text(self.TRACE)
+        # A real log was last written at its last entry: the shop clock (zone_shift) is then UTC, whenever this runs.
+        os.utime(self.logs / "prod-20261209.log", (self.ts.parse_since("2026-12-09T10:02:01Z"),) * 2)
         found = self.files(self.read("2026-12-09T10:00:00Z"))["var/logs/prod-20261209.log"]
         self.assertEqual(found["lines"], ["[2026-12-09 10:01:00] request.CRITICAL: Uncaught RuntimeException: boom "
                                           "{\"exception\":\"x\"} []", "Stack trace:", "#0 /var/www/html/index.php(10): run()",
@@ -4134,6 +4136,7 @@ class ShopLogsTest(Base):
         legacy.mkdir()
         (legacy / "20261209_exception.log").write_text("*WARNING*\t2026/12/09 - 10:00:00: a warning\n"
                                                       "*ERROR*\t2026/12/09 - 10:01:00: Table 'x' doesn't exist\n#0 trace\n")
+        os.utime(legacy / "20261209_exception.log", (self.ts.parse_since("2026-12-09T10:01:01Z"),) * 2)
         found = self.files(self.read("2026-12-09T10:00:30Z"))["log/20261209_exception.log"]["lines"]
         self.assertEqual(found, ["*ERROR*\t2026/12/09 - 10:01:00: Table 'x' doesn't exist", "#0 trace"])
 

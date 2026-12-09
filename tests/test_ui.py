@@ -2500,6 +2500,9 @@ class WebUiTest(Worker):
         (logs / "prod-20261209.log").write_text(
             "[2026-12-09 09:00:00] app.ERROR: old [] []\n[2026-12-09 10:01:00] app.CRITICAL: <b>boom</b> password=hunter2 [] []\n"
             "Stack trace:\n#0 {main}\n[2026-12-09 10:02:00] app.INFO: fine [] []\n")
+        # Last written at its last entry (as a real log): the shop clock is UTC whenever the test runs.
+        stamp = 1796810521  # 2026-12-09T10:02:01Z
+        os.utime(logs / "prod-20261209.log", (stamp, stamp))
         page = self.request("GET", "/testenv/sessions/ts-0123456789ab")[2]
         self.assertIn('href="/testenv/sessions/ts-0123456789ab/shop-logs"', page)
         status, _, body = self.request("GET", "/testenv/sessions/ts-0123456789ab/shop-logs?since=2026-12-09T10:00:00Z")
