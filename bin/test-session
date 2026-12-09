@@ -4891,23 +4891,24 @@ def session_php_profile(session, limits):
     opcache_mb = None
     process_mb = None
     explicit_children = None
-    with contextlib.suppress(Refusal, OSError):
-        app = session_app(session)
-        for rel in ('env/test.env', 'env/common.env'):
-            raw_cache = env_value(app / rel, 'CACHE_MODE')
-            if raw_cache and rel == 'env/test.env':
-                opcache_on = raw_cache.lower() != 'off'
-            raw_opcache = env_value(app / rel, 'PHP_OPCACHE')
-            if raw_opcache:
-                opcache_on = raw_opcache.lower() == 'on'
-            if opcache_mb is None:
-                opcache_mb = parse_php_memory_mb(env_value(app / rel, 'PHP_OPCACHE_MEMORY'))
-            if process_mb is None:
-                process_mb = parse_php_memory_mb(env_value(app / rel, 'PHP_FPM_PROCESS_MEMORY'))
-            if explicit_children is None:
-                raw_children = env_value(app / rel, 'PHP_FPM_MAX_CHILDREN') or env_value(app / rel, 'PHP_PM_MAX_CHILDREN')
-                if raw_children and raw_children.isdigit() and int(raw_children) > 0:
-                    explicit_children = int(raw_children)
+    if session.get('project'):
+        with contextlib.suppress(Refusal, OSError, KeyError):
+            app = session_app(session)
+            for rel in ('env/test.env', 'env/common.env'):
+                raw_cache = env_value(app / rel, 'CACHE_MODE')
+                if raw_cache and rel == 'env/test.env':
+                    opcache_on = raw_cache.lower() != 'off'
+                raw_opcache = env_value(app / rel, 'PHP_OPCACHE')
+                if raw_opcache:
+                    opcache_on = raw_opcache.lower() == 'on'
+                if opcache_mb is None:
+                    opcache_mb = parse_php_memory_mb(env_value(app / rel, 'PHP_OPCACHE_MEMORY'))
+                if process_mb is None:
+                    process_mb = parse_php_memory_mb(env_value(app / rel, 'PHP_FPM_PROCESS_MEMORY'))
+                if explicit_children is None:
+                    raw_children = env_value(app / rel, 'PHP_FPM_MAX_CHILDREN') or env_value(app / rel, 'PHP_PM_MAX_CHILDREN')
+                    if raw_children and raw_children.isdigit() and int(raw_children) > 0:
+                        explicit_children = int(raw_children)
     process_mb = process_mb or DEFAULT_PHP_FPM_PROCESS_MB
     if opcache_on:
         opcache_mb = opcache_mb or min(DEFAULT_PHP_OPCACHE_MB, php_memory_mb // 2)
