@@ -304,7 +304,7 @@ class TrustTest(Base):
         git(self.project, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q")
         return pinned, newer
 
-    def test_the_test_framework_is_its_own_branch_tip_not_the_pin_nor_the_callers_gitlink(self):
+    def test_the_test_framework_is_the_trusted_commits_gitlink_in_its_own_data_directory(self):
         pinned, newer = self.framework_submodule()
         # A branch moves the gitlink to the newer framework commit and adds a file: only its specs count.
         git(self.work, "checkout", "-q", "-B", "evil", "master")
@@ -315,20 +315,11 @@ class TrustTest(Base):
         git(self.work, "push", "-q", "-f", "origin", "evil")
         git(self.work, "checkout", "-q", "master")
         git(self.project, "fetch", "-q", "origin")
-        # The framework moves on after the project pinned it: a session takes its branch's tip (fetched with the build
-        # root, as the shop code), not the pin and never the caller's gitlink.
-        work = self.root / "work/tf"
-        (work / "runner/contract.json").write_text('{"contract": "latest"}\n')
-        git(work, "commit", "-q", "-am", "latest")
-        latest = git(work, "rev-parse", "HEAD")
-        git(work, "push", "-q", str(self.root / "origins/tf.git"), "main")
         session, calls = self.ready_session(env_ref="evil")
         self.assertEqual(session["status"], "ready", session)
         content = self.ts.SESSIONS / "alpha/content"
-        self.assertEqual((content / "framework/runner/contract.json").read_text(), '{"contract": "latest"}\n',
-                         "the framework's own branch tip, not the pin and not the branch's gitlink")
-        self.assertEqual((session["framework_commit"], session["framework_branch"], session["framework_pinned"]),
-                         (latest, "main", pinned), "the session says which framework it took and what the project pins")
+        self.assertEqual((content / "framework/runner/contract.json").read_text(), '{"contract": "tf-runner/1"}\n',
+                         "the commit the trusted commit's gitlink pins, not the branch's")
         self.assertTrue((content / "tests/branch.spec.ts").is_file())
         self.assertFalse((content / "framework/.git").exists(), "files only")
         app = self.ts.SESSIONS / "alpha/repo/app"
@@ -341,33 +332,8 @@ class TrustTest(Base):
         self.ts.write_json(self.ts.run_dir(data["id"]) / "run.json", data)
         app = self.ts.external_app(data, self.ts.run_dir(data["id"]) / "log")
         external = self.ts.EXTERNAL / "alpha/content"
-        self.assertEqual((external / "framework/runner/contract.json").read_text(), '{"contract": "latest"}\n')
+        self.assertEqual((external / "framework/runner/contract.json").read_text(), '{"contract": "tf-runner/1"}\n')
         self.assertIn(f"E2E_FRAMEWORK_DIRECTORY={external}/framework\n", (app / "env/local.env").read_text())
-
-    def test_the_framework_falls_back_to_the_pin_without_a_checkout_and_follows_gitmodules_branch(self):
-        pinned, newer = self.framework_submodule()
-        base = self.ts.SESSIONS / "alpha"
-        base.mkdir(parents=True, exist_ok=True)
-        clone, content = base / "probe", base / "probe-content"
-        git_dirs = self.ts.clone(self.ts.env_repo(self.project), clone, git(self.project, "rev-parse", "HEAD"), os.devnull)
-        content.mkdir()
-        # .gitmodules names a branch: its tip (here the pinned commit's branch), not origin's HEAD
-        work = self.root / "work/tf"
-        git(work, "branch", "-q", "-f", "stable", pinned)
-        git(work, "push", "-q", str(self.root / "origins/tf.git"), "stable")
-        git(self.project / "app/tests/test-framework", "fetch", "-q", "origin")
-        git(clone, "config", "-f", ".gitmodules", "submodule.app/tests/test-framework.branch", "stable")
-        found = self.ts.framework_code(self.project, clone, git_dirs, git(clone, "rev-parse", "HEAD"), content, os.devnull)
-        self.assertEqual((found["commit"], found["branch"]), (pinned, "stable"))
-        git(clone, "config", "-f", ".gitmodules", "--unset", "submodule.app/tests/test-framework.branch")
-        self.assertEqual(self.ts.framework_code(self.project, clone, git_dirs, git(clone, "rev-parse", "HEAD"), content,
-                                                os.devnull)["commit"], newer, "else origin's HEAD branch")
-        # no checkout of the framework in the build root: the pin
-        shutil.rmtree(self.project / "app/tests/test-framework")
-        (self.project / "app/tests/test-framework").mkdir()
-        found = self.ts.framework_code(self.project, clone, git_dirs, git(clone, "rev-parse", "HEAD"), content, os.devnull)
-        self.assertEqual((found["commit"], found["branch"]), (pinned, None))
-        self.assertEqual((content / "framework/runner/contract.json").read_text(), '{"contract": "tf-runner/1"}\n')
 
     def test_a_project_without_the_framework_gets_an_empty_framework_directory(self):
         session, _ = self.ready_session()
@@ -3742,8 +3708,8 @@ class AutotestRunsTest(Base):
         self.assertIn(f"framework_content={content / 'framework-ref'}", self.made[-1][1])
         self.assertEqual((content / "framework-ref/modules/cart/cart.spec.ts").read_text(), "// mutated\n")
         self.assertFalse((content / "framework-ref/runner").exists(), "the spec directories only: never its runner")
-        self.assertEqual((content / "framework/runner/contract.json").read_text(), '{"contract": "newer"}\n',
-                         "the trusted framework (its main branch's tip, not the falsify branch) is untouched")
+        self.assertEqual((content / "framework/runner/contract.json").read_text(), '{"contract": "tf-runner/1"}\n',
+                         "the trusted framework is untouched")
         missing = self.run_one(session, tests_ref="no-such-branch")
         self.assertEqual(missing["status"], "error")
         self.assertIn("is not a commit, tag or branch", missing["error"])
