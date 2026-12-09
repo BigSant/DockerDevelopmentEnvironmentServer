@@ -4153,6 +4153,48 @@ class ResetDbTest(Base):
         self.assertFalse(resumed["poisoned"])
         self.assertEqual(self.detached, [("run-worker", f"--id={third['id']}")], "resume cleared poisoned and dispatched next run")
 
+    def test_pending_memory_session_queues_and_promotes_in_fifo_order_and_records_actor_audit(self):
+        shutil.copytree(self.project, self.ts.PROJECTS / "beta")
+        meminfo = self.root / "proc/meminfo"
+        meminfo.write_text("MemTotal: 16000000 kB\nMemAvailable: 3000000 kB\n")  # ~2929 MB: under 4448+2048
+        # Without wait_for_memory: 409 memory as before.
+        self.refused(409, self.ts.create, self.ts.parser(False).parse_args(
+            ["create", "--project=alpha", "--db=dataset:dev", "--by=token:alpha-bot"]), reason="memory")
+        # With --wait-for-memory: queued as pending_memory with actor & audit.
+        alpha_opts = self.ts.parser(False).parse_args(
+            ["create", "--project=alpha", "--db=dataset:dev", "--by=token:alpha-bot", "--wait-for-memory"])
+        alpha_s, created = self.ts.create(alpha_opts)
+        self.assertTrue(created)
+        self.assertEqual(alpha_s["status"], "pending_memory")
+        self.assertEqual(alpha_s["actor"], "token:alpha-bot")
+        self.assertEqual(alpha_s["audit"][0]["action"], "create")
+        self.assertEqual(alpha_s["audit"][0]["actor"], "token:alpha-bot")
+        self.assertEqual(self.detached, [], "no create-worker detached while pending_memory")
+        # Make beta created 1s later.
+        self.ts.update_session("alpha", alpha_s["id"], created_at=int(time.time()) - 10)
+        beta_opts = self.ts.parser(False).parse_args(
+            ["create", "--project=beta", "--db=dataset:dev", "--by=token:beta-bot", "--wait-for-memory"])
+        beta_s, _ = self.ts.create(beta_opts)
+        self.assertEqual(beta_s["status"], "pending_memory")
+        # Still low memory -> reconcile leaves both pending.
+        self.ts.reconcile()
+        self.assertEqual(self.ts.find_session(alpha_s["id"])["status"], "pending_memory")
+        self.assertEqual(self.ts.find_session(beta_s["id"])["status"], "pending_memory")
+        # Enough RAM for ONE creating session (4448 + 2048 = 6496 MB; 8000 MB fits 1, not 2).
+        meminfo.write_text("MemTotal: 16000000 kB\nMemAvailable: 8192000 kB\n")
+        done = self.ts.reconcile()["reconciled"]
+        self.assertIn(f"started pending {alpha_s['id']}", done)
+        alpha_after = self.ts.find_session(alpha_s["id"])
+        self.assertEqual(alpha_after["status"], "creating")
+        self.assertEqual(alpha_after["audit"][-1]["action"], "promote")
+        self.assertEqual(self.detached, [("create-worker", f"--id={alpha_s['id']}")])
+        self.assertEqual(self.ts.find_session(beta_s["id"])["status"], "pending_memory", "FIFO: second waits for more RAM")
+        # Destroying a pending_memory session ends it immediately and records audit actor.
+        destroyed = self.ts.destroy(beta_s["id"], "user:admin")
+        self.assertEqual(destroyed["status"], "destroyed")
+        self.assertEqual(destroyed["audit"][-1]["action"], "destroy")
+        self.assertEqual(destroyed["audit"][-1]["actor"], "user:admin")
+
 
 
 class ShopLogsTest(Base):

@@ -2707,6 +2707,48 @@ class WebUiTest(Worker):
         self.assertEqual(code, 200, data)
         self.assertFalse(data["session"]["poisoned"])
 
+    def test_project_scoped_tokens_actor_audit_and_pending_memory_ui(self):
+        self.testenv_fixture()
+        self.write_session(status="pending_memory", step="waiting for memory",
+                           pending_memory_reason="not enough memory: 2000 MB available, 6496 MB needed")
+        for path in ("/testenv/project/alpha_shop", "/testenv/sessions/ts-0123456789ab"):
+            status, _, body = self.request("GET", path)
+            self.assertEqual(status, 200, path)
+            self.assertIn("waiting for memory", body)
+            self.assertIn("not enough memory: 2000 MB available", body)
+        # Create a ready session for beta_docker as well.
+        beta_dir = self.tree.root / "test-sessions/beta_docker"
+        beta_dir.mkdir(parents=True, exist_ok=True)
+        (beta_dir / "session.json").write_text(json.dumps({
+            "id": "ts-bbbbbbbbbbbb", "project": "beta_docker", "status": "ready", "db": "dataset:dev",
+            "created_at": 1765274400, "expires_at": 1765281600, "format": 4,
+        }))
+        # Stored API token scoped to alpha_shop via UI form /tokens/save.
+        group = self.agents_group(testenv="manage")
+        status, _, page = self.request("POST", "/tokens/save", {
+            "csrf": self.csrf(), "new": "1", "name": "alpha-agent", f"group:{group}": "1", "projects": "alpha_shop",
+        })
+        self.assertEqual(status, 200, page)
+        self.assertIn("alpha_shop", page)
+        scoped_token = re.search(r"ops_[A-Za-z0-9_-]{20,}", page)[0]
+        # Scoped token can mutate alpha_shop's session...
+        code, _, answer = self.api_call("/api/v1/test-sessions/ts-0123456789ab", scoped_token, method="DELETE")
+        self.assertEqual(code, 202, answer)
+        self.assertIn("destroy actor=token:alpha-agent id=ts-0123456789ab", self.log.read_text())
+        # ...but gets 403 project_scope when mutating beta_docker's session!
+        code, _, refused = self.api_call("/api/v1/test-sessions/ts-bbbbbbbbbbbb", scoped_token, method="DELETE")
+        self.assertEqual(code, 403, refused)
+        self.assertEqual(refused.get("reason"), "project_scope")
+        self.assertIn("beta_docker", refused["error"])
+        # Also test env-configured API_PROJECT_TOKENS scoped to alpha_shop.
+        env_secret = "envtok_alpha_secret_123456"
+        self.port = self.start(API_PROJECT_TOKENS=f"{env_secret}:ci-alpha:alpha_shop")
+        code, _, refused = self.api_call("/api/v1/test-sessions/ts-bbbbbbbbbbbb/reset-db", env_secret, method="POST")
+        self.assertEqual(code, 403, refused)
+        self.assertEqual(refused.get("reason"), "project_scope")
+        code, _, ok = self.api_call("/api/v1/test-sessions", env_secret, method="GET")
+        self.assertEqual(code, 200, ok)
+
     def test_the_overview_says_how_many_docker_networks_are_free_and_warns_when_few_are(self):
         (self.stubs / "networks.ls").write_text("".join(f"{index:012x}\n" for index in range(29)))
         (self.stubs / "networks.inspect").write_text("".join(

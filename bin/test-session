@@ -2346,16 +2346,30 @@ def archive_session(project):
     return not os.path.lexists(directory)
 
 
+def audit_entry(action, actor, **extra):
+    """One structured audit entry recorded on a session or run."""
+    return {'at': iso(now()), 'action': action, 'actor': actor or '-', **{k: v for k, v in extra.items() if v is not None}}
+
+
+def append_audit(existing, action, actor, **extra):
+    """Append an audit entry, keeping the newest 50."""
+    entries = list(existing) if isinstance(existing, list) else []
+    entries.append(audit_entry(action, actor, **extra))
+    return entries[-50:]
+
+
 def public_session(data):
     shown = {key: data.get(key) for key in ('id', 'project', 'status', 'db', 'db_backup', 'env_ref', 'env_commit', 'env_branch',
                                             'tests_commit', 'tests_source', 'shop_ref', 'shop_ref_used', 'shop_commit',
                                             'shop_source',
-                                            'shop_dropped', 'step', 'error', 'created_by', 'active_run', 'domain',
+                                            'shop_dropped', 'step', 'error', 'created_by', 'destroyed_by', 'active_run', 'domain',
                                             'client_run_id', 'memory_mb', 'playwright_memory_mb', 'php_memory_mb', 'php_cpus',
                                             'cache_mode', 'host_problem',
                                             'egress', 'egress_source', 'fetch_note', 'media', 'setup', 'setup_rebuilt',
                                             'framework', 'diagnostics', 'cleanup', 'ttl_minutes', 'auto_extensions', 'db_resets',
-                                            'db_reset_step', 'db_reset_by', 'db_reset_error', 'poisoned_by', 'poisoned_reason')}
+                                            'db_reset_step', 'db_reset_by', 'db_reset_error', 'poisoned_by', 'poisoned_reason',
+                                            'wait_for_memory', 'pending_memory_reason', 'needed_mb', 'audit')}
+    shown['actor'] = data.get('actor') or data.get('created_by')
     shown['poisoned'] = bool(data.get('poisoned'))
     shown['poisoned_at'] = iso(data.get('poisoned_at'))
     if isinstance(shown.get('poisoned_reason'), str):
@@ -2543,21 +2557,36 @@ def create(options):
             return public_session(known), False
         if deploy_running(root):
             raise Refusal(409, f'a deploy of {options.project} is running; try again when it has finished', 'deploy_locked')
+        pending_memory = None
         with on_host(remote):  # the gates measure the host the session runs on
-            session_gates(limits, sum(1 for item in sessions() if item.get('status') == 'creating'
-                                      and (item.get('remote') or {}).get('host') == remote.get('host')))
+            creating_same = sum(1 for item in sessions() if item.get('status') == 'creating'
+                                and (item.get('remote') or {}).get('host') == remote.get('host'))
+            try:
+                session_gates(limits, creating_same)
+            except Refusal as refusal:
+                if refusal.answer.get('reason') == 'memory' and getattr(options, 'wait_for_memory', False):
+                    disk_gate(limits['TEST_SESSION_DISK_MB'])
+                    pending_memory = refusal.answer
+                else:
+                    raise
         directory = session_dir(options.project)
         if not archive_session(options.project):
             raise Refusal(503, f'the previous session of {options.project} is still being removed', 'cleanup_pending')
         directory.mkdir(parents=True, mode=0o750)
         moment = now()
-        data = {'id': 'ts-' + secrets.token_hex(6), 'project': options.project, 'status': 'creating', 'db': options.db,
+        status = 'pending_memory' if pending_memory else 'creating'
+        data = {'id': 'ts-' + secrets.token_hex(6), 'project': options.project, 'status': status, 'db': options.db,
                 'db_backup': backup,
                 'env_ref': options.env_ref or branch, 'env_commit': commit, 'env_branch': branch,
                 # Known now when env_ref is trusted (the specs are that commit's); else once creating has fetched them.
                 'tests_commit': commit if (trusted_ref or not options.env_ref) else None,
                 'shop_ref': options.shop_ref, 'created_at': moment, 'expires_at': moment + ttl * 60, 'ttl_minutes': ttl,
-                'created_by': options.by, 'step': 'queued', 'client_run_id': client, 'format': SESSION_FORMAT,
+                'created_by': options.by, 'actor': options.by,
+                'step': 'waiting for memory' if pending_memory else 'queued',
+                'client_run_id': client, 'format': SESSION_FORMAT,
+                'wait_for_memory': bool(getattr(options, 'wait_for_memory', False)) or None,
+                'pending_memory_reason': pending_memory['error'] if pending_memory else None,
+                'needed_mb': pending_memory.get('needed_mb') if pending_memory else None,
                 'memory_mb': session_memory_mb(limits), 'playwright_memory_mb': limits['TEST_RUN_MEMORY_MB'],
                 'php_memory_mb': session_memory(limits)['PHP'], 'php_cpus': float(session_cpus(limits)['PHP']),
                 'cache_mode': cache_mode(limits),
@@ -2566,10 +2595,12 @@ def create(options):
                 # Its outbound allowlist, fixed at its creation from its trusted commit (empty: fully closed).
                 'egress': egress['entries'] or None, 'egress_deny': egress['deny'] or None,
                 'egress_source': {key: egress[key] for key in ('path', 'commit', 'listed', 'denied', 'enabled')},
-                'fetch_note': '; '.join(fetch_notes) or None, 'setup': setup_version()}
+                'fetch_note': '; '.join(fetch_notes) or None, 'setup': setup_version(),
+                'audit': [audit_entry('create', options.by, status=status)]}
         write_json(directory / 'session.json', data)
-        data['worker'] = identity(detach('create-worker', f'--id={data["id"]}'))
-        write_json(directory / 'session.json', data)
+        if not pending_memory:
+            data['worker'] = identity(detach('create-worker', f'--id={data["id"]}'))
+            write_json(directory / 'session.json', data)
     return public_session(data), True
 
 
@@ -3553,12 +3584,17 @@ def destroy(identifier, by, reason='destroyed', wait=False):
     cancel_queue(identifier, f'its session {identifier} was ended', by)  # the runs waiting for it never start
     if data['status'] in ('destroyed', 'expired', 'failed'):
         return public_session(data)
+    if data['status'] == 'pending_memory':
+        ended = update_session(data['project'], identifier, ('pending_memory',), status=reason, step=None,
+                               ended_at=now(), destroyed_by=by, end_reason=reason, pending_memory_reason=None,
+                               audit=append_audit(data.get('audit'), 'destroy', by, reason=reason)) or data
+        return public_session(ended)
     if data['status'] == 'destroying' and alive(data.get('worker')) and not wait:
         return public_session(data)
     creating = data['status'] == 'creating' or resetting(data)  # the worker of a create or of a database reset
     data = update_session(data['project'], identifier, ('creating', 'ready', 'destroying'), status='destroying',
                           step='destroy', destroyed_by=by, end_reason=data.get('end_reason') if data['status'] == 'destroying'
-                          else reason) or data
+                          else reason, audit=append_audit(data.get('audit'), 'destroy', by, reason=reason)) or data
     if creating:
         stop_worker(data.get('worker'))
     # Its command too (a clone, make), here and now: the background teardown must not race a make that still runs.
@@ -3598,16 +3634,17 @@ def destroy_worker(identifier):
                                cleanup=TEARDOWN_PROBLEM.get('text') or 'the teardown is not complete; reconcile tries again')
 
 
-def extend(identifier, minutes):
+def extend(identifier, minutes, by='-'):
     limits = settings()
     data = find_session(identifier)
-    if data['status'] not in ('creating', 'ready'):
+    if data['status'] not in ('creating', 'ready', 'pending_memory'):
         raise Refusal(409, f'session {identifier} is {data["status"]}', 'session_ended')
     if not 1 <= minutes <= limits['TEST_SESSION_MAX_MINUTES']:
         raise Refusal(400, f'minutes: 1–{limits["TEST_SESSION_MAX_MINUTES"]}')
     ceiling = data['created_at'] + limits['TEST_SESSION_MAX_MINUTES'] * 60
     expires = max(data['expires_at'], min(ceiling, max(data['expires_at'], now()) + minutes * 60))
-    changed = update_session(data['project'], identifier, ('creating', 'ready'), expires_at=expires)
+    changed = update_session(data['project'], identifier, ('creating', 'ready', 'pending_memory'), expires_at=expires,
+                             audit=append_audit(data.get('audit'), 'extend', by, minutes=minutes))
     if not changed:
         raise Refusal(409, f'session {identifier} has ended', 'session_ended')
     return public_session(changed)
@@ -3649,7 +3686,7 @@ def reset_db(identifier, by):
         if resetting(current):
             raise Refusal(409, f'session {identifier} is already resetting its database', 'reset_in_progress')
         current.update(step=RESET_STEP, db_reset_step=None, db_reset_by=by, db_reset_started_at=now(), db_reset_error=None,
-                       worker=None)
+                       worker=None, audit=append_audit(current.get('audit'), 'reset-db', by))
         write_json(session_dir(project) / 'session.json', current)
     # A run may have taken the slot between the look above and the claim; start_queued checks the claim under the runs'
     # lock, so after the claim no more can: this look is final.
@@ -3791,7 +3828,8 @@ def resume_session(identifier, by):
         raise Refusal(409, f'session {identifier} is {data["status"]}', 'session_not_ready')
     if resetting(data):
         raise Refusal(409, f'session {identifier} is resetting its database', 'reset_in_progress')
-    update_session(project, identifier, ('ready',), poisoned=False, poisoned_at=None, poisoned_by=None, poisoned_reason=None)
+    update_session(project, identifier, ('ready',), poisoned=False, poisoned_at=None, poisoned_by=None, poisoned_reason=None,
+                   audit=append_audit(data.get('audit'), 'resume', by))
     say(session_dir(project) / 'log', f'queue resumed by {by}')
     with contextlib.suppress(Refusal, OSError, RuntimeError, subprocess.SubprocessError):
         start_queued(identifier)
@@ -4087,7 +4125,8 @@ def public_run(data, full=True, positions=None):
                                             'tests_counts', 'artifacts_total', 'resources', 'note', 'test_kind',
                                             'selection', 'projects', 'report', 'rerun_failed', 'rerun_not_run', 'tests_ref',
                                             'tests_source', 'specs_commit', 'workers_auto', 'queue_note',
-                                            'memory_available_min_mb', 'autotest_retried', 'not_run', 'end_reason')}
+                                            'memory_available_min_mb', 'autotest_retried', 'not_run', 'end_reason', 'audit')}
+    shown['actor'] = data.get('actor') or data.get('created_by')
     shown['host'] = data.get('host') or 'local'
     if data.get('waiting') and data.get('status') == 'queued' and data.get('session'):
         shown['position'] = (positions if positions is not None else queue_positions(data['session'])).get(data['id'])
@@ -4992,7 +5031,8 @@ def cancel_waiting(identifier, why, by=None, final='cancelled', end_reason=None)
             return False
         for key in ('waiting', 'preparing'):
             data.pop(key, None)
-        data.update(status=final, error=why, cancelled_by=by, finished_at=now(), executed=False, step=None)
+        data.update(status=final, error=why, cancelled_by=by, finished_at=now(), executed=False, step=None,
+                    audit=append_audit(data.get('audit'), 'cancel', by or '-', reason=why))
         if end_reason:
             data['end_reason'] = end_reason  # session_ended, session_ending: not executed because its session ended
         write_json(path, data)
@@ -5024,8 +5064,9 @@ def start_run(request, by, manage, states, kind='run'):
     limits = settings()
     if kind == 'snapshot':
         states = {}  # a snapshot is a guest's: no storage state is read or kept for it
-    data = {'kind': kind, 'target': target, 'project': root.name, 'created_by': by, 'created_at': now(),
-            'status': 'queued', 'step': 'prepare', 'client_run_id': client, 'roles': sorted(states) or None}
+    data = {'kind': kind, 'target': target, 'project': root.name, 'created_by': by, 'actor': by, 'created_at': now(),
+            'status': 'queued', 'step': 'prepare', 'client_run_id': client, 'roles': sorted(states) or None,
+            'audit': [audit_entry(kind, by)]}
     if kind == 'run':
         grep, invert = selection(target, request, manage)
         data.update(grep=grep, grep_invert=invert, files=check_files(request.get('files')) or None,
@@ -6205,8 +6246,10 @@ def cancel_run_here(identifier, why, by=None, final='cancelled'):
     session's queue is simply taken out of it."""
     if cancel_waiting(identifier, why, by, final):
         return read_json(run_dir(identifier) / 'run.json')
+    existing = read_json(run_dir(identifier) / 'run.json') or {}
     data = update_run(identifier, ('queued', 'running'), status='cancelling', error=why, cancelled_by=by,
-                      cancel_asked_at=now(), final_status=final)
+                      cancel_asked_at=now(), final_status=final,
+                      audit=append_audit(existing.get('audit'), 'cancel', by or '-', reason=why))
     if not data:
         data = read_json(run_dir(identifier) / 'run.json') or {}
         if data.get('status') != 'cancelling':
@@ -6736,6 +6779,7 @@ def reconcile():
             done += reconcile_session(data, limits, floor)
         except (Refusal, RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
             done.append(f'{data["id"]}: {error}')
+    done += reconcile_pending_sessions(floor)
     done += reconcile_history()
     live = set()
     for item in sessions():
@@ -6854,7 +6898,7 @@ def reconcile_session_here(data, limits, floor):
         else:
             teardown(data, session_dir(project) / 'log')
         return [f'destroyed {identifier} ({over})']
-    if data['status'] in ('creating', 'ready') and moment >= data.get('expires_at', 0):
+    if data['status'] in ('creating', 'ready', 'pending_memory') and moment >= data.get('expires_at', 0):
         destroy(identifier, 'reconcile', 'expired', wait=True)
         return ended + [f'expired {identifier}']
     if ended:
@@ -6881,6 +6925,53 @@ def reconcile_session_here(data, limits, floor):
                 archive_session(project)
                 return [f'archived {identifier}']
     return []
+
+
+def reconcile_pending_sessions(floor):
+    """Promote oldest pending_memory sessions (FIFO per host) once sufficient memory is available."""
+    done, blocked_hosts = [], set()
+    pending = sorted((item for item in sessions() if item.get('status') == 'pending_memory'),
+                     key=lambda item: (int(item.get('created_at') or 0), item.get('id') or ''))
+    for data in pending:
+        host = (data.get('host') or 'local').lower()
+        if host in blocked_hosts:
+            continue
+        if floor and not data.get('remote'):
+            continue
+        try:
+            root = build_root(data['project'])
+            if deploy_running(root):
+                continue
+            host_limits = host_settings(host)
+            with on_host(data.get('remote')):
+                creating_same = sum(1 for item in sessions() if item.get('status') == 'creating'
+                                    and (item.get('host') or 'local').lower() == host)
+                try:
+                    session_gates(host_limits, creating_same)
+                except Refusal as refusal:
+                    if refusal.answer.get('reason') == 'memory':
+                        update_session(data['project'], data['id'], ('pending_memory',),
+                                       pending_memory_reason=refusal.answer['error'],
+                                       needed_mb=refusal.answer.get('needed_mb'))
+                        blocked_hosts.add(host)
+                    continue
+            with locked(SESSIONS / '.lock'):
+                path = session_dir(data['project']) / 'session.json'
+                current = read_json(path) or {}
+                if current.get('id') != data['id'] or current.get('status') != 'pending_memory':
+                    continue
+                moment = now()
+                ttl = int(current.get('ttl_minutes') or host_limits['TEST_SESSION_TTL_MINUTES'])
+                current.update(status='creating', step='queued', pending_memory_reason=None, needed_mb=None,
+                               expires_at=moment + ttl * 60,
+                               audit=append_audit(current.get('audit'), 'promote', 'reconcile'))
+                write_json(path, current)
+                current['worker'] = identity(detach('create-worker', f'--id={data["id"]}'))
+                write_json(path, current)
+            done.append(f'started pending {data["id"]}')
+        except (Refusal, RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
+            done.append(f'pending {data["id"]}: {error}')
+    return done
 
 
 def reconcile_history():
@@ -7300,6 +7391,7 @@ def parser(internal):
     found.add_argument('--lines', type=int)
     found.add_argument('--by', default='-')
     found.add_argument('--manage', action='store_true', help='the caller has "Test environments: manage"')
+    found.add_argument('--wait-for-memory', action='store_true', help='queue session as pending_memory when memory is full')
     if internal:
         found.add_argument('--checked', action='store_true', help=argparse.SUPPRESS)  # stdin: {request, states} root read
     return found
@@ -7358,6 +7450,8 @@ def normalized(options):
             given.append(f'--{key.replace("_", "-")}={value}')
     if options.manage:
         given.append('--manage')
+    if getattr(options, 'wait_for_memory', False):
+        given.append('--wait-for-memory')
     return given
 
 
@@ -7424,7 +7518,7 @@ def dispatch(options):
         session = find_session(options.id)
         return answer({'session': public_session(session), 'runs': runs(session['id'], full=options.manage)})
     if command == 'extend':
-        return answer({'session': extend(options.id, options.minutes or 0)})
+        return answer({'session': extend(options.id, options.minutes or 0, options.by)})
     if command == 'destroy':
         return answer({'session': destroy(options.id, options.by)})
     if command == 'reset-db':
