@@ -3617,6 +3617,31 @@ class AutotestRunsTest(Base):
         self.ts.update_run(run["id"], status="failed")
         self.assertNotIn("live", self.show("run-show", f"--id={run['id']}", "--manage")["run"], "a finished run has its tests")
 
+    def test_clear_results_drops_stale_live_inbox_while_keeping_unified_report(self):
+        session = self.ready()
+        results = self.ts.SESSIONS / "alpha/repo/app/.generated/test/data/playwright"
+        inbox = results / "report/inbox/e2e"
+        inbox.mkdir(parents=True)
+        (results / "report/report.json").write_text('{"cases": {"old": {"outcome": "passed"}}}')
+        (inbox / "1.json").write_text(json.dumps({"title": "[CODE] STALE-1", "results": [{"status": "failed"}]}))
+        (inbox / "2.json").write_text(json.dumps({"title": "[CODE] STALE-2", "results": [{"status": "passed"}]}))
+        self.ts.clear_results(results)
+        self.assertFalse(inbox.exists(), "stale inbox/e2e files are cleared before a new run starts")
+        self.assertTrue((results / "report/report.json").is_file(), "the unified report stays for report=add")
+        # Even if a stale inbox file survived with mtime just 2 seconds before e2e_started_at, live_failures skips it.
+        inbox.mkdir(parents=True)
+        now_ts = time.time()
+        stale = inbox / "1.json"
+        stale.write_text(json.dumps({"title": "[CODE] STALE-3", "results": [{"status": "failed"}]}))
+        os.utime(stale, (now_ts - 2, now_ts - 2))
+        fresh = inbox / "2.json"
+        fresh.write_text(json.dumps({"title": "[CODE] FRESH-1", "results": [{"status": "passed"}]}))
+        os.utime(fresh, (now_ts + 1, now_ts + 1))
+        run = self.post(session)
+        self.ts.update_run(run["id"], status="running", started_at=int(now_ts), e2e_started_at=now_ts)
+        live = self.ts.live_failures(run["id"], self.ts.find_run(run["id"]))
+        self.assertEqual(live, {"tests": 1, "failures": []})
+
     def test_every_tests_timing_is_kept_summed_sorted_and_followed_across_runs(self):
         session = self.ready()
 
@@ -4267,6 +4292,42 @@ class ShopLogsTest(Base):
             self.assertNotIn(secret, text)
         self.assertIn("password=***", text)
         self.assertEqual(text.count("***") >= 6, True)
+
+    def test_long_filenames_and_identifiers_are_preserved_while_real_tokens_are_redacted(self):
+        preserved = (
+            "in /var/www/html/modules/alpha/controllers/admin/AdminVeryLongOrderConfirmationControllerName.php line 57",
+            "template /var/www/html/themes/alpha/templates/checkout/very_long_checkout_confirmation_summary_block.tpl",
+            "twig /var/www/html/src/PrestaShopBundle/Resources/views/Admin/ConfigureVeryLongSettingsSectionPage.html.twig",
+            "bundle /var/www/html/modules/alpha/views/js/very_long_checkout_payment_validation_bundle.js",
+            "spec /e2e/tests/specs/very_long_front_office_checkout_regression_suite.ts",
+            "style /var/www/html/themes/alpha/assets/css/very_long_responsive_product_listing_stylesheet.css",
+            "config /var/www/html/config/services/very_long_service_container_configuration_file.yml",
+            "config /var/www/html/config/services/very_long_service_container_configuration_file.yaml",
+            "manifest /var/www/html/modules/alpha/config/very_long_module_translations_manifest_file.json",
+            "schema /var/www/html/modules/alpha/config/very_long_module_configuration_schema_file.xml",
+            "migration /var/www/html/modules/alpha/sql/migration_20260101_create_very_long_order_table.sql",
+            "Call to undefined method AdminVeryLongOrderConfirmationControllerName::renderConfirmationList()",
+            "PrestaShopExceptionVeryLongCheckoutValidationError thrown",
+            "unknown option very_long_snake_case_configuration_key_in_module",
+            "constant VERY_LONG_PRESTASHOP_MODULE_CONFIGURATION_CONSTANT",
+            "route very-long-kebab-case-checkout-confirmation-route",
+        )
+        for line in preserved:
+            with self.subTest(preserved=line):
+                self.assertEqual(self.ts.shop_log_line(line), line)
+        secrets_samples = (
+            ("sha1", "0123456789abcdef0123456789abcdef01234567"),
+            ("sha256", "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"),
+            ("api_key", "tok_live_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd"),
+            ("mixed_token", "aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zA3bC6dE9f"),
+            ("high_entropy_alpha", "pat_aBcDeFgHiJkLmNoPqRsTuVwXyZaBcDeFgHiJkL"),
+            ("jwt", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"),
+        )
+        for kind, secret in secrets_samples:
+            with self.subTest(redacted=kind):
+                out = self.ts.shop_log_line(f"failed with {secret} on request")
+                self.assertNotIn(secret, out)
+                self.assertIn("***", out)
 
     def test_a_link_out_of_the_shop_copy_is_never_read(self):
         outside = self.root / "outside"
