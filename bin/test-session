@@ -159,6 +159,7 @@ CODE_ID = re.compile(r'\[CODE\] ([A-Za-z0-9][A-Za-z0-9._:-]{0,99})')  # a test's
 PATTERN_LIMIT = 1000
 DEFAULTS = {'TEST_SESSION_RESERVE_MB': 2048, 'TEST_SESSION_DISK_MB': 5120, 'TEST_SESSION_TTL_MINUTES': 120,
             'TEST_SESSION_MAX_MINUTES': 360, 'TEST_RUN_TIMEOUT_MINUTES': 60, 'TEST_RUN_MEMORY_MB': 1024, 'TEST_RUN_CPUS': 2,
+            'TEST_RUN_CPUS_MAX': 8,
             'TEST_RUN_DISK_MB': 1024, 'TEST_RUN_ARTIFACTS_MB': 200, 'TEST_RUNS_TOTAL_MB': 2048, 'TEST_RUN_KEEP_DAYS': 7,
             'TEST_STORAGE_STATE_MAX_AGE': 900, 'TEST_SNAPSHOT_TIMEOUT': 240, 'TEST_SPECS_FILES': 5000, 'TEST_SPECS_MB': 50,
             'TEST_CONTENT_FILES': 400000, 'TEST_CONTENT_MB': 4096, 'TEST_DISK_FLOOR_MB': 4096, 'TEST_LOG_MB': 20,
@@ -273,7 +274,14 @@ SETTING_TEXTS = {
     'TEST_RUN_MEMORY_MB': 'Memory (MB) of a run\'s Playwright container; a session takes the value at its create.',
     'TEST_RUN_WORKER_MEMORY_MB': 'Memory (MB) each Playwright worker beyond the first adds to a run\'s container '
                                  '(a run of N workers gets TEST_RUN_MEMORY_MB + (N-1) × this, checked when it starts).',
-    'TEST_RUN_CPUS': 'CPUs of a run\'s Playwright container.',
+    'TEST_RUN_CPUS': 'Base CPUs of a run\'s Playwright container (scaled to workers + 1 up to TEST_RUN_CPUS_MAX).',
+    'TEST_RUN_CPUS_MAX': 'Maximum CPUs a multi-worker Playwright container may scale to (1–64; default 8).',
+    'TEST_CACHE_MODE': 'on (default): enables PHP OPcache/Smarty caching (CACHE_MODE=on) in test sessions; off disables it.',
+    'TEST_HOST_RESOURCES': 'Per-host resource profile overrides (semicolon/space-separated host:key=val,key=val; keys: '
+                           'php_memory_mb, database_memory_mb, webserver_memory_mb, proxy_memory_mb, cron_memory_mb, '
+                           'mailpit_memory_mb, mock_memory_mb, php_cpus, database_cpus, webserver_cpus, proxy_cpus, '
+                           'cron_cpus, mailpit_cpus, mock_cpus, playwright_memory_mb, playwright_worker_memory_mb, '
+                           'playwright_cpus, playwright_cpus_max, cache_mode).',
     'TEST_PHP_CPUS': 'CPUs of a session\'s php-fpm container (1–64); a session takes the value at its create.',
     'TEST_DATABASE_CPUS': 'CPUs of a session\'s database container (1–64); a session takes the value at its create.',
     'TEST_WEBSERVER_CPUS': 'CPUs of a session\'s web server container (0.05–64); a session takes the value at its create.',
@@ -314,9 +322,86 @@ PROJECT_SETTINGS = {'TEST_URL': 'The address a project environment\'s stage/live
 SETTING_KEY = re.compile(r'TEST_[A-Z0-9_]{1,80}')
 
 
+HOST_RESOURCE_KEYS = {
+    'php_memory_mb': 'TEST_PHP_MEMORY_MB',
+    'database_memory_mb': 'TEST_DATABASE_MEMORY_MB',
+    'webserver_memory_mb': 'TEST_WEBSERVER_MEMORY_MB',
+    'proxy_memory_mb': 'TEST_PROXY_MEMORY_MB',
+    'cron_memory_mb': 'TEST_CRON_MEMORY_MB',
+    'mailpit_memory_mb': 'TEST_MAILPIT_MEMORY_MB',
+    'mock_memory_mb': 'TEST_MOCK_MEMORY_MB',
+    'php_cpus': 'TEST_PHP_CPUS',
+    'database_cpus': 'TEST_DATABASE_CPUS',
+    'webserver_cpus': 'TEST_WEBSERVER_CPUS',
+    'proxy_cpus': 'TEST_PROXY_CPUS',
+    'cron_cpus': 'TEST_CRON_CPUS',
+    'mailpit_cpus': 'TEST_MAILPIT_CPUS',
+    'mock_cpus': 'TEST_MOCK_CPUS',
+    'playwright_memory_mb': 'TEST_RUN_MEMORY_MB',
+    'playwright_worker_memory_mb': 'TEST_RUN_WORKER_MEMORY_MB',
+    'playwright_cpus': 'TEST_RUN_CPUS',
+    'playwright_cpus_max': 'TEST_RUN_CPUS_MAX',
+    'cache_mode': 'TEST_CACHE_MODE',
+}
+
+
+def parse_host_resources(text):
+    """Parse TEST_HOST_RESOURCES into {host: {TEST_KEY: typed_value}}; ValueError on any invalid entry."""
+    profiles = {}
+    for chunk in re.split(r'[;\s]+', (text or '').strip()):
+        if not chunk:
+            continue
+        if ':' not in chunk:
+            raise ValueError(f'{chunk[:80]!r}: expected host:key=value,key=value')
+        host, _, body = chunk.partition(':')
+        host = host.lower()
+        if not re.fullmatch(r'[a-z0-9.:-]{1,253}', host) or not body:
+            raise ValueError(f'{chunk[:80]!r}: invalid host name or empty overrides')
+        target = profiles.setdefault(host, {})
+        for pair in body.split(','):
+            if '=' not in pair:
+                raise ValueError(f'{pair[:80]!r}: expected key=value')
+            key, _, raw = pair.partition('=')
+            setting_key = HOST_RESOURCE_KEYS.get(key)
+            if not setting_key:
+                raise ValueError(f'{key!r}: unknown host resource key')
+            problem = setting_problem(setting_key, raw)
+            if problem:
+                raise ValueError(f'{host}:{key}={raw}: {problem}')
+            if setting_key == 'TEST_CACHE_MODE':
+                target[setting_key] = raw
+            elif setting_key in SESSION_CPU_SETTINGS and setting_key not in WHOLE_CPU_SETTINGS:
+                target[setting_key] = float(raw)
+            else:
+                target[setting_key] = int(raw)
+    return profiles
+
+
+def host_settings(host=None, base=None):
+    """Effective settings for a session host ('local' or remote hostname): global settings() plus TEST_CACHE_MODE and
+    any matching per-host overrides from TEST_HOST_RESOURCES."""
+    values = dict(base if base is not None else settings())
+    text = config_text()
+    mode = env_value_of(text, 'TEST_CACHE_MODE')
+    values['TEST_CACHE_MODE'] = mode if mode in ('on', 'off') else 'on'
+    raw = env_value_of(text, 'TEST_HOST_RESOURCES')
+    if raw:
+        with contextlib.suppress(ValueError):
+            profiles = parse_host_resources(raw)
+            name = (host or 'local').lower()
+            if name in profiles:
+                values.update(profiles[name])
+    return values
+
+
+def cache_mode(limits):
+    """CACHE_MODE written to env/test.env: 'on' by default (OPcache/Smarty enabled), 'off' when configured off."""
+    return 'off' if limits.get('TEST_CACHE_MODE') == 'off' else 'on'
+
+
 def setting_problem(key, text):
     """None when text is a valid value of key, else what is wrong."""
-    if key in WHOLE_CPU_SETTINGS:
+    if key in WHOLE_CPU_SETTINGS or key in ('TEST_RUN_CPUS', 'TEST_RUN_CPUS_MAX'):
         return None if re.fullmatch(r'[0-9]{1,2}', text) and 1 <= int(text) <= 64 else 'a whole number of CPUs (1–64)'
     if key in SESSION_CPU_SETTINGS:
         return None if re.fullmatch(r'[0-9]{1,2}(?:\.[0-9]{1,2})?', text) and 0.05 <= float(text) <= 64 else \
@@ -326,6 +411,14 @@ def setting_problem(key, text):
         return None if re.fullmatch(r'[0-9]{1,5}', text) and low <= int(text) <= high else f'whole MB ({low}–{high})'
     if key in DEFAULTS:
         return None if re.fullmatch(r'[0-9]{1,9}', text) else 'a whole number (0–999999999)'
+    if key == 'TEST_CACHE_MODE':
+        return None if text in ('on', 'off') else 'on or off'
+    if key == 'TEST_HOST_RESOURCES':
+        try:
+            parse_host_resources(text)
+        except ValueError as error:
+            return str(error)
+        return None
     if key == 'TEST_HOST_ROLE':
         return None if text == 'dedicated' else 'dedicated (or empty)'
     if key == 'TEST_TARGET_DEFAULT':
@@ -380,9 +473,11 @@ def settings_view():
     rows = []
     for key, description in SETTING_TEXTS.items():
         given = env_value_of(text, key)
-        default = DEFAULTS.get(key)
+        default = 'on' if key == 'TEST_CACHE_MODE' else DEFAULTS.get(key)
+        effective = (limits[key] if key in DEFAULTS else
+                     (given if given in ('on', 'off') else 'on') if key == 'TEST_CACHE_MODE' else (given or None))
         rows.append({'key': key, 'value': given, 'default': default,
-                     'effective': limits[key] if key in DEFAULTS else (given or None), 'description': description,
+                     'effective': effective, 'description': description,
                      'problem': setting_problem(key, given) if given else None})
     for key, (project, environment, kind) in project_setting_keys().items():
         given = env_value_of(text, key)
@@ -541,6 +636,13 @@ def run_workers(request, root, commit, auto=False):
 def run_memory_mb(limits, workers):
     """A run's Playwright memory limit: TEST_RUN_MEMORY_MB, and TEST_RUN_WORKER_MEMORY_MB for each further worker."""
     return limits['TEST_RUN_MEMORY_MB'] + (workers - 1) * limits['TEST_RUN_WORKER_MEMORY_MB']
+
+
+def run_cpus(limits, workers):
+    """A run's Playwright CPU limit: scaled with workers (workers + 1), at least TEST_RUN_CPUS, capped by TEST_RUN_CPUS_MAX."""
+    base = max(1, int(limits['TEST_RUN_CPUS']))
+    cap = max(base, int(limits.get('TEST_RUN_CPUS_MAX', DEFAULTS['TEST_RUN_CPUS_MAX'])))
+    return min(cap, max(base, int(workers) + 1))
 
 
 def session_memory(limits):
@@ -2248,7 +2350,8 @@ def public_session(data):
                                             'tests_commit', 'tests_source', 'shop_ref', 'shop_ref_used', 'shop_commit',
                                             'shop_source',
                                             'shop_dropped', 'step', 'error', 'created_by', 'active_run', 'domain',
-                                            'client_run_id', 'memory_mb', 'playwright_memory_mb', 'host_problem',
+                                            'client_run_id', 'memory_mb', 'playwright_memory_mb', 'php_memory_mb', 'php_cpus',
+                                            'cache_mode', 'host_problem',
                                             'egress', 'egress_source', 'fetch_note', 'media', 'setup', 'setup_rebuilt',
                                             'framework', 'diagnostics', 'cleanup', 'ttl_minutes', 'auto_extensions', 'db_resets',
                                             'db_reset_step', 'db_reset_by', 'db_reset_error', 'poisoned_by', 'poisoned_reason')}
@@ -2409,6 +2512,7 @@ def create(options):
         return public_session(known), False
     docker_directory(root)
     remote = test_target(root)
+    limits = host_settings(remote.get('host') or 'local')
     if remote:
         remote_separation(remote)
     else:
@@ -2454,6 +2558,8 @@ def create(options):
                 'shop_ref': options.shop_ref, 'created_at': moment, 'expires_at': moment + ttl * 60, 'ttl_minutes': ttl,
                 'created_by': options.by, 'step': 'queued', 'client_run_id': client, 'format': SESSION_FORMAT,
                 'memory_mb': session_memory_mb(limits), 'playwright_memory_mb': limits['TEST_RUN_MEMORY_MB'],
+                'php_memory_mb': session_memory(limits)['PHP'], 'php_cpus': float(session_cpus(limits)['PHP']),
+                'cache_mode': cache_mode(limits),
                 # Where it runs, fixed at its creation (a later change of the test target moves the next session).
                 'host': remote.get('host') or 'local', 'remote': remote or None,
                 # Its outbound allowlist, fixed at its creation from its trusted commit (empty: fully closed).
@@ -2529,7 +2635,7 @@ def content_settings(content, data=None):
 
 def session_env(limits, content, data=None):
     """env/test.env of a session: no host route or published port, no cron schedule, its container limits, session mode."""
-    lines = ['TEST_TLS=self-signed', 'TEST_HOST_ROUTE=off', 'CRON_SCHEDULE=off',
+    lines = ['TEST_TLS=self-signed', 'TEST_HOST_ROUTE=off', 'CRON_SCHEDULE=off', f'CACHE_MODE={cache_mode(limits)}',
              *[f'{name}_MEMORY={size}m' for name, size in session_memory(limits).items() if name != 'DOCTRINE'],
              *[f'{name}_CPUS={cpus}' for name, cpus in session_cpus(limits).items() if name != 'DOCTRINE'],
              f'PLAYWRIGHT_MEMORY={limits["TEST_RUN_MEMORY_MB"]}m', f'PLAYWRIGHT_CPUS={limits["TEST_RUN_CPUS"]}']
@@ -2697,7 +2803,7 @@ def create_worker(identifier):
             held = update_hold()
     RECORDER['record'] = session_recorder(project, identifier)
     HOST.update(data.get('remote') or {})  # its whole life on the host it was created for
-    limits = settings()
+    limits = host_settings(data.get('host'))
     root = build_root(project)
     tree, content = directory / 'repo', directory / 'content'
     found = DATASET.fullmatch(data['db'])
@@ -3957,7 +4063,7 @@ def public_run(data, full=True, positions=None):
                                             'env_ref', 'env_commit', 'tests_commit', 'shop_commit', 'grep', 'grep_invert',
                                             'files', 'deploy_check', 'stage_write_safe', 'patch_sha256', 'patch_files', 'oom',
                                             'client_run_id', 'step', 'error', 'errors', 'summary', 'tests', 'artifacts',
-                                            'created_by', 'roles', 'path', 'snapshot', 'workers', 'memory_mb', 'egress',
+                                            'created_by', 'roles', 'path', 'snapshot', 'workers', 'memory_mb', 'cpus', 'egress',
                                             'tests_counts', 'artifacts_total', 'resources', 'note', 'test_kind',
                                             'selection', 'projects', 'report', 'rerun_failed', 'rerun_not_run', 'tests_ref',
                                             'tests_source', 'specs_commit', 'workers_auto', 'queue_note',
@@ -4600,10 +4706,59 @@ def previous_run(session_id, exclude=None):
         if found else None
 
 
-def auto_workers(data, session):
+DEFAULT_PHP_MEMORY_LIMIT_MB = 256  # conservative per-worker PHP memory estimate when env/common.env sets none
+
+
+def parse_php_memory_mb(raw):
+    """Parse a PHP memory_limit string (e.g. 256M, 512m, 1G, 262144K) into whole MB, or None."""
+    if not raw:
+        return None
+    match = re.fullmatch(r'\s*(\d{1,7})\s*([kmgKMG]?)\s*', str(raw))
+    if not match:
+        return None
+    value, unit = int(match[1]), match[2].upper()
+    if value <= 0:
+        return None
+    if unit == 'G':
+        return value * 1024
+    if unit == 'K':
+        return max(1, value // 1024)
+    return value
+
+
+def session_php_profile(session, limits):
+    """PHP-FPM capacity of a session: PHP_CPUS, PHP_MEMORY, PHP_MEMORY_LIMIT and estimated pm.max_children
+    (requiring pm.max_children >= workers * 2 and workers <= PHP_CPUS * 2)."""
+    php_memory_mb = int(session.get('php_memory_mb') or session_memory(limits)['PHP'])
+    php_cpus = float(session.get('php_cpus') or session_cpus(limits)['PHP'])
+    php_limit_mb = None
+    explicit_children = None
+    with contextlib.suppress(Refusal, OSError):
+        app = session_app(session)
+        for rel in ('env/test.env', 'env/common.env'):
+            if php_limit_mb is None:
+                php_limit_mb = parse_php_memory_mb(env_value(app / rel, 'PHP_MEMORY_LIMIT'))
+            if explicit_children is None:
+                raw_children = env_value(app / rel, 'PHP_FPM_MAX_CHILDREN') or env_value(app / rel, 'PHP_PM_MAX_CHILDREN')
+                if raw_children and raw_children.isdigit() and int(raw_children) > 0:
+                    explicit_children = int(raw_children)
+    php_limit_mb = php_limit_mb or DEFAULT_PHP_MEMORY_LIMIT_MB
+    estimated_max_children = explicit_children or max(1, php_memory_mb // php_limit_mb)
+    return {
+        'php_cpus': php_cpus,
+        'php_memory_mb': php_memory_mb,
+        'php_memory_limit_mb': php_limit_mb,
+        'estimated_max_children': estimated_max_children,
+        'max_workers_by_pm': max(1, estimated_max_children // 2),
+        'max_workers_by_cpu': max(1, int(php_cpus * 2)),
+    }
+
+
+def auto_workers(data, session, limits=None):
     """(workers, why) of workers "auto": AUTO_WORKERS, AUTO_WORKERS_WIDE for the shared suites (project candidate only)
     or front-office project specs only; one less when MemAvailable of the session's host is under AUTO_LOW_MB or the
-    session's previous run was OOM-killed or left the host under AUTO_DROP_MB (the old runner's memory guard)."""
+    session's previous run was OOM-killed or left the host under AUTO_DROP_MB; capped by the session's PHP_CPUS and
+    estimated pm.max_children (ensuring pm.max_children >= workers * 2)."""
     projects, files = data.get('projects') or [], data.get('files') or []
     wide = None
     if projects and set(projects) == {'candidate'}:
@@ -4624,16 +4779,30 @@ def auto_workers(data, session):
         less.append(f'the previous run {previous["id"]} left {where} {int(previous["memory_available_min_mb"])} MB '
                     f'(under {AUTO_DROP_MB} MB)')
     chosen = max(1, base - (1 if less else 0))
+    profile = session_php_profile(session, limits or host_settings(session.get('host')))
+    php_limit = min(profile['max_workers_by_pm'], profile['max_workers_by_cpu'])
+    php_cap = None
+    if chosen > php_limit:
+        reasons = []
+        if chosen > profile['max_workers_by_pm']:
+            reasons.append(f'estimated pm.max_children {profile["estimated_max_children"]} '
+                           f'({profile["php_memory_mb"]} MB / {profile["php_memory_limit_mb"]} MB) needs >= workers * 2 '
+                           f'(max {profile["max_workers_by_pm"]})')
+        if chosen > profile['max_workers_by_cpu']:
+            reasons.append(f'PHP_CPUS={profile["php_cpus"]:g} (max {profile["max_workers_by_cpu"]})')
+        php_cap = f'capped {chosen} -> {php_limit}: ' + '; '.join(reasons)
+        chosen = php_limit
     return chosen, {'base': base, 'base_for': wide or 'project specs', 'less': less or None, 'available_mb': available,
-                    'chosen': chosen}
+                    'php_cpus': profile['php_cpus'], 'php_memory_mb': profile['php_memory_mb'],
+                    'estimated_max_children': profile['estimated_max_children'], 'php_cap': php_cap, 'chosen': chosen}
 
 
 def run_sizing(data, session, limits):
-    """(workers, memory MB, how "auto" chose or None) of a session's run about to start, its gates checked on the
-    session's host: "auto" takes as many of its workers as the memory gate allows (at least 1)."""
+    """(workers, memory MB, cpus, how "auto" chose or None, php note or None) of a session's run about to start, its
+    gates checked on the session's host: "auto" takes as many of its workers as the memory gate allows (at least 1)."""
     workers = data.get('workers')
     if workers == 'auto':
-        chosen, why = auto_workers(data, session)
+        chosen, why = auto_workers(data, session, limits)
         for count in range(chosen, 0, -1):
             try:
                 run_gates(limits, run_memory_mb(limits, count), count)
@@ -4644,10 +4813,17 @@ def run_sizing(data, session, limits):
             if count < chosen:
                 why['gate'] = f'{count} of {chosen}: the memory gate (TEST_SESSION_RESERVE_MB)'
             why['workers'] = count
-            return count, run_memory_mb(limits, count), why
+            return count, run_memory_mb(limits, count), run_cpus(limits, count), why, None
     workers = int(workers or 1)
     run_gates(limits, run_memory_mb(limits, workers), workers)
-    return workers, run_memory_mb(limits, workers), None
+    php_note = None
+    if workers > 1:
+        profile = session_php_profile(session, limits)
+        if workers > profile['max_workers_by_pm'] or workers > profile['max_workers_by_cpu']:
+            php_note = (f'workers={workers} exceeds PHP capacity (PHP_CPUS={profile["php_cpus"]:g}, '
+                        f'estimated pm.max_children={profile["estimated_max_children"]} for '
+                        f'{profile["php_memory_mb"]} MB / {profile["php_memory_limit_mb"]} MB, needs >= {workers * 2})')
+    return workers, run_memory_mb(limits, workers), run_cpus(limits, workers), None, php_note
 
 
 # --- A setup update's hold -----------------------------------------------------------------------
@@ -4734,7 +4910,7 @@ def start_queued(session_id, new=None):
         if head.get('queue_note') != held:
             update_run(head['id'], ('queued',), queue_note=held)
         return None
-    limits = settings()
+    limits = host_settings(session.get('host'))
     cap = busy_cap(session, limits)
     if cap:
         each, _ = run_estimate(session_runs(session_id)[2], limits)
@@ -4748,7 +4924,7 @@ def start_queued(session_id, new=None):
             return None
     try:
         with on_host(session.get('remote')):
-            workers, memory, why = run_sizing(head, session, limits)
+            workers, memory, cpus, why, php_note = run_sizing(head, session, limits)
     except Refusal as refusal:
         if head['id'] == new:
             raise
@@ -4770,7 +4946,9 @@ def start_queued(session_id, new=None):
             data = read_json(path) or {}
             for key in ('waiting', 'preparing', 'queue_note'):
                 data.pop(key, None)
-            data.update(workers=workers, memory_mb=memory, workers_auto=why, step='queued', dequeued_at=now())
+            data.update(workers=workers, memory_mb=memory, cpus=cpus, workers_auto=why, step='queued', dequeued_at=now())
+            if php_note:
+                data['note'] = f'{data["note"]}; {php_note}' if data.get('note') else php_note
             write_json(path, data)
             write_json(RUNS / 'active' / session_id, {'run': head['id']})
     if ended:
@@ -5287,6 +5465,7 @@ def run_worker(identifier):
         if data['target'] == 'test':
             session = usable_session(data['session'], data['project'], end_old=False)
             HOST.update(session.get('remote') or {})  # the session's host: its make, Docker and results are there
+            limits = host_settings(session.get('host'))
             app = session_app(session)
             results = app / '.generated/test/data/playwright'
             clear_results(results)
@@ -5359,6 +5538,7 @@ def run_worker(identifier):
         # proxy and its allowlist when the project has one (the framework's AUTOTEST_EGRESS_PROXY / _ALLOW).
         workers = int(data.get('workers') or 1)
         arguments.append(f'memory={int(data.get("memory_mb") or run_memory_mb(limits, workers))}m')
+        arguments.append(f'cpus={int(data.get("cpus") or run_cpus(limits, workers))}')
         settings_for_run = [f'AUTOTEST_WORKERS={workers}']
         if data['target'] == 'test' and session.get('egress'):
             settings_for_run += [f'AUTOTEST_EGRESS_PROXY={EGRESS_URL}', 'AUTOTEST_EGRESS_ALLOW=' + ','.join(session['egress'])]

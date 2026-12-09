@@ -5914,7 +5914,8 @@ class Page:
 
     def testenv_selection(self, run):
         shown = [f'{int(run["workers"])} worker{"s" if int(run["workers"]) > 1 else ""}'
-                 + (f' · {int(run["memory_mb"])} MB' if isinstance(run.get('memory_mb'), int) else '')] \
+                 + (f' · {int(run["memory_mb"])} MB' if isinstance(run.get('memory_mb'), int) else '')
+                 + (f' · {int(run["cpus"])} CPUs' if isinstance(run.get('cpus'), int) else '')] \
             if isinstance(run.get('workers'), int) else ['workers auto'] if run.get('workers') == 'auto' else []
         if run.get('queued'):
             shown.append(f'queued: position {int(run.get("position") or 0)}')
@@ -5989,7 +5990,10 @@ class Page:
                 ('Expires', self.testenv_expiry(session)),
                 ('URL', e(session.get('url') or '—') + (f' <span class="muted">{e(session.get("reachable"))}</span>'
                                                          if session.get('url') else '')),
-                ('Memory', f'{int(memory)} MB counted, Playwright {int(session.get("playwright_memory_mb") or 0)} MB'
+                ('Memory', (f'{int(memory)} MB counted, Playwright {int(session.get("playwright_memory_mb") or 0)} MB'
+                            + (f', PHP {int(session["php_memory_mb"])} MB / {session["php_cpus"]:g} CPU'
+                               if isinstance(session.get('php_memory_mb'), int) and isinstance(session.get('php_cpus'), (int, float)) else '')
+                            + (f' · CACHE_MODE={e(session["cache_mode"])}' if session.get('cache_mode') else ''))
                            if isinstance(memory, int) else '<span class="muted">not recorded (an older session)</span>'),
                 ('By', e(session.get('created_by') or '—') + (f' <span class="muted">client_run_id '
                                                                f'<code>{e(session["client_run_id"])}</code></span>'
@@ -6377,6 +6381,8 @@ class Page:
                 parts.append(f'one less: {e(less)}')
             if chosen.get('available_mb') is not None:
                 parts.append(f'{e(chosen["available_mb"])} MB available')
+            if chosen.get('php_cap'):
+                parts.append(f'{e(chosen["php_cap"])}')
             if chosen.get('gate'):
                 parts.append(f'{e(chosen["gate"])}')
             rows.append(('Workers auto', ' · '.join(parts)))
@@ -8490,6 +8496,9 @@ TESTENV_SCHEMAS = {
         'max_expires_at': {'type': 'string', 'format': 'date-time'}, 'active_run': {'type': ['string', 'null']},
         'client_run_id': {'type': ['string', 'null']},
         'host': {'type': 'string', 'description': 'where it runs: local (this host) or the project\'s remote test host'},
+        'php_memory_mb': {'type': ['integer', 'null'], 'description': 'PHP container memory limit (MB) applied to this session'},
+        'php_cpus': {'type': ['number', 'null'], 'description': 'PHP container CPU limit applied to this session'},
+        'cache_mode': {'type': ['string', 'null'], 'enum': ['on', 'off', None], 'description': 'CACHE_MODE written to env/test.env'},
         'host_problem': {'type': ['string', 'null'], 'description': 'set while its remote test host cannot be reached'},
         'egress': {'type': ['array', 'null'], 'items': {'type': 'string'},
                    'description': 'outbound host:port its browser reaches through AUTOTEST_EGRESS_PROXY (null: none)'},
@@ -8577,6 +8586,7 @@ TESTENV_SCHEMAS = {
         'autotest_retried': {'type': 'boolean', 'description': 'make e2e was refused (containers changed since make '
                                                                'autotest-prepare): prepared once more and run again'},
         'memory_mb': {'type': 'integer', 'description': 'its Playwright container\'s memory limit'},
+        'cpus': {'type': 'integer', 'description': 'its Playwright container\'s CPU limit (scaled with workers)'},
         'egress': {'type': 'object', 'description': 'what its session\'s egress proxy allowed and refused during it'},
         'live': {'type': ['object', 'null'], 'description': 'while a session\'s e2e run goes on: {tests (finished so far), '
                                                             'failures [{id, title, file, line, project, status, attempts, '

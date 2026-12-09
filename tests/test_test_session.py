@@ -3687,6 +3687,7 @@ class AutotestRunsTest(Base):
         self.assertFalse((content / "framework-ref").exists(), "a run without tests_ref has none")
 
     def test_workers_auto_follows_the_old_runners_rule(self):
+        self.config("TEST_PHP_MEMORY_MB=2048\nTEST_PHP_CPUS=2\n")
         session = self.ready()
         meminfo = self.root / "proc/meminfo"
 
@@ -3713,10 +3714,49 @@ class AutotestRunsTest(Base):
         self.assertEqual(started()["workers"], 2, "the previous run was OOM-killed")
         self.assertEqual(started()["workers"], 3, "and back")
         meminfo.write_text("MemTotal: 16000000 kB\nMemAvailable: 5400000 kB\n")  # 5273 MB: 2, then the gate
-        self.config("TEST_SESSION_RESERVE_MB=4000\n")  # 1273 MB left: 2 workers (1536 MB) do not fit, 1 (1024 MB) does
+        self.config("TEST_PHP_MEMORY_MB=2048\nTEST_PHP_CPUS=2\nTEST_SESSION_RESERVE_MB=4000\n")  # 1273 MB left: 2 workers (1536 MB) do not fit, 1 (1024 MB) does
         squeezed = started()
         self.assertEqual(squeezed["workers"], 1, "still bounded by the memory gate")
         self.assertIn("the memory gate", squeezed["workers_auto"]["gate"])
+
+    def test_dynamic_playwright_cpus_host_profiles_php_cap_and_cache_mode(self):
+        # Default session writes CACHE_MODE=on and scales Playwright CPUs with workers.
+        default_env = self.ts.session_env(self.ts.host_settings("local"), self.root / "content")
+        self.assertIn("CACHE_MODE=on\n", default_env)
+        self.config("TEST_CACHE_MODE=off\n")
+        self.assertIn("CACHE_MODE=off\n", self.ts.session_env(self.ts.host_settings("local"), self.root / "content"))
+        # Per-host resource profiles override only the named host.
+        self.config("TEST_HOST_RESOURCES=remote.example:php_memory_mb=4096,database_memory_mb=2048,php_cpus=4,"
+                    "database_cpus=2,playwright_cpus_max=5,cache_mode=on\nTEST_CACHE_MODE=off\n")
+        local_limits = self.ts.host_settings("local")
+        remote_limits = self.ts.host_settings("remote.example")
+        self.assertEqual((local_limits["TEST_PHP_MEMORY_MB"], local_limits["TEST_PHP_CPUS"]), (512, 1))
+        self.assertEqual((remote_limits["TEST_PHP_MEMORY_MB"], remote_limits["TEST_DATABASE_MEMORY_MB"],
+                          remote_limits["TEST_PHP_CPUS"], remote_limits["TEST_DATABASE_CPUS"],
+                          remote_limits["TEST_RUN_CPUS_MAX"], remote_limits["TEST_CACHE_MODE"]),
+                         (4096, 2048, 4, 2, 5, "on"))
+        self.assertEqual(self.ts.run_cpus(remote_limits, 1), 2)
+        self.assertEqual(self.ts.run_cpus(remote_limits, 3), 4)
+        self.assertEqual(self.ts.run_cpus(remote_limits, 6), 5, "capped by playwright_cpus_max")
+        self.assertIsNotNone(self.ts.setting_problem("TEST_HOST_RESOURCES", "badhost:unknown_key=1"))
+        self.assertIsNotNone(self.ts.setting_problem("TEST_HOST_RESOURCES", "remote.example:php_cpus=0"))
+        self.assertIsNone(self.ts.setting_problem("TEST_HOST_RESOURCES", "remote.example:php_memory_mb=2048,php_cpus=3"))
+        # Default 512m / 1 CPU PHP caps auto_workers to 1 (estimated pm.max_children=2 -> max 1 worker) with explanation.
+        self.config("")
+        small = self.ready()
+        capped = self.post(small)
+        self.assertEqual(capped["workers"], 1)
+        self.assertIn("pm.max_children", capped["workers_auto"]["php_cap"])
+        self.assertEqual(capped["cpus"], 2)
+        self.ts.update_run(capped["id"], status="passed", finished_at=int(time.time()))
+        self.ts.finish_run(capped["id"])
+        # Explicit workers=3 on a 512m / 1 CPU session warns in note and passes cpus=4 to make e2e.
+        explicit = self.run_one(small, workers=3)
+        self.assertEqual((explicit["workers"], explicit["cpus"]), (3, 4))
+        self.assertIn("exceeds PHP capacity", explicit.get("note") or "")
+        e2e_args = [args for target, args in self.made if target == "e2e"][-1]
+        self.assertIn("cpus=4", e2e_args)
+        self.assertIn("memory=2048m", e2e_args)
 
     def test_a_long_poll_answers_when_the_run_is_final(self):
         session = self.ready()
