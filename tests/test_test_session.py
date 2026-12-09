@@ -2034,8 +2034,22 @@ printf '{"set": "%s", "from": "%s", "files": 3, "bytes": 1234, "images": 2, "lan
         self.ts.media_worker("alpha", "dev", "user:bob")
         shown = self.ts.media_view("alpha", "dev")
         self.assertEqual((shown["status"], shown["refresh"]["status"]), ("ready", "failed"))
-        self.assertIn("make media-set failed (exit 2); the media set before it is kept", shown["refresh"]["error"])
+        self.assertIn("make media-set failed (exit 2): rsync: connection refused; the media set before it is kept",
+                      shown["refresh"]["error"], "the refresh names make's own reason, not only its log")
         self.assertEqual((self.ts.MEDIA / "alpha/dev.tar.gz").read_text(), "media")
+
+    def test_a_failed_refresh_names_setups_error_line(self):
+        log = self.ts.MEDIA / "reason.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("earlier run\n")
+        start = log.stat().st_size
+        with log.open("a") as handle:
+            handle.write("2026-01-01T00:00:00Z $ make media-set ENV=prod\n==> media set prod from deploy@192.0.2.1:/srv\n"
+                         "Error: The media set would hold 2.0 GB, over MEDIA_SET_MB (1.5 GB); nothing written\n"
+                         "make: *** [/srv/setup/docker/project.mk:256: media-set] Error 1\n")
+        self.assertEqual(self.ts.media_failure_reason(log, start),
+                         "The media set would hold 2.0 GB, over MEDIA_SET_MB (1.5 GB); nothing written")
+        self.assertEqual(self.ts.media_failure_reason(log, log.stat().st_size), "")
 
     def test_a_refresh_that_died_says_so(self):
         self.ts.media_refresh("alpha", "dev", "user:ann", True)  # the fake detach starts nothing

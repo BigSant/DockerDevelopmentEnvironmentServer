@@ -6483,6 +6483,22 @@ def media_refresh(project, name, by, manage):
     return media_view(project, name), True
 
 
+def media_failure_reason(log, start):
+    """What make media-set said when it failed, for the refresh's error (the API and the UI show no log): setup's last
+    "Error: ..." line, else the last line of its own output that is not make's "*** ... Error N" summary."""
+    try:
+        with open(log, 'rb') as handle:
+            handle.seek(start)
+            lines = handle.read().decode('utf-8', 'replace').splitlines()
+    except OSError:
+        return ''
+    lines = [line.strip() for line in lines if line.strip() and not re.match(r'\d{4}-\d\d-\d\dT[\d:]+Z ', line)
+             and not re.match(r'make(\[\d+\])?: \*\*\*', line)]
+    errors = [line[len('Error:'):].strip() for line in lines if line.startswith('Error:')]
+    reason = errors[-1] if errors else (lines[-1] if lines else '')
+    return reason[:400]
+
+
 def media_worker(project, name, by):
     """make media-set in the build root's environment repository (as the files backups run make files-backup)."""
     files = media_files(project, name)
@@ -6516,13 +6532,15 @@ def media_worker(project, name, by):
         for leftover in (temporary, temporary.with_name(temporary.name + '.json')):
             with contextlib.suppress(FileNotFoundError):
                 leftover.unlink()
+        start = log.stat().st_size if log.is_file() else 0
         with held as variables:
             code = run_logged(log, ['make', '--no-print-directory', 'media-set', f'ENV={source}', f'set={name}',
                                     f'file={temporary}'], cwd=directory, env={**child_environment(), **variables},
                               timeout=MEDIA_TIMEOUT)
         if code or not temporary.is_file() or temporary.is_symlink():
-            raise RuntimeError('make media-set timed out' if code == 124 else f'make media-set failed (exit {code}); '
-                               'the media set before it is kept (see its log)')
+            why = media_failure_reason(log, start)
+            raise RuntimeError('make media-set timed out' if code == 124 else f'make media-set failed (exit {code})'
+                               f'{": " + why if why else ""}; the media set before it is kept (see its log)')
         with contextlib.suppress(FileNotFoundError):
             os.replace(temporary.with_name(temporary.name + '.json'), files['meta'])
         os.replace(temporary, files['archive'])
