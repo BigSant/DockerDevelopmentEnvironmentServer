@@ -6081,8 +6081,15 @@ class Page:
             rows.append(('Setup', (f'<code>{e(setup.get("tag") or str(setup.get("commit") or "?")[:12])}</code>' if setup else '—')
                          + (' <span class="muted">· its images built first (setup changed since the last session on its '
                             'host)</span>' if session.get('setup_rebuilt') else '')
-                         + (' · shared test framework' + (f', prepared {self.testenv_time(session.get("autotest_prepared_at"))}'
-                                                          if session.get('autotest_prepared_at') else ', not prepared yet')
+                         + (' · shared test framework'
+                            + (f' <code>{e(str(session["framework_commit"])[:12])}</code>'
+                               + (f' (origin/{e(session["framework_branch"])}' if session.get('framework_branch') else ' (the project\'s pin')
+                               + (f', pinned <code>{e(str(session["framework_pinned"])[:12])}</code>)'
+                                  if session.get('framework_branch') and session.get('framework_pinned')
+                                  and session['framework_pinned'] != session['framework_commit'] else ')')
+                               if session.get('framework_commit') else '')
+                            + (f', prepared {self.testenv_time(session.get("autotest_prepared_at"))}'
+                               if session.get('autotest_prepared_at') else ', not prepared yet')
                             if session.get('framework') else ' · no shared test framework'
                             if session.get('framework') is False else '')))
         media = session.get('media') if isinstance(session.get('media'), dict) else None
@@ -8603,6 +8610,9 @@ TESTENV_SCHEMAS = {
                    'description': 'outbound host:port its browser reaches through AUTOTEST_EGRESS_PROXY (null: none)'},
         'egress_source': {'type': ['object', 'null'], 'description': 'path and commit of the egress-allow.txt it came from'},
         'framework': {'type': ['boolean', 'null'], 'description': 'the project has the shared test framework'},
+        'framework_commit': {'type': ['string', 'null'], 'description': 'the shared test framework commit the session took'},
+        'framework_branch': {'type': ['string', 'null'], 'description': 'its branch (the tip of origin/<branch>); null: the project\'s pin'},
+        'framework_pinned': {'type': ['string', 'null'], 'description': 'the commit the project\'s gitlink pins'},
         'autotest_prepared_at': {'type': ['string', 'null'], 'format': 'date-time',
                                  'description': 'when make autotest-prepare made it ready (setup session-autotest-v1)'},
         'setup': {'type': ['object', 'null'], 'description': 'the setup it was created with: commit, tag'},
