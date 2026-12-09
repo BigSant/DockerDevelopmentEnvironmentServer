@@ -2097,7 +2097,7 @@ def keep_busy(data, limits, why):
     if data.get('status') != 'ready':
         return None
     running, waiting, _ = session_runs(data['id'])
-    if not running and not waiting:
+    if not running and not waiting and not resetting(data):
         return None
     target = now() + idle_seconds(data, limits)
     cap = busy_cap(data, limits)
@@ -2249,7 +2249,10 @@ def public_session(data):
                                             'shop_dropped', 'step', 'error', 'created_by', 'active_run', 'domain',
                                             'client_run_id', 'memory_mb', 'playwright_memory_mb', 'host_problem',
                                             'egress', 'egress_source', 'fetch_note', 'media', 'setup', 'setup_rebuilt',
-                                            'framework', 'diagnostics', 'cleanup', 'ttl_minutes', 'auto_extensions')}
+                                            'framework', 'diagnostics', 'cleanup', 'ttl_minutes', 'auto_extensions', 'db_resets',
+                                            'db_reset_step', 'db_reset_by', 'db_reset_error')}
+    shown['db_reset_at'] = iso(data.get('db_reset_at'))
+    shown['db_reset_started_at'] = iso(data.get('db_reset_started_at'))
     shown['autotest_prepared_at'] = iso(data.get('autotest_prepared_at'))
     shown['auto_extended_at'] = iso(data.get('auto_extended_at'))
     limits = settings()
@@ -3072,7 +3075,7 @@ def destroy(identifier, by, reason='destroyed', wait=False):
         return public_session(data)
     if data['status'] == 'destroying' and alive(data.get('worker')) and not wait:
         return public_session(data)
-    creating = data['status'] == 'creating'
+    creating = data['status'] == 'creating' or resetting(data)  # the worker of a create or of a database reset
     data = update_session(data['project'], identifier, ('creating', 'ready', 'destroying'), status='destroying',
                           step='destroy', destroyed_by=by, end_reason=data.get('end_reason') if data['status'] == 'destroying'
                           else reason) or data
@@ -3128,6 +3131,175 @@ def extend(identifier, minutes):
     if not changed:
         raise Refusal(409, f'session {identifier} has ended', 'session_ended')
     return public_session(changed)
+
+
+RESET_STEP = 'reset-db'  # a ready session's step while its database is put back (status stays ready: see resetting)
+
+
+def resetting(data):
+    """Whether a ready session's database is being reset. The session stays `ready` (its stack runs and is not torn down)
+    but takes no run: start_queued leaves its queue waiting, a snapshot is refused, and keep_busy counts the reset as
+    work so the session does not expire under it."""
+    return data.get('status') == 'ready' and data.get('step') == RESET_STEP
+
+
+def reset_db(identifier, by):
+    """Put a ready session's database back to what its create loaded (POST /test-sessions/{id}/reset-db), without a
+    re-clone, a rebuild or new containers: the background worker runs make test-prepare again with the same source and
+    media, then autotest-prepare. Refused (409) while a run is running or the session is not ready or already resetting;
+    queued runs wait and start after it."""
+    data = find_session(identifier)
+    project = data['project']
+    if data['status'] != 'ready':
+        raise Refusal(409, f'session {identifier} is {data["status"]}', 'session_not_ready')
+    if data.get('format') != SESSION_FORMAT:
+        raise Refusal(409, f'session {identifier} was made by an older version; create a new one', 'session_ended')
+    if resetting(data):
+        raise Refusal(409, f'session {identifier} is already resetting its database', 'reset_in_progress')
+    session_app(data)  # a session without its clone cannot reset (409)
+    busy = slot_holder(identifier)
+    if busy:
+        raise Refusal(409, f'run {busy["id"]} is still {busy["status"]} in session {identifier}: cancel it or wait, then reset',
+                      'run_active', run=busy['id'])
+    # One reset at a time: the claim is made under the sessions' lock, so two requests cannot both pass the check above.
+    with locked(SESSIONS / '.lock'):
+        current = read_json(session_dir(project) / 'session.json') or {}
+        if current.get('id') != identifier or current.get('status') != 'ready':
+            raise Refusal(409, f'session {identifier} has ended', 'session_not_ready')
+        if resetting(current):
+            raise Refusal(409, f'session {identifier} is already resetting its database', 'reset_in_progress')
+        current.update(step=RESET_STEP, db_reset_step=None, db_reset_by=by, db_reset_started_at=now(), db_reset_error=None,
+                       worker=None)
+        write_json(session_dir(project) / 'session.json', current)
+    # A run may have taken the slot between the look above and the claim; start_queued checks the claim under the runs'
+    # lock, so after the claim no more can: this look is final.
+    with locked(RUNS / '.lock'):
+        busy = slot_holder(identifier)
+    if busy:
+        update_session(project, identifier, ('ready',), step=None, db_reset_started_at=None, db_reset_by=None)
+        raise Refusal(409, f'run {busy["id"]} is still {busy["status"]} in session {identifier}: cancel it or wait, then reset',
+                      'run_active', run=busy['id'])
+    say(session_dir(project) / 'log', f'database reset asked by {by}')
+    keep_busy(find_session(identifier), settings(), 'database reset')
+    update_session(project, identifier, ('ready',), worker=identity(detach('reset-db-worker', f'--id={identifier}')))
+    return public_session(find_session(identifier))
+
+
+def stored_media(data, content, place):
+    """make test-prepare's media argument as create gave it: the media set copied into the session's content then (the
+    set may have been refreshed since: the reset loads what the create loaded)."""
+    if not (data.get('media') or {}).get('present'):
+        return ()
+    if not (content / 'media/media.tar.gz').is_file():
+        raise RuntimeError('the session\'s media set is gone from its content')
+    return (f'media={place / "media/media.tar.gz"}',)
+
+
+def stored_source(data, content, place, log):
+    """make test-prepare's source argument as create gave it: the session's own copy of its DB backup (in its content
+    since the create, so a rotation of the project's backups does not matter), or the data set."""
+    backup = data.get('db_backup')
+    if not backup:
+        found = DATASET.fullmatch(data['db'])
+        return (f'set={found[1] if found else BACKUP_DB.fullmatch(data["db"])[1]}',)
+    if not BACKUP_FILE.fullmatch(backup.get('file') or '') or not (content / 'database' / backup['file']).is_file():
+        raise RuntimeError('the session\'s copy of its DB backup is gone from its content')
+    say(log, f'DB backup {backup["file"]} ({backup.get("env")}, made {backup.get("created_at")}, {backup.get("bytes")} bytes)')
+    return (f'backup={place / "database" / backup["file"]}',)
+
+
+def reset_db_worker(identifier):
+    data = find_session(identifier)
+    project, directory = data['project'], session_dir(data['project'])
+    log = directory / 'log'
+    if not resetting(data) or not update_session(project, identifier, ('ready',), worker=identity(os.getpid())):
+        return
+
+    def advance(name):
+        if not update_session(project, identifier, ('ready',), db_reset_step=name) or \
+                not resetting(read_json(directory / 'session.json') or {}):
+            raise Cancelled()
+    # A setup update holds new work: the reset starts once it is over, as a create does, so test-prepare reads one setup.
+    held = update_hold()
+    if held:
+        say(log, f'{held}: the database reset waits')
+        while held:
+            if not update_session(project, identifier, ('ready',), db_reset_step='setup-update'):
+                return  # destroyed while it waited
+            time.sleep(UPDATE_HOLD_POLL)
+            held = update_hold()
+    RECORDER['record'] = session_recorder(project, identifier)
+    HOST.update(data.get('remote') or {})  # on the host the session lives on
+    step, touched = 'prepare', False
+    try:
+        advance(step)
+        app, content = session_app(data), directory / 'content'
+        # The data directories as make sees them: here, or their copies on the remote test target.
+        place = Path(remote_of(content)) if HOST.get('ssh') else content
+        if HOST.get('ssh'):
+            sync_setup(log)
+        source, media = stored_source(data, content, place, log), stored_media(data, content, place)
+        # A setup changed since the session was made (or since this host's last build): make test-prepare stops on a
+        # missing image of the new fingerprint, so the images are built first, as a create does. Containers are not touched.
+        changed = setup_changed(data.get('host')) if setup_has(AUTOTEST_CAPABILITY) else None
+        if changed:
+            step = 'build'
+            advance(step)
+            say(log, f'setup is {changed["tag"] or changed["commit"][:12]} since the last session on this host: '
+                     'its images are built now')
+            if make(log, app, 'build'):
+                raise RuntimeError('make build failed (see the session log)')
+            setup_built(data.get('host'), changed)
+        # From here on the database may be half loaded: a failure ends the session instead of leaving it ready.
+        step, touched = 'test-prepare', True
+        advance(step)
+        say(log, f'database reset: make test-prepare {" ".join(source)}')
+        if make(log, app, 'test-prepare', *source, *media):
+            raise RuntimeError('make test-prepare failed (see the session log)')
+        if has_framework(content) and setup_has(AUTOTEST_CAPABILITY):
+            step = 'autotest-prepare'
+            advance(step)
+            if autotest_prepare(log, app):
+                raise RuntimeError('make autotest-prepare failed (see the session log)')
+            update_session(project, identifier, ('ready',), autotest_prepared_at=now())
+        step = 'check'
+        advance(step)
+        check_networks(f'{session_name(data)}-test')
+        unsteady_stack = stack_steady(log, f'{session_name(data)}-test')
+        if unsteady_stack:
+            raise RuntimeError(f'the session\'s stack is not steady: {unsteady_stack} - see the session log')
+        if not update_session(project, identifier, ('ready',), step=None, db_reset_step=None, db_reset_at=now(),
+                              db_resets=int(data.get('db_resets') or 0) + 1, db_reset_error=None, worker=None, command=None):
+            return  # destroyed meanwhile: its destroy cleans up
+        say(log, 'database reset done')
+    except Cancelled:
+        return
+    except Exception as error:  # noqa: BLE001 - the session must never stay "resetting"
+        message = redact(error.answer['error'] if isinstance(error, Refusal) else str(error))
+        say(log, f'database reset failed at {step}: {message}')
+        if not touched:
+            # Nothing was changed: the session is as it was, with the reason on it.
+            update_session(project, identifier, ('ready',), step=None, db_reset_step=None, worker=None, command=None,
+                           db_reset_error=f'failed at {step}: {message}')
+        else:
+            # A half-loaded database would mislead every later run: the session ends as a failed create does (its
+            # diagnostics first), and the project's next create replaces it.
+            try:
+                found = collect_diagnostics(read_json(directory / 'session.json') or data, RESET_STEP, message, directory)
+            except Exception as problem:  # noqa: BLE001 - diagnostics never hold the teardown back
+                say(log, f'the diagnostics could not be collected: {redact(str(problem))[:300]}')
+                found = None
+            cancel_queue(identifier, f'its session {identifier}\'s database reset failed')
+            if update_session(project, identifier, ('ready',), status='destroying', step=RESET_STEP, db_reset_step=step,
+                              error=f'the database reset failed at {step}: {message}', worker=None, end_reason='failed',
+                              diagnostics=found):
+                destroy_worker(identifier)
+            return
+    # Success, or a failure before anything changed: the session takes runs again. Its idle time from now (a reset
+    # takes minutes), then the queue that waited.
+    with contextlib.suppress(Refusal, OSError, RuntimeError, subprocess.SubprocessError):
+        idle_again(identifier, settings())
+        start_queued(identifier)
 
 
 # --- Runs ------------------------------------------------------------------------------------------
@@ -4174,6 +4346,12 @@ def start_queued(session_id, new=None):
         if head['id'] == new:
             raise Refusal(409, f'session {session_id} is {session["status"] if session else "gone"}', 'session_not_ready')
         return None
+    if resetting(session):
+        # Not a session's end: its queue stays and resumes when the reset is done (reset_db_worker starts it).
+        note = 'its session\'s database is being reset: it starts after the reset'
+        if head.get('queue_note') != note:
+            update_run(head['id'], ('queued',), queue_note=note)
+        return None
     held = update_hold()
     if held:
         if head.get('queue_note') != held:
@@ -4204,7 +4382,10 @@ def start_queued(session_id, new=None):
         if not queue or queue[0]['id'] != head['id'] or slot_holder(session_id):
             return None
         try:  # again, after the gates (they take a while): the session may have ended meanwhile
-            ended = find_session(session_id).get('status') != 'ready'
+            latest = find_session(session_id)
+            ended = latest.get('status') != 'ready'
+            if not ended and resetting(latest):
+                return None  # a reset claimed the session after the look above (reset_db checks the slot after its claim)
         except Refusal:
             ended = True
         if not ended:
@@ -4295,6 +4476,8 @@ def start_run(request, by, manage, states, kind='run'):
         if request.get('env_ref') is not None:
             raise Refusal(400, 'env_ref goes with the session (POST /test-sessions), not with its runs')
         session = usable_session(request.get('session') or '', root.name)
+        if kind != 'run' and resetting(session):
+            raise Refusal(409, f'session {session["id"]} is resetting its database; try again when it is done', 'session_resetting')
         data['session'] = session['id']
         data['url'] = f'https://{session["domain"]}' if session.get('domain') else None
         # The session outlives its work: while a run of it runs or waits it extends itself (keep_busy, every minute
@@ -6040,6 +6223,13 @@ def reconcile_session_here(data, limits, floor):
                           error='the creating process ended without a result'):
             destroy_worker(identifier)
         return [f'failed {identifier} (crashed)']
+    if resetting(data) and not alive(data.get('worker')) and moment - int(data.get('db_reset_started_at') or moment) > 60:
+        # The reset's process is gone (a crash, a restart of the host): its database may be half loaded.
+        cancel_queue(identifier, f'its session {identifier}\'s database reset ended without a result')
+        if update_session(project, identifier, ('ready',), status='destroying', end_reason='failed', step=RESET_STEP,
+                          error='the database reset ended without a result', worker=None):
+            destroy_worker(identifier)
+        return [f'failed {identifier} (database reset crashed)']
     if data['status'] == 'destroying' and not alive(data.get('worker')):
         destroy_worker(identifier)
         return [f'ended {identifier} ({find_session(identifier)["status"]})']
@@ -6416,10 +6606,10 @@ def session_media(project, dataset, content, place, log):
 
 
 # --- Entry -----------------------------------------------------------------------------------------
-PUBLIC = ('create', 'list', 'show', 'extend', 'destroy', 'run', 'run-show', 'runs', 'artifact', 'snapshot', 'cancel',
+PUBLIC = ('create', 'list', 'show', 'extend', 'destroy', 'reset-db', 'run', 'run-show', 'runs', 'artifact', 'snapshot', 'cancel',
           'cancel-key', 'reconcile', 'run-log', 'session-log', 'settings', 'settings-set', 'check-host', 'egress', 'origin',
           'fetch', 'media', 'media-refresh', 'session-report', 'test-history')
-INTERNAL = ('create-worker', 'destroy-worker', 'run-worker', 'media-worker')
+INTERNAL = ('create-worker', 'destroy-worker', 'reset-db-worker', 'run-worker', 'media-worker')
 
 
 class Parser(argparse.ArgumentParser):
@@ -6575,6 +6765,8 @@ def dispatch(options):
         return answer({'session': extend(options.id, options.minutes or 0)})
     if command == 'destroy':
         return answer({'session': destroy(options.id, options.by)})
+    if command == 'reset-db':
+        return answer({'session': reset_db(options.id, options.by)})
     if command in ('run', 'snapshot'):
         if getattr(options, 'checked', False):
             payload = read_request(sys.stdin.buffer, HANDOVER_LIMIT)
@@ -6705,6 +6897,8 @@ def dispatch(options):
         create_worker(options.id)
     elif command == 'destroy-worker':
         destroy_worker(options.id)
+    elif command == 'reset-db-worker':
+        reset_db_worker(options.id)
     elif command == 'run-worker':
         run_worker(options.id)
     elif command == 'media-worker':

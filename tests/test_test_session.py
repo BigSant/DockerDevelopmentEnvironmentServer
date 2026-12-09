@@ -1299,6 +1299,22 @@ class RemoteTargetTest(Base):
         self.assertFalse(there.exists(), "its copy on the remote is removed")
         self.assertTrue(any(line.startswith("ssh://tests@vm.example compose -p alpha-") and " down " in line for line in self.hosts()))
 
+    def test_a_database_reset_runs_its_make_on_the_remote_target_as_the_create_does(self):
+        session = self.ready()
+        before = self.make_log.read_text().splitlines()
+        self.ts.reset_db(session["id"], "t")
+        self.ts.HOST.clear()
+        self.ts.reset_db_worker(session["id"])
+        after = self.ts.find_session(session["id"])
+        self.assertEqual((after["status"], after["step"], after["db_resets"]), ("ready", None, 1),
+                         (self.ts.SESSIONS / "alpha/log").read_text()[-3000:])
+        added = self.make_log.read_text().splitlines()[len(before):]
+        self.assertEqual([line.split()[2] for line in added], ["test-prepare"])
+        there = self.remote / "test-sessions/alpha"
+        self.assertTrue(all(line.startswith(str(there)) for line in added), "make runs there")
+        self.assertIn("set=dev", added[0])
+        self.assertTrue(any(line.startswith("ssh://tests@vm.example network") for line in self.hosts()), "its Docker is there")
+
     def test_root_owned_files_of_a_remote_copy_are_removed_through_a_container_there(self):
         session = self.ready()
         there = self.remote / "test-sessions/alpha"
@@ -3743,6 +3759,233 @@ class AutotestRunsTest(Base):
         self.ts.destroy(session["id"], "t", wait=True)
         self.make_session()
         self.assertNotIn("autotest-prepare", [item[0] for item in self.made], "an older setup: as before")
+
+
+class ResetDbTest(Base):
+    """POST /test-sessions/{id}/reset-db: the session's database put back to what its create loaded (make test-prepare
+    with the same source and media, then autotest-prepare), without a re-clone, a rebuild or new containers."""
+
+    def setUp(self):
+        super().setUp()
+        self.capable = True
+        patcher = patch.object(self.ts, "setup_has", lambda capability: self.capable)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.made = []
+        self.failing = set()
+
+    def fake_make(self, log, directory, target, *arguments, **keywords):
+        budget(directory, target)
+        self.made.append((target, arguments))
+        if target == "test-init":
+            with open(directory / "env/test.env", "a") as handle:
+                handle.write("DOMAIN=alpha.test.local\n")
+        return 2 if target in self.failing else 0
+
+    def ready(self, framework=False):
+        made = self.ts.create(self.options())[0]
+        with patch.object(self.ts, "make", self.fake_make):
+            self.ts.create_worker(made["id"])
+        if framework:  # a project with the shared framework: its files are in the session's content
+            (self.ts.SESSIONS / "alpha/content/framework/index.ts").write_text("//\n")
+        session = self.ts.find_session(made["id"])
+        self.assertEqual(session["status"], "ready", (self.ts.SESSIONS / "alpha/log").read_text()[-2000:])
+        self.made.clear()
+        self.detached.clear()
+        return session
+
+    def reset(self, session, worker=True):
+        answer = self.ts.reset_db(session["id"], "token:agent")
+        if worker:
+            with patch.object(self.ts, "make", self.fake_make):
+                self.ts.reset_db_worker(session["id"])
+        return answer
+
+    def test_it_runs_the_creates_database_steps_in_order_and_says_so(self):
+        session = self.ready(framework=True)
+        self.assertNotIn("autotest_prepared_at", self.ts.find_session(session["id"]))
+        answer = self.reset(session, worker=False)
+        self.assertEqual((answer["status"], answer["step"]), ("ready", "reset-db"))
+        self.assertEqual(self.detached, [("reset-db-worker", f"--id={session['id']}")])
+        self.assertTrue(self.ts.resetting(self.ts.find_session(session["id"])))
+        with patch.object(self.ts, "make", self.fake_make):
+            self.ts.reset_db_worker(session["id"])
+        self.assertEqual([item[0] for item in self.made], ["test-prepare", "autotest-prepare"], "no build, clone or init")
+        self.assertEqual(self.made[0][1], ("set=dev",), "the data set the create loaded (this fixture has no media set)")
+        after = self.ts.find_session(session["id"])
+        self.assertEqual((after["status"], after["step"], after["db_resets"], after.get("db_reset_error")), ("ready", None, 1, None))
+        self.assertTrue(after["autotest_prepared_at"], "fresh accounts: the attestation matches the reloaded database")
+        self.assertGreaterEqual(after["db_reset_at"], after["ready_at"])
+        shown = self.ts.public_session(after)
+        self.assertEqual((shown["db_resets"], shown["step"]), (1, None))
+        self.assertTrue(shown["db_reset_at"])
+        text = (self.ts.SESSIONS / "alpha/log").read_text()
+        self.assertIn("database reset asked by token:agent", text)
+        self.assertIn("database reset: make test-prepare set=dev", text)
+        self.assertIn("database reset done", text)
+        self.reset(session)  # again: counted
+        self.assertEqual(self.ts.find_session(session["id"])["db_resets"], 2)
+
+    def test_a_session_without_the_framework_or_an_older_setup_skips_autotest_prepare(self):
+        session = self.ready()
+        self.reset(session)
+        self.assertEqual([item[0] for item in self.made], ["test-prepare"])
+        self.made.clear()
+        (self.ts.SESSIONS / "alpha/content/framework/index.ts").write_text("//\n")
+        self.capable = False
+        self.reset(session)
+        self.assertEqual([item[0] for item in self.made], ["test-prepare"], "an older setup: as the create does")
+
+    def test_a_backup_session_loads_its_own_copy_of_its_backup_and_its_media(self):
+        session = self.ready()
+        content = self.ts.SESSIONS / "alpha/content"
+        name = "worker-stage-20261201T100000Z.sql.gz"
+        (content / "database").mkdir(parents=True, exist_ok=True)
+        (content / "database" / name).write_text("dump")
+        (content / "media").mkdir(parents=True, exist_ok=True)
+        (content / "media/media.tar.gz").write_text("media")
+        self.ts.update_session("alpha", session["id"], db="backup:stage", media={"set": "stage", "present": True},
+                               db_backup={"file": name, "env": "stage", "created_at": "2026-12-01T10:00:00Z", "bytes": 4})
+        self.reset(session)
+        target, arguments = self.made[0]
+        self.assertEqual(target, "test-prepare")
+        self.assertEqual(arguments, (f"backup={content / 'database' / name}", f"media={content / 'media/media.tar.gz'}"))
+        self.assertIn(f"DB backup {name}", (self.ts.SESSIONS / "alpha/log").read_text())
+
+    def test_a_gone_backup_copy_fails_before_anything_changed_and_the_session_stays_ready(self):
+        session = self.ready()
+        self.ts.update_session("alpha", session["id"], db="backup:stage",
+                               db_backup={"file": "worker-stage-20261201T100000Z.sql.gz", "env": "stage"})
+        self.reset(session)
+        after = self.ts.find_session(session["id"])
+        self.assertEqual((after["status"], after["step"]), ("ready", None))
+        self.assertIn("failed at prepare: the session's copy of its DB backup is gone", after["db_reset_error"])
+        self.assertEqual(self.made, [], "no make ran")
+        self.assertNotIn("db_resets", after)
+
+    def test_it_is_refused_while_a_run_runs_and_when_the_session_is_not_ready_or_already_resetting(self):
+        session = self.ready()
+        run, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
+        answer = self.refused(409, self.ts.reset_db, session["id"], "t", reason="run_active")
+        self.assertEqual(answer["run"], run["id"])
+        self.assertFalse(self.ts.resetting(self.ts.find_session(session["id"])), "nothing was claimed")
+        self.ts.cancel_run(run["id"], "t", "t")
+        self.ts.update_run(run["id"], status="cancelled")
+        self.ts.reset_db(session["id"], "t")
+        self.refused(409, self.ts.reset_db, session["id"], "t", reason="reset_in_progress")
+        self.refused(404, self.ts.reset_db, "ts-ffffffffffff", "t")
+        for status in ("creating", "destroying", "failed", "destroyed"):
+            self.ts.update_session("alpha", session["id"], status=status, step=None)
+            self.refused(409, self.ts.reset_db, session["id"], "t", reason="session_not_ready")
+
+    def test_queued_runs_wait_during_the_reset_and_start_after_it_and_a_snapshot_is_refused(self):
+        session = self.ready()
+        self.reset(session, worker=False)
+        queued, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
+        self.assertEqual((queued["status"], queued.get("queued")), ("queued", True))
+        self.assertEqual(self.detached, [("reset-db-worker", f"--id={session['id']}")], "no run worker yet")
+        self.ts.reconcile()
+        self.assertEqual(self.detached, [("reset-db-worker", f"--id={session['id']}")], "nor by the timer")
+        waiting = self.ts.find_run(queued["id"])
+        self.assertTrue(waiting["waiting"], "still in the queue, not cancelled")
+        self.assertIn("database is being reset", waiting["queue_note"])
+        self.refused(409, self.ts.start_run, {"target": "test", "session": session["id"], "path": "/"}, "t", True, {},
+                     kind="snapshot", reason="session_resetting")
+        with patch.object(self.ts, "make", self.fake_make):
+            self.ts.reset_db_worker(session["id"])
+        self.assertEqual(self.detached[-1], ("run-worker", f"--id={queued['id']}"), "the queue resumed")
+        self.assertNotIn("waiting", self.ts.find_run(queued["id"]))
+
+    def test_a_failure_once_the_database_was_touched_ends_the_session_with_the_reason(self):
+        session = self.ready()
+        self.reset(session, worker=False)
+        queued, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
+        self.failing.add("test-prepare")
+        with patch.object(self.ts, "make", self.fake_make):
+            self.ts.reset_db_worker(session["id"])
+        ended = self.ts.find_session(session["id"])
+        self.assertEqual((ended["status"], ended["step"], ended["end_reason"]), ("failed", "reset-db", "failed"))
+        self.assertIn("the database reset failed at test-prepare: make test-prepare failed", ended["error"])
+        self.assertEqual(ended["diagnostics"]["step"], "reset-db")
+        self.assertEqual(self.ts.find_run(queued["id"])["status"], "cancelled", "a session that ended takes no queue")
+        self.assertIn("database reset failed at test-prepare", (self.ts.SESSIONS / ".history" / f"{session['id']}.log").read_text()
+                      if (self.ts.SESSIONS / ".history" / f"{session['id']}.log").exists() else (self.ts.SESSIONS / "alpha/log").read_text())
+        self.refused(409, self.ts.reset_db, session["id"], "t", reason="session_not_ready")
+
+    def test_a_failed_autotest_prepare_ends_the_session_too(self):
+        session = self.ready(framework=True)
+        self.failing.add("autotest-prepare")
+        self.reset(session)
+        ended = self.ts.find_session(session["id"])
+        self.assertEqual((ended["status"], ended["step"]), ("failed", "reset-db"))
+        self.assertIn("failed at autotest-prepare", ended["error"])
+
+    def test_the_reset_waits_for_a_setup_update_hold_before_its_first_make(self):
+        session = self.ready()
+        hold = self.ts.UPDATE_HOLD
+        hold.parent.mkdir(parents=True, exist_ok=True)
+        hold.write_text(json.dumps({"since": int(time.time()), "by": "bin/update by admin"}))
+        self.ts.reset_db(session["id"], "t")
+        steps, released = [], []
+
+        def release_later():
+            time.sleep(0.4)
+            steps.append(self.ts.find_session(session["id"])["db_reset_step"])
+            released.append(time.time())
+            hold.unlink(missing_ok=True)
+        thread = threading.Thread(target=release_later)
+        thread.start()
+        makes = []
+
+        def make(*arguments, **keywords):
+            makes.append(time.time())
+            return self.fake_make(*arguments, **keywords)
+        with patch.object(self.ts, "UPDATE_HOLD_POLL", 0.05), patch.object(self.ts, "make", make):
+            self.ts.reset_db_worker(session["id"])
+        thread.join()
+        self.assertEqual(steps, ["setup-update"], "the step says why it waits")
+        self.assertGreaterEqual(min(makes), released[0])
+        self.assertIn("the database reset waits", (self.ts.SESSIONS / "alpha/log").read_text())
+        self.assertEqual(self.ts.find_session(session["id"])["db_resets"], 1)
+
+    def test_a_changed_setup_builds_the_images_first_as_the_create_does(self):
+        session = self.ready()
+        changed = {"tag": "v9.9.9", "commit": "a" * 40}
+        built = []
+        with patch.object(self.ts, "setup_changed", lambda host: changed), \
+                patch.object(self.ts, "setup_built", lambda host, found: built.append(found)):
+            self.reset(session)
+        self.assertEqual([item[0] for item in self.made], ["build", "test-prepare"])
+        self.assertEqual(built, [changed])
+
+    def test_a_reset_counts_as_activity_so_the_session_does_not_expire_under_it(self):
+        session = self.ready()
+        self.ts.update_session("alpha", session["id"], expires_at=int(time.time()) + 30)
+        self.ts.reset_db(session["id"], "t")
+        self.assertGreater(self.ts.find_session(session["id"])["expires_at"], int(time.time()) + 3600)
+        self.ts.update_session("alpha", session["id"], expires_at=int(time.time()) - 1)
+        self.ts.reconcile()
+        self.assertEqual(self.ts.find_session(session["id"])["status"], "ready", "reconcile extends it as it does a busy one")
+        self.assertGreater(self.ts.find_session(session["id"])["expires_at"], int(time.time()))
+        self.assertGreaterEqual(self.ts.find_session(session["id"])["auto_extensions"], 1)
+
+    def test_a_destroy_stops_a_reset_and_its_worker_starts_nothing_after_it(self):
+        session = self.ready()
+        self.ts.reset_db(session["id"], "t")
+        self.ts.destroy(session["id"], "t")
+        self.assertEqual(self.ts.find_session(session["id"])["status"], "destroying")
+        with patch.object(self.ts, "make", lambda *a, **k: self.fail("nothing is made for an ended session")):
+            self.ts.reset_db_worker(session["id"])
+
+    def test_a_reset_whose_process_vanished_ends_the_session_in_reconcile(self):
+        session = self.ready()
+        self.ts.reset_db(session["id"], "t")
+        self.ts.update_session("alpha", session["id"], db_reset_started_at=int(time.time()) - 600,
+                               worker={"pid": 999999999, "start": 1})
+        self.assertIn(f"failed {session['id']} (database reset crashed)", self.ts.reconcile()["reconciled"])
+        ended = self.ts.find_session(session["id"])
+        self.assertEqual((ended["status"], ended["step"]), ("failed", "reset-db"))
+        self.assertEqual(ended["error"], "the database reset ended without a result")
 
 
 if __name__ == "__main__":

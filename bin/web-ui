@@ -372,7 +372,7 @@ ACTION_SECTIONS = {'pipeline': ('overview',), 'unit': ('overview',), 'remove-pro
                    'tool-access': ('access',), 'tool-bulk': ('access',), 'tool-password': ('access',),
                    'tool-person': ('access',), 'tool-ips': ('access',), 'tool-apply': ('access',),
                    'testenv-create': ('testenv',), 'testenv-run': ('testenv',), 'testenv-cancel': ('testenv',),
-                   'testenv-extend': ('testenv',), 'testenv-destroy': ('testenv',), 'testenv-settings': ('testenv',),
+                   'testenv-extend': ('testenv',), 'testenv-reset-db': ('testenv',), 'testenv-destroy': ('testenv',), 'testenv-settings': ('testenv',),
                    'testenv-fetch': ('testenv', 'projects'), 'testenv-media': ('testenv',), 'testenv-snapshot': ('testenv',)}
 # Actions that change this host's settings: an administrator's only (the group administrators), whatever the sections.
 ADMIN_ACTIONS = ('testenv-settings',)
@@ -1716,6 +1716,15 @@ def plan_testenv_extend(form, status):
                        testenv_project_back(project))
 
 
+def plan_testenv_reset_db(form, status):
+    session = value(form, 'session', re.compile(TESTENV_SESSION), 'Session', required=True)
+    project = value(form, 'project', NAME, 'Project', required=True)
+    return TestenvPlan('testenv-reset-db', f'Reset the database of the session {session}', 'POST',
+                       '/test-sessions/{session}/reset-db', {'{session}': session}, {}, testenv_project_back(project),
+                       'The database is loaded again from what the session was created with and the after-import steps run '
+                       'again (minutes); no run may be running, queued runs start after it. If it fails the session ends.')
+
+
 def plan_testenv_destroy(form, status):
     session = value(form, 'session', re.compile(TESTENV_SESSION), 'Session', required=True)
     project = value(form, 'project', NAME, 'Project', required=True)
@@ -1773,6 +1782,7 @@ ACTIONS = {'add-project': plan_add_project, 'remove-project': plan_remove_projec
            'tool-person': plan_tool_person, 'tool-ips': plan_tool_ips, 'tool-apply': plan_tool_apply,
            'testenv-create': plan_testenv_create, 'testenv-run': plan_testenv_run,
            'testenv-cancel': plan_testenv_cancel, 'testenv-extend': plan_testenv_extend,
+           'testenv-reset-db': plan_testenv_reset_db,
            'testenv-destroy': plan_testenv_destroy, 'testenv-settings': plan_testenv_settings,
            'testenv-fetch': plan_testenv_fetch, 'testenv-media': plan_testenv_media, 'testenv-snapshot': plan_testenv_snapshot}
 
@@ -5996,6 +6006,13 @@ class Page:
             rows.append(('Left out', '<span class="muted">of the shop code:</span> '
                                      + ', '.join(f'{e(str(reason)[:100])} {e(count)}' for reason, count in sorted(dropped.items())[:20])))
         rows.append(('Outbound', self.testenv_egress(session.get('egress'), session.get('egress_source'))))
+        if session.get('step') == 'reset-db':
+            rows.append(('Database reset', f'<span class="warn">running</span> <span class="muted">'
+                                           f'{e(session.get("db_reset_step") or "starting")}</span>'))
+        elif session.get('db_resets') or session.get('db_reset_error'):
+            rows.append(('Database reset', (f'{e(session["db_resets"])}× · last {self.testenv_time(session.get("db_reset_at"))}'
+                                            if session.get('db_resets') else '')
+                         + (f' <span class="bad">{e(session["db_reset_error"])}</span>' if session.get('db_reset_error') else '')))
         if session.get('error'):
             rows.append(('Error', f'<span class="bad">{e(session["error"])}</span>'))
         if session.get('cleanup'):
@@ -6200,6 +6217,12 @@ class Page:
                                self.text_field('minutes', 'Minutes', '120'),
                                note='Never past its maximum (6 h from its creation).',
                                command='POST /api/v1/test-sessions/{session}/extend')
+            if session.get('status') == 'ready':
+                forms += self.form('testenv-reset-db', 'Reset the database', hidden + sid,
+                                   note='Loads the database again from what the session was created with and re-applies the '
+                                        'after-import steps and the framework\'s accounts, without a new build. Refused while '
+                                        'a run is running; queued runs start after it; a failure ends the session.',
+                                   command='POST /api/v1/test-sessions/{session}/reset-db')
             forms += self.form('testenv-destroy', 'Destroy the session', hidden + sid,
                                note='Cancels its run and removes its containers, database and copies.',
                                command='DELETE /api/v1/test-sessions/{session}', danger=True)
@@ -7669,6 +7692,16 @@ TESTENV_ROUTES = (
                                                               'its summary.', (200, 400, 403, 404, 503)),
     ('POST', '/test-sessions/{session}/extend', 'manage', 'Extend a session: {minutes?} (default 120), never past 6 h from '
                                                           'its creation.', (200, 400, 404, 409, 413, 500, 503)),
+    ('POST', '/test-sessions/{session}/reset-db', 'manage', 'Put the session\'s database back to what its create loaded and '
+                                                            're-apply what the create applied (make test-prepare with the same '
+                                                            'source and media, then autotest-prepare) without a re-clone, '
+                                                            'rebuild or new containers; no body. 202, step reset-db: poll the '
+                                                            'session (db_reset_step, then db_resets and db_reset_at) and its '
+                                                            'log. 409 while a run runs, when the session is not ready or '
+                                                            'already resetting. Queued runs wait and start after it. A failure '
+                                                            'after the database was touched ends the session (failed, step '
+                                                            'reset-db, error); one before it leaves the session ready with '
+                                                            'db_reset_error.', (202, 400, 404, 409, 500, 503)),
     ('DELETE', '/test-sessions/{session}', 'manage', 'Destroy a session (its run is cancelled, its queue too): 202, status '
                                                      'destroying.',
      (202, 400, 404, 500, 503)),
@@ -7939,6 +7972,9 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
     if route == '/test-sessions/{session}' and method == 'DELETE':
         status, data = test_session_helper(['destroy', ('--id', session), ('--by', caller)])
         return (202 if status == 200 else status), data, f'destroy id={session} status={status}'
+    if route == '/test-sessions/{session}/reset-db':
+        status, data = test_session_helper(['reset-db', ('--id', session), ('--by', caller)])
+        return (202 if status == 200 else status), data, f'reset-db id={session} status={status}'
     if not isinstance(body, dict):
         return 400, {'error': 'the body must be a JSON object (Content-Type: application/json)', 'status': 400}, None
     if route == '/test-sessions':
@@ -8359,6 +8395,14 @@ TESTENV_SCHEMAS = {
                                                                       'changed since the last session on its host'},
         'ttl_minutes': {'type': ['integer', 'null'], 'description': 'its idle time: how long it lives from its last run'},
         'auto_extensions': {'type': ['integer', 'null'], 'description': 'how often it extended itself while busy'},
+        'db_resets': {'type': ['integer', 'null'], 'description': 'how many database resets finished (POST .../reset-db)'},
+        'db_reset_at': {'type': ['string', 'null'], 'format': 'date-time', 'description': 'when the last reset finished'},
+        'db_reset_started_at': {'type': ['string', 'null'], 'format': 'date-time'},
+        'db_reset_step': {'type': ['string', 'null'], 'description': 'while step is reset-db: setup-update, prepare, build, '
+                                                                    'test-prepare, autotest-prepare or check'},
+        'db_reset_by': {'type': ['string', 'null']},
+        'db_reset_error': {'type': ['string', 'null'], 'description': 'a reset that failed before it changed anything: '
+                                                                     'the session stays ready'},
         'auto_extended_at': {'type': ['string', 'null'], 'format': 'date-time'},
         'busy_max_expires_at': {'type': ['string', 'null'], 'format': 'date-time',
                                 'description': 'its absolute limit (TEST_SESSION_BUSY_MAX_MINUTES from its creation; '
@@ -8476,6 +8520,7 @@ TESTENV_SCHEMAS = {
         'env_ref': {'type': 'string', 'description': 'a branch, tag or commit of the environment repository'},
         'shop_ref': {'type': 'string', 'description': 'a branch, tag or commit of the code'},
         'ttl_minutes': {'type': 'integer', 'minimum': 1}, 'client_run_id': {'type': 'string', 'pattern': '^[A-Za-z0-9._:-]{1,100}$'}}},
+    'ResetDbRequest': {'type': 'object', 'properties': {}, 'description': 'no body is needed'},
     'ExtendRequest': {'type': 'object', 'properties': {'minutes': {'type': 'integer', 'minimum': 1, 'default': 120}}},
     'SnapshotRequest': {'type': 'object', 'required': ['path'], 'properties': {
         'path': {'type': 'string', 'description': 'a path of the site, one leading /'}, 'role': {'const': 'guest'}}},
@@ -8507,6 +8552,7 @@ TESTENV_SCHEMAS = {
 # The request body of each POST of TESTENV_ROUTES (the server's own actions: ADMIN_BODIES): the OpenAPI document's and
 # what the web UI's parity test (tests/test_ui.py) holds each form against.
 TESTENV_REQUESTS = {'/test-sessions': 'SessionRequest', '/test-sessions/{session}/extend': 'ExtendRequest',
+                    '/test-sessions/{session}/reset-db': 'ResetDbRequest',
                     '/test-sessions/{session}/snapshot': 'SnapshotRequest', '/snapshots': 'SiteSnapshotRequest',
                     '/media-sets/refresh': 'MediaRefreshRequest', '/runs': 'RunRequest', '/runs/cancel': 'CancelKeyRequest'}
 # The request bodies of the server's own actions (admin_request).
@@ -8606,7 +8652,8 @@ def testenv_openapi():
         if method == 'POST' and route != '/runs/{run}/cancel':
             schema = {'$ref': f'#/components/schemas/{TESTENV_REQUESTS[route]}'} if route in TESTENV_REQUESTS else {'type': 'object'}
             schema = ADMIN_BODIES.get(route, schema)
-            operation['requestBody'] = {'required': route not in ('/test-sessions/{session}/extend', '/setup/update',
+            operation['requestBody'] = {'required': route not in ('/test-sessions/{session}/extend',
+                                                                  '/test-sessions/{session}/reset-db', '/setup/update',
                                                                   '/server/update'),
                                         'content': {'application/json': {'schema': schema}}}
         paths.setdefault(API_PREFIX + route, {})[method.lower()] = operation

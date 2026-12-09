@@ -956,6 +956,7 @@ WEB_COUNTERPARTS = {
     ('GET', '/test-sessions/{session}/log'): ('page', '/testenv/sessions/{session}/log'),
     ('GET', '/test-sessions/{session}/diagnostics'): ('page', '/testenv/sessions/{session}/diagnostics'),
     ('POST', '/test-sessions/{session}/extend'): ('action', '/testenv/project/{project}', 'testenv-extend'),
+    ('POST', '/test-sessions/{session}/reset-db'): ('action', '/testenv/project/{project}', 'testenv-reset-db'),
     ('DELETE', '/test-sessions/{session}'): ('action', '/testenv/project/{project}', 'testenv-destroy'),
     ('POST', '/test-sessions/{session}/snapshot'): ('action', '/testenv/project/{project}', 'testenv-snapshot'),
     ('POST', '/snapshots'): ('action', '/testenv/project/{project}', 'testenv-snapshot'),
@@ -2250,6 +2251,47 @@ class WebUiTest(Worker):
         self.assertIn("creating", body)
         self.assertIn('name="action" value="testenv-destroy"', body, "a live session: destroy and extend")
         self.assertEqual(self.request("POST", "/run", {"csrf": self.csrf(), "pending": pending})[0], 400, "single use")
+
+    def test_a_database_reset_has_its_form_its_route_and_the_errors_of_the_helper(self):
+        self.testenv_fixture()
+        self.write_session(status="creating")
+        status, _, body = self.request("GET", "/testenv/project/alpha_shop")
+        self.assertNotIn('value="testenv-reset-db"', body, "the form is not offered before the session is ready")
+        self.write_session()
+        status, _, body = self.request("GET", "/testenv/project/alpha_shop")
+        self.assertIn('name="action" value="testenv-reset-db"', body)
+        self.assertIn("POST /api/v1/test-sessions/{session}/reset-db", body)
+        self.write_session(step="reset-db", db_reset_step="test-prepare")
+        self.assertRegex(self.request("GET", "/testenv/project/alpha_shop")[2], r"Database reset</th><td><span class=\"warn\">running</span> "
+                                                                                 r"<span class=\"muted\">test-prepare")
+        self.write_session(db_resets=2, db_reset_at=1700000500)
+        self.assertIn("2× · last 2023-11-14", self.request("GET", "/testenv/project/alpha_shop")[2])
+        self.write_session()
+        form = {"action": "testenv-reset-db", "project": "alpha_shop", "session": "ts-0123456789ab", "csrf": self.csrf()}
+        self.assertEqual(self.request("POST", "/preview", {**form, "session": "../x"})[0], 400)
+        status, _, body = self.request("POST", "/preview", form)
+        self.assertEqual(status, 200, body)
+        self.assertIn("POST /api/v1/test-sessions/ts-0123456789ab/reset-db", body)
+        self.assertEqual(self.sudo_calls("test-session reset-db"), [], "nothing is asked before Run")
+        # The session has no clone here, so the helper refuses it: its 409 reaches the web page, not a worker.
+        pending = re.search(r'name="pending" value="([^"]+)"', body)[1]
+        status, _, body = self.request("POST", "/run", {"csrf": self.csrf(), "pending": pending})
+        self.assertIn(status, (200, 303, 409), body)
+        self.assertTrue(self.sudo_calls("test-session reset-db"))
+        # The API route: 404 for an unknown session, 409 while the session is not ready, and 202 where the helper accepts.
+        viewer, _ = self.user_with("viewer", testenv="view")
+        self.assertEqual(self.request("POST", "/preview", {**form, "csrf": self.csrf()}, login=viewer)[0], 403)
+        web_ui = load_web_ui()
+        accepted = {"session": {"id": "ts-0123456789ab", "step": "reset-db"}}
+        with patch.object(web_ui, "test_session_helper", lambda arguments, *more, **keywords: (200, accepted)) as _:
+            status, data, audit = web_ui.testenv_request("POST", "/test-sessions/{session}/reset-db",
+                                                         {"{session}": "ts-0123456789ab"}, {}, None, "token:agent")
+        self.assertEqual((status, data), (202, accepted))
+        self.assertIn("reset-db id=ts-0123456789ab", audit)
+        for code in (404, 409):
+            with patch.object(web_ui, "test_session_helper", lambda arguments, *more, **keywords: (code, {"error": "x", "status": code})):
+                self.assertEqual(web_ui.testenv_request("POST", "/test-sessions/{session}/reset-db",
+                                                        {"{session}": "ts-0123456789ab"}, {}, None, "t")[0], code)
 
     def test_a_report_and_a_log_are_rendered_safely(self):
         self.testenv_fixture()

@@ -1712,7 +1712,7 @@ runs without SSH (below: "The server's own actions"); everything else in it chan
 An agent gets an isolated ENV=test of a project on this server (a **session**), runs the project's Playwright tests there
 or against the real STAGE/LIVE site (a **run**), and looks at a page without a browser of its own (a **snapshot**). The
 work is done by `bin/test-session`, which the UI runs as root through its sudo rule. As root it accepts only the public
-commands (`create`, `list`, `show`, `extend`, `destroy`, `run`, `snapshot`, `run-show`, `runs`, `artifact`, `cancel`,
+commands (`create`, `list`, `show`, `extend`, `destroy`, `reset-db`, `run`, `snapshot`, `run-show`, `runs`, `artifact`, `cancel`,
 `cancel-key`, `session-report`, `reconcile`; a run's request only on stdin, at most 2 MiB), reads the storage states only root may read,
 and runs itself again as the `setup` account; on a systemd host every command runs in a transient scope of the slice
 `setup_server_tests.slice` with `MemoryMax=TEST_WORKER_MEMORY_MB` (1536), no swap and at most 1024 tasks, which its
@@ -1945,6 +1945,28 @@ when the work ahead of it does not fit says so in its `note`. Runs a destroy or 
 `run_estimate_s`, `basis`, `fits`, `left_s`); the UI its expiry, "extended automatically while busy", the absolute
 limit with the time left, the queue's estimate and a warning when it does not fit. The compose project name is kept in `session.json`, the command a
 create is running too, so a destroy or the timer stops it.
+- **Resetting the database** (`POST /test-sessions/{id}/reset-db`, the session page's *Reset the database*): a leftover row of
+  a test case that stopped early would poison every later run of a session, and a new session takes about 20 minutes (clone,
+  image build, load, prepare). The reset puts the database back without a re-clone, a rebuild of the stack or new
+  containers: the answer is `202` with the session at `step: "reset-db"` (its status stays `ready`; `db_reset_step` says
+  where it is) and a background worker, in the same `setup_server_tests.slice` scope as every test command, does what the
+  create did to the database, in this order: waits while a setup update holds new work (`db_reset_step: setup-update`);
+  on a remote test target copies setup there; builds the images first only when setup changed since the session was made
+  (`make build`, as the create does); `make test-prepare` with the source the create loaded (the session's own copy of
+  its DB backup, or the data set) and its media set, which reloads the database and runs setup's after-import SQL (common,
+  the environment's, `after-import/test`, the project's own), the one-time scripts and the after-load scripts; `make
+  autotest-prepare` for a session with the shared test framework (fresh accounts, the attestation and markers) and sets
+  `autotest_prepared_at`; then the same network and steady-stack checks as the create. On a remote test target every make runs
+  there as the create's does. Each step is a line of the session's log. Done: `step` is null again, `db_reset_at` and
+  `db_resets` (a count) are set, the idle time starts from now and the queue resumes. While it runs the session counts as busy
+  (it extends itself like a session with a run, up to `TEST_SESSION_BUSY_MAX_MINUTES`). `409`: a run is running or cancelling
+  (`run_active`), the session is not `ready` (`session_not_ready`), a reset runs already (`reset_in_progress`); `404` for an
+  unknown session. Runs queued meanwhile stay queued (`queue_note` says why) and start after the reset; a snapshot is
+  refused (`session_resetting`). *Failure:* a reset that fails before it changed anything (the session's stored backup copy
+  or media is gone) leaves the session `ready` with `db_reset_error`; a reset that fails once `make test-prepare` has
+  started (a half-loaded database would mislead every later run) ends the session like a failed create: diagnostics, queue
+  cancelled, status `destroying` then `failed`, `step: "reset-db"`, `error` saying where and why; create the next one. A
+  reset whose process vanishes (a host restart) ends the same way. A destroy or the absolute limit stops a reset.
 - **`expired`**: the timer reached `expires_at` and tore the session down itself. **`destroyed`**: the same after a
   `DELETE`, or by the timer when free space under `$WORK` or Docker's data root fell below `TEST_DISK_FLOOR_MB` (4096) or
   the session's tree grew over `TEST_SESSION_TREE_MB` (12288; what `setup` can read of it) – `error` says why.
@@ -2229,6 +2251,7 @@ schemas):
 | `GET /test-sessions/{id}/log` | testenv: manage | `{"log", "offset", "next_offset", "size", "eof"}`: a page of the session's log as for a run (`?offset=&limit=`, whole lines, credentials redacted): the create's steps, `make test-prepare` with the data set, the media set and the after-load scripts' output, why it failed; an ended session's for 24 h. The UI: the session's *Log* (`/testenv/sessions/{id}/log`, the last page first) |
 | `GET /test-sessions/{id}/diagnostics` | testenv: manage | `{"log", "offset", "next_offset", "size", "eof"}`: a page of a failed create's diagnostics (collected before its teardown: the step, the stack's containers and their logs' ends, the shop's `var/logs`; credentials redacted), as long as its record is readable. The UI: `/testenv/sessions/{id}/diagnostics` |
 | `POST /test-sessions/{id}/extend` | testenv: manage | `200 {"session": Session}`; body `{"minutes": 120}` |
+| `POST /test-sessions/{id}/reset-db` | testenv: manage | `202 {"session": Session}` (no body; `step: "reset-db"`, `db_reset_step`); see *Resetting a session's database* below. `409` (`run_active`, `session_not_ready`, `reset_in_progress`) |
 | `DELETE /test-sessions/{id}` | testenv: manage | `202 {"session": Session}` (status `destroying`; later `destroyed`) |
 | `POST /test-sessions/{id}/snapshot` | testenv: manage | `200 {"run": Run}` with `snapshot`; body `{"path": "/", "role": "guest"}` |
 | `POST /snapshots` | testenv: manage | the same of a real site; body `{"project", "environment": "stage"\|"live", "path"}` |
@@ -2287,7 +2310,7 @@ one repository, the deploy branch, with a code repository of its own that reposi
 root – its `HEAD` as `git symbolic-ref` reads it, the commit when detached; never assumed), `framework`,
 `autotest_prepared_at`, `setup` (`commit`, `tag` it was created with), `setup_rebuilt`, `ttl_minutes`, `auto_extensions`,
 `auto_extended_at`, `busy_max_expires_at`, `queue` (a live one's), `diagnostics` (a failed create's,
-above). Run fields beyond those:
+above), `db_resets`, `db_reset_at`, `db_reset_started_at`, `db_reset_step`, `db_reset_by`, `db_reset_error` (database reset, above). Run fields beyond those:
 `step`, `session`/`environment`, `url`, `tests_commit`, `shop_commit`, `cancelled_by`, `grep`/`grep_invert` (what
 Playwright got), `files`, `deploy_check`, `stage_write_safe`, `patch_sha256`, `patch_files`, `client_run_id`, `roles`,
 `created_by`, `started_at`, `finished_at`, `workers`, `memory_mb`, and when done `summary` `{passed, failed, flaky,
