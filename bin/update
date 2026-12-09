@@ -35,10 +35,12 @@ RELEASE_TAG='^v[0-9]+\.[0-9]+\.[0-9]+$'
 
 usage() {
     cat <<EOF
-Usage: $0 [--check] [--server-ref REF] [--setup-ref REF]
-  --server-ref REF  move this setup-server checkout ($CHECKOUT) to REF
-  --setup-ref REF   move the shared setup checkout ($SETUP) to REF
-  --check           fetch and show what would change; change no checkout
+Usage: $0 [--check] [--allow-downgrade] [--force] [--server-ref REF] [--setup-ref REF]
+  --server-ref REF   move this setup-server checkout ($CHECKOUT) to REF
+  --setup-ref REF    move the shared setup checkout ($SETUP) to REF
+  --allow-downgrade  allow --setup-ref to move setup to an older version/non-ancestor or lose a live session's capability
+  --force            allow --setup-ref to mutate setup while live test sessions are active
+  --check            fetch and show what would change; change no checkout
 REF is a tag (preferred), a branch of origin or a commit id. setup off a vX.Y.Z tag is for stage only:
 prod releases need setup on a release tag. A pipeline step that runs refuses the update. When setup moves, new
 test-session work is held and the update waits for the test sessions' running makes (up to
@@ -354,11 +356,84 @@ give_back() {  # return every moved checkout; print the manual commands for thos
     exit 2
 }
 
+setup_capabilities_at() {  # SETUP_CAPABILITIES declared at a setup commit (data only)
+    { git_in setup show "$1:docker/project.mk" 2>/dev/null || true; } \
+        | sed -n 's/^SETUP_CAPABILITIES[[:space:]]*:\{0,1\}=[[:space:]]*//p' | head -n 1
+}
+setup_version_at() {  # VERSION file at a setup commit (semver X.Y.Z or empty)
+    local ver
+    ver=$({ git_in setup show "$1:VERSION" 2>/dev/null || true; } | tr -d '[:space:]')
+    [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && echo "$ver" || true
+}
+live_test_sessions() {  # live test sessions: "<commit-or--> <id> <project> <status>"
+    local work
+    work=$(test_work)
+    python3 - "$work/test-sessions" <<'PYTHON'
+import glob, json, os, re, sys
+for path in sorted(glob.glob(os.path.join(sys.argv[1], '*', 'session.json'))):
+    try:
+        with open(path) as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        print('? - ' + os.path.basename(os.path.dirname(path)) + ' unknown')
+        continue
+    status = data.get('status')
+    if status in ('creating', 'ready', 'destroying'):
+        commit = (data.get('setup') or {}).get('commit') if isinstance(data.get('setup'), dict) else None
+        commit = commit if isinstance(commit, str) and re.fullmatch(r'[0-9a-f]{40}', commit) else '-'
+        print(f"{commit} {data.get('id') or '-'} {data.get('project') or os.path.basename(os.path.dirname(path))} {status}")
+PYTHON
+}
+check_setup_guards() {  # check_setup_guards REF CURRENT TARGET ALLOW_DOWNGRADE FORCE
+    local ref=$1 current=$2 target=$3 allow=$4 force=$5
+    local problems=() live=() cur_ver tgt_ver back wanted commit sid project status capability lost
+    back=$(git_in setup rev-list --count "$target..$current")
+    if ! git_in setup merge-base --is-ancestor "$current" "$target"; then
+        problems+=("$ref is not a descendant of the checkout ($(label setup "$current")): it moves setup $(commits "$back") back")
+    fi
+    cur_ver=$(setup_version_at "$current")
+    tgt_ver=$(setup_version_at "$target")
+    if [ -n "$cur_ver" ] && [ -n "$tgt_ver" ] && [ "$cur_ver" != "$tgt_ver" ] \
+            && [ "$(printf '%s\n%s\n' "$cur_ver" "$tgt_ver" | sort -V | tail -n 1)" = "$cur_ver" ]; then
+        if [ ${#problems[@]} -eq 0 ]; then
+            problems+=("$ref ($tgt_ver) is older than the installed setup ($cur_ver)")
+        fi
+    fi
+    wanted=" $(setup_capabilities_at "$target") "
+    while read -r commit sid project status; do
+        [ -n "$commit" ] || continue
+        if [ "$commit" = "?" ]; then
+            echo "    note: the test session of $project could not be read: its setup is not compared"
+            continue
+        fi
+        live+=("$sid ($project, $status)")
+        if [ "$commit" != "-" ]; then
+            lost=()
+            for capability in $(setup_capabilities_at "$commit"); do
+                [[ "$wanted" == *" $capability "* ]] || lost+=("$capability")
+            done
+            [ ${#lost[@]} -eq 0 ] || problems+=("$ref lacks ${lost[*]}, which the live test session $sid ($project) was built with")
+        fi
+    done < <(live_test_sessions)
+    if [ ${#problems[@]} -gt 0 ]; then
+        for problem in "${problems[@]}"; do echo "    downgrade: $problem"; done
+        [ "$allow" = 1 ] || fail "Refused: setup to $ref is a downgrade (above); --allow-downgrade does it anyway, or choose a newer ref" 65
+        echo "    --allow-downgrade: going ahead"
+    fi
+    if [ ${#live[@]} -gt 0 ]; then
+        for item in "${live[@]}"; do echo "    active session: $item"; done
+        [ "$force" = 1 ] || fail "Refused: live test session(s) are active (${live[*]}): wait for them to end or pass --force" 65
+        echo "    --force: going ahead despite active test session(s)"
+    fi
+}
+
 main() {
-    local check=0 server_ref= setup_ref=
+    local check=0 allow_downgrade=0 force=0 server_ref= setup_ref=
     while [ $# -gt 0 ]; do
         case "$1" in
             --check) check=1 ;;
+            --allow-downgrade) allow_downgrade=1 ;;
+            --force) force=1 ;;
             --server-ref) server_ref=${2:?--server-ref needs a ref}; shift ;;
             --setup-ref) setup_ref=${2:?--setup-ref needs a ref}; shift ;;
             -h|--help) usage; exit 0 ;;
@@ -406,6 +481,9 @@ $changes"
         [ "$target" = "$previous" ] && continue
         if [ "$side" = server ]; then server_target=$target; else setup_target=$target; fi
     done
+    if [ -n "$setup_target" ]; then
+        check_setup_guards "$setup_ref" "$setup_previous" "$setup_target" "$allow_downgrade" "$force"
+    fi
     setup_expected=${setup_target:-$setup_previous}
     if systemctl is-active --quiet "$RUNNER"; then
         runner_before=$(runner_pid)

@@ -3422,13 +3422,18 @@ class WebUiTest(Worker):
         for tag in ("master", "v10.4", 7):
             with self.subTest(tag=tag):
                 self.assertEqual(self.json_call("POST", "/api/v1/setup/update", updater, {"tag": tag})[0], 400)
-        for body in ({"tag": "v10.4.0", "allow_downgrade": "yes"}, {"ref": "origin/master", "allow_downgrade": True}):
+        for body in ({"tag": "v10.4.0", "allow_downgrade": "yes"}, {"tag": "v10.4.0", "force": "yes"}):
             with self.subTest(body=body):
                 self.assertEqual(self.json_call("POST", "/api/v1/setup/update", updater, body)[0], 400)
         status, _, answer = self.json_call("POST", "/api/v1/setup/update", updater, {"tag": "v10.3.0", "allow_downgrade": True,
-                                                                                    "check": True})
+                                                                                    "force": True, "check": True})
         self.assertEqual(status, 200, answer)
-        self.assertIn(f"{command} --check --allow-downgrade v10.3.0", self.sudo_calls("update-setup"))
+        self.assertIn(f"{command} --check --allow-downgrade --force v10.3.0", self.sudo_calls("update-setup"))
+        status, _, answer = self.json_call("POST", "/api/v1/setup/update", updater, {"ref": "origin/master", "allow_downgrade": True,
+                                                                                    "force": True, "check": True})
+        self.assertEqual(status, 200, answer)
+        self.assertTrue(any("--check --allow-downgrade --force --setup-ref origin/master" in call
+                            for call in self.sudo_calls("bin/update")))
         (self.stubs / "sleep").write_text("2\n")
         status, _, answer = self.json_call("POST", "/api/v1/setup/update", updater, {"tag": "v10.4.0"})
         self.assertEqual(status, 202, answer)

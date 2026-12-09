@@ -1490,10 +1490,15 @@ def plan_update(form, status):
         server_ref = server_ref or 'origin/master'  # the newest Server OPS: the repository has no release tags
     if not server_ref and not setup_ref:
         raise Invalid('Give at least one ref (Server OPS or setup).')
-    arguments = (['--server-ref', server_ref] if server_ref else []) + (['--setup-ref', setup_ref] if setup_ref else [])
+    allow = flag(form, 'allow_downgrade')
+    force = flag(form, 'force')
+    arguments = ((['--allow-downgrade'] if allow else []) + (['--force'] if force else []) +
+                 (['--server-ref', server_ref] if server_ref else []) + (['--setup-ref', setup_ref] if setup_ref else []))
     base = ['sudo', '-n', '-H', '-u', where['admin'], f"{where['checkout']}/bin/update"]
+    danger = ('setup may move back, lose capabilities or mutate while live test sessions are active.'
+              if (allow or force) and setup_ref else None)
     # A move of setup first waits for the test sessions' running makes (at most 30 min), then the health check runs.
-    return Plan('update', 'Update', base + ['--check'] + arguments, base + arguments, timeout=5400)
+    return Plan('update', 'Update', base + ['--check'] + arguments, base + arguments, timeout=5400, danger=danger)
 
 
 def plan_update_setup(form, status):
@@ -1501,13 +1506,15 @@ def plan_update_setup(form, status):
     the release tag given."""
     tag = value(form, 'setup_tag', re.compile(r'v[0-9]+\.[0-9]+\.[0-9]+'), 'setup tag')
     # bin/update-setup refuses a release that moves setup back or lacks a capability a live test session was built with
-    # (its --check too, so the preview has no Run); the explicit --allow-downgrade is this box.
+    # (its --check too, so the preview has no Run); the explicit --allow-downgrade / --force are these boxes.
     allow = flag(form, 'allow_downgrade')
+    force = flag(form, 'force')
     return Plan('update-setup', f'Update setup {"to " + tag if tag else "to the newest"}',
                 # It first waits for the test sessions' running makes, at most 30 min (bin/update-setup).
-                *command('update-setup', (['--allow-downgrade'] if allow else []) + ([tag] if tag else [])), timeout=2400,
-                danger='setup may move back to an older release or lose capabilities live test sessions use: they may '
-                       'fail until setup is moved forward again.' if allow else None)
+                *command('update-setup', (['--allow-downgrade'] if allow else []) + (['--force'] if force else []) +
+                         ([tag] if tag else [])), timeout=2400,
+                danger='setup may move back to an older release, lose capabilities or mutate while live test sessions '
+                       'are active.' if (allow or force) else None)
 
 
 def plan_pipeline(form, status):
@@ -5356,13 +5363,19 @@ class Page:
             'update-setup', 'setup to a release tag', text('setup_tag', 'setup tag', 'v2.15.0') +
             '<label class="check"><input type="checkbox" name="allow_downgrade" value="yes"> allow a downgrade: a release '
             'that is not a descendant of the checkout, or one without a capability a live test session was built with '
-            '(--allow-downgrade)</label>',
+            '(--allow-downgrade)</label>'
+            '<label class="check"><input type="checkbox" name="force" value="yes"> force mutation while live test '
+            'sessions are active (--force)</label>',
             note='Release tags only (vX.Y.Z); a new MAJOR too. A new MAJOR (e.g. v6.0.0) is never taken by itself: '
-                 'move the projects\' pipelines and deploy scripts with it (setup\'s RELEASES). Going back is refused (the '
-                 'preview says why) unless the box is ticked.', command='bin/update-setup [--allow-downgrade] vX.Y.Z')
+                 'move the projects\' pipelines and deploy scripts with it (setup\'s RELEASES). Going back or mutating '
+                 'with active sessions is refused unless ticked.', command='bin/update-setup [--allow-downgrade] [--force] vX.Y.Z')
         if where['checkout']:
             body += self.form('update', 'Server OPS and setup together',
-                              text('server_ref', 'Server OPS ref', 'origin/master') + text('setup_ref', 'setup ref', 'v2.14.1'),
+                              text('server_ref', 'Server OPS ref', 'origin/master') + text('setup_ref', 'setup ref', 'v2.14.1') +
+                              '<label class="check"><input type="checkbox" name="allow_downgrade" value="yes"> allow a '
+                              'setup downgrade (--allow-downgrade)</label>'
+                              '<label class="check"><input type="checkbox" name="force" value="yes"> force setup mutation '
+                              'while live test sessions are active (--force)</label>',
                               note='A tag, an origin branch or a commit; with a health check and rollback.', command='bin/update')
         body += '</div></details>'
         return self.layout('Update', body, section='update')
@@ -8392,13 +8405,16 @@ def admin_request(method, route, places, query, body, caller, client):
                 return 400, {'error': 'give tag (a release, bin/update-setup) or ref (bin/update --setup-ref), not both',
                              'status': 400}, None
             allow = body.get('allow_downgrade', False)
-            if not isinstance(allow, bool) or (allow and ref is not None):
-                return 400, {'error': 'allow_downgrade: true or false, with tag (bin/update-setup)', 'status': 400}, None
+            if not isinstance(allow, bool):
+                return 400, {'error': 'allow_downgrade: true or false', 'status': 400}, None
+            force = body.get('force', False)
+            if not isinstance(force, bool):
+                return 400, {'error': 'force: true or false', 'status': 400}, None
             if ref is None:
-                return setup_update_tag(tag, check_only, caller, client, allow)
+                return setup_update_tag(tag, check_only, caller, client, allow, force)
             if not isinstance(ref, str):
                 raise Invalid('ref: a branch of origin (origin/master), a tag or a commit id')
-            plan = admin_update_plan('setup_ref', ref, 'setup ref')
+            plan = admin_update_plan('setup_ref', ref, 'setup ref', allow=allow, force=force)
             what, poll = f'setup-update ref={ref}', '/setup/update/{job}'
         elif route == '/server/update':
             ref = body.get('ref', 'origin/master')
@@ -8466,20 +8482,26 @@ class Unavailable(Exception):
     """The server cannot do an action now (its setup is incomplete): 503."""
 
 
-def admin_update_plan(key, ref, label):
+def admin_update_plan(key, ref, label, allow=False, force=False):
     """bin/update with --server-ref or --setup-ref, the Update page's plan."""
     if not installation()['checkout']:
         raise Unavailable('the admin clone is unknown (install.env has no CHECKOUT/ADMIN): run sudo bin/install-ui from it')
     if not ref:
         raise Invalid(f'{label}: a branch of origin (origin/master), a tag or a commit id')
-    return plan_update({key: ref}, None)
+    form = {key: ref}
+    if allow:
+        form['allow_downgrade'] = 'yes'
+    if force:
+        form['force'] = 'yes'
+    return plan_update(form, None)
 
 
-def setup_update_tag(tag, check_only, caller, client, allow=False):
-    """POST /setup/update {tag?, allow_downgrade?}: bin/update-setup as a job, as the Update page's form runs it."""
+def setup_update_tag(tag, check_only, caller, client, allow=False, force=False):
+    """POST /setup/update {tag?, allow_downgrade?, force?}: bin/update-setup as a job, as the Update page's form runs it."""
     if tag is not None and (not isinstance(tag, str) or not SETUP_TAG.fullmatch(tag)):
         return 400, {'error': 'tag: a setup release tag vX.Y.Z (or none: the newest of its MAJOR version)', 'status': 400}, None
-    plan = plan_update_setup({**({'setup_tag': tag} if tag else {}), **({'allow_downgrade': 'yes'} if allow else {})}, None)
+    plan = plan_update_setup({**({'setup_tag': tag} if tag else {}), **({'allow_downgrade': 'yes'} if allow else {}),
+                              **({'force': 'yes'} if force else {})}, None)
     if check_only:
         code, answer, _ = admin_job(plan, caller, client, check_only=True)
         return code, answer, f'setup-update tag={tag or "newest"} check status={code}'
@@ -8753,10 +8775,11 @@ TESTENV_REQUESTS = {'/test-sessions': 'SessionRequest', '/test-sessions/{session
 ADMIN_BODIES = {
     '/setup/update': {'type': 'object', 'properties': {
         'tag': {'type': 'string', 'pattern': '^v[0-9]+\\.[0-9]+\\.[0-9]+$', 'description': 'a setup release (bin/update-setup)'},
-        'allow_downgrade': {'type': 'boolean', 'description': 'with tag (or none): also a release that is not a descendant of '
-                                                              'the checkout or lacks a capability a live test session was '
-                                                              'built with (bin/update-setup --allow-downgrade); refused '
-                                                              'without it (409 refused)'},
+        'allow_downgrade': {'type': 'boolean', 'description': 'also a release/ref that is not a descendant of '
+                                                              'the checkout, is an older version, or lacks a capability a '
+                                                              'live test session was built with (--allow-downgrade); '
+                                                              'refused without it (409 refused)'},
+        'force': {'type': 'boolean', 'description': 'allow mutating setup while live test sessions are active (--force)'},
         'ref': {'type': 'string', 'description': 'a branch of origin (origin/master), a tag or a commit id (bin/update --setup-ref)'},
         'check': {'type': 'boolean', 'description': 'only the --check'}}},
     '/server/update': {'type': 'object', 'properties': {
