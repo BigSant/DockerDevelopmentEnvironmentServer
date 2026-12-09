@@ -599,6 +599,24 @@ class BackupProjectsTest(BackupFixture):
                       refused.stdout + refused.stderr)
         self.assertFalse((shop / "env/stage.env").exists())
 
+    def test_the_nightly_files_backup_takes_a_files_target_before_its_first_deploy(self):
+        """A files target whose database the nightly backup already takes (never deployed from here: no env/stage.env)
+        gets its files backed up every night too, from its example, instead of "no BACKUP_FILE_PATHS ...; skipped"."""
+        shop = self.files_target_fixture()
+        setup = Path(os.environ["SETUP_DIRECTORY"])
+        (setup / "docker/project_attempts.py").write_text(self.SETUP_ATTEMPTS)
+        (setup / "docker/project_pipeline.py").write_text(self.SETUP_PIPELINE)
+        (shop / "env/stage.env").unlink()
+        (shop / "env/stage.env.example").write_text("BACKUP_FILE_PATHS=img/cms/\n")
+        result = self.run_script("backup-projects", "--files")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("files-backup ENV=stage", self.make_log.read_text())
+        self.assertNotIn("shop: no BACKUP_FILE_PATHS of a deployed environment; skipped", result.stdout)
+        self.assertFalse((shop / "env/stage.env").exists(), "still not deployed from here")
+        (shop / "env/stage.env.example").unlink()
+        skipped = self.run_script("backup-projects", "--files")
+        self.assertIn("no BACKUP_FILE_PATHS of a deployed environment; skipped", skipped.stdout, "no example: as before")
+
     def test_a_files_targets_files_need_setup_7_whose_code_root_is_deploy_path(self):
         """setup before 7.0.0 used DEPLOY_PATH/app/<env>/public for a files target; from 7.0.0 DEPLOY_PATH is the code root.
         With an older setup a files target's files backup is refused (and --check says why); a Docker one is not."""

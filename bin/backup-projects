@@ -216,10 +216,14 @@ def environment_directory(build_root):
 def declared(build_root, kind='daily'):
     """(environment repository, [ENV deployed from here]); for files backups only the ENVs with files to back up. A files
     deploy target's ENV whose DB settings are stored (--store-database) has its database backed up before its first deploy
-    too: storing them declares it."""
+    too: storing them declares it. Its files likewise, when the project has env/<env>.env.example: the nightly files
+    backup then writes env/<env>.env from it for the copy (first_deploy_env), as a backup asked for by name does, instead
+    of skipping a target whose database it backs up every night."""
     directory = environment_directory(build_root)
     environments = [env for env in server_environments(directory) if directory and (
-        (directory / f'env/{env}.env').is_file() or (not is_files(kind) and stored_database(build_root.name, directory, env)))]
+        (directory / f'env/{env}.env').is_file()
+        or (not is_files(kind) and stored_database(build_root.name, directory, env))
+        or (is_files(kind) and files_target(build_root.name, env) and (directory / f'env/{env}.env.example').is_file()))]
     if is_files(kind):
         environments = [env for env in environments if file_paths(directory, env)]
     return directory, environments
