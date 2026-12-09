@@ -27,6 +27,7 @@ def load_config(config_path=None):
     candidates = [base] if base else [
         Path.home() / '.config/setup-server/ops.env',
         Path.home() / '.config/setup-server/config.json',
+        Path.home() / '.config/setup-server/ops-token',
     ]
     for path in candidates:
         if not path or not path.is_file():
@@ -34,6 +35,11 @@ def load_config(config_path=None):
         try:
             text = path.read_text(encoding='utf-8')
         except OSError:
+            continue
+        if path.name == 'ops-token':
+            raw_token = text.strip()
+            if raw_token and '\n' not in raw_token:
+                found.setdefault('token', raw_token)
             continue
         if path.suffix == '.json':
             try:
