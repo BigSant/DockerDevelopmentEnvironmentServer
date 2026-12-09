@@ -2749,6 +2749,23 @@ class WebUiTest(Worker):
         code, _, ok = self.api_call("/api/v1/test-sessions", env_secret, method="GET")
         self.assertEqual(code, 200, ok)
 
+    def test_shard_form_preview_and_run_page_display(self):
+        self.testenv_fixture()
+        self.write_session()
+        status, _, body = self.preview("testenv-run", project="alpha_shop", target="test", session="ts-0123456789ab",
+                                       shard="2/4")
+        self.assertEqual(status, 200, body)
+        self.assertIn("&quot;shard&quot;: &quot;2/4&quot;", body)
+        bad_status, _, _ = self.preview("testenv-run", project="alpha_shop", target="test", session="ts-0123456789ab",
+                                        shard="5/4")
+        self.assertEqual(bad_status, 400)
+        self.write_run("run-0123456789ab", shard="2/4", workers=2, cpus=3, memory_mb=1536,
+                       note="projects omits project-alone: serial tests in project-alone will not run")
+        page = self.request("GET", "/testenv/runs/run-0123456789ab")[2]
+        self.assertIn("shard: <code>2/4</code>", page)
+        self.assertIn("3 CPUs", page)
+        self.assertIn("projects omits project-alone", page)
+
     def test_the_overview_says_how_many_docker_networks_are_free_and_warns_when_few_are(self):
         (self.stubs / "networks.ls").write_text("".join(f"{index:012x}\n" for index in range(29)))
         (self.stubs / "networks.inspect").write_text("".join(

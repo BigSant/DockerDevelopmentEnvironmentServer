@@ -1679,6 +1679,14 @@ def plan_testenv_run(form, status):
     if workers:
         # empty: the project's AUTOTEST_WORKERS_DEFAULT (env/common.env), else 1 (a session with the framework: auto)
         body['workers'] = workers if workers == 'auto' else int(workers)
+    shard = value(form, 'shard', re.compile(r'([1-9][0-9]{0,2})/([1-9][0-9]{0,2})'), 'Shard (i/N, e.g. 1/4)')
+    if shard:
+        if kind != 'e2e':
+            raise Invalid('Shard: goes with kind e2e only.')
+        idx, total = (int(part) for part in shard.split('/'))
+        if not (1 <= idx <= total <= 100):
+            raise Invalid('Shard: i/N with 1 <= i <= N <= 100 (e.g. 1/4).')
+        body['shard'] = shard
     projects = form.get('projects', '').replace(',', ' ').split()
     if projects:
         if len(projects) > 10 or len(set(projects)) != len(projects) or \
@@ -5987,7 +5995,8 @@ class Page:
         if run.get('test_kind') and run['test_kind'] != 'e2e':
             shown.append(f'kind: <code>{e(run["test_kind"])}</code>')
         for key, label in (('grep', 'grep'), ('grep_invert', 'skip'), ('files', 'files'), ('projects', 'projects'),
-                           ('tests_ref', 'tests_ref'), ('rerun_failed', 'rerun of'), ('rerun_not_run', 'not run of')):
+                           ('shard', 'shard'), ('tests_ref', 'tests_ref'), ('rerun_failed', 'rerun of'),
+                           ('rerun_not_run', 'not run of')):
             given = run.get(key)
             if given:
                 shown.append(f'{label}: <code>{e(" ".join(given) if isinstance(given, list) else given)}</code>')
@@ -6354,6 +6363,7 @@ class Page:
                            f'<label><span>Target</span><select name="target">{targets}</select></label>' +
                            f'<label><span>Kind (test)</span><select name="kind">{kinds}</select></label>' +
                            self.text_field('workers', 'Workers (1–8 or auto; empty: the project\'s default)', 'default') +
+                           self.text_field('shard', 'Shard (optional, i/N)', '1/4') +
                            self.text_field('grep', 'Only tests matching (grep, optional)', '@smoke|cart') +
                            self.text_field('grep_invert', 'Skip tests matching (grep_invert, optional)', '@slow') +
                            '<label><span>Spec files (optional, one per line, FILE[:LINE])</span><textarea name="files" '
@@ -8079,7 +8089,7 @@ def testenv_intent(method, route, places, body):
     """The audit line of a change before it is made (what is asked; never a patch or a storage state)."""
     body = body if isinstance(body, dict) else {}
     keys = ('project', 'db', 'set', 'env_ref', 'shop_ref', 'target', 'environment', 'session', 'client_run_id', 'path',
-            'minutes', 'kind', 'rerun_failed', 'rerun_not_run', 'tests_ref', 'report', 'tag', 'ref', 'branch')
+            'minutes', 'kind', 'shard', 'rerun_failed', 'rerun_not_run', 'tests_ref', 'report', 'tag', 'ref', 'branch')
     # A page path without its query string (it may carry a token); nothing else free-form is logged.
     shown = ' '.join(f'{key}={(str(body[key]).split("?")[0] if key == "path" else str(body[key]))[:100]}' for key in keys
                      if isinstance(body.get(key), (str, int)) and not isinstance(body.get(key), bool))
@@ -8657,6 +8667,8 @@ TESTENV_SCHEMAS = {
         'test_kind': {'type': 'string', 'description': 'e2e or the check kind (make test kind=<kind>)'},
         'selection': {'type': ['object', 'null'], 'description': 'a check kind\'s area, module, asana, changed, suite, case'},
         'projects': {'type': 'array', 'items': {'type': 'string'}, 'description': 'Playwright projects'},
+        'shard': {'type': 'string', 'pattern': '^[1-9][0-9]{0,2}/[1-9][0-9]{0,2}$', 'description': 'Playwright shard (i/N)'},
+        'warnings': {'type': 'array', 'items': {'type': 'string'}, 'description': 'non-fatal selection warnings'},
         'report': {'type': 'string', 'enum': ['add', 'new'], 'description': 'how it wrote the session\'s unified report'},
         'rerun_failed': {'type': 'string', 'description': 'the run whose failed tests it runs again'},
         'rerun_not_run': {'type': 'string', 'description': 'the stopped run whose tests that never started it runs'},
@@ -8721,6 +8733,8 @@ TESTENV_SCHEMAS = {
         **{name: {'type': 'string', 'description': 'a check kind\'s selection (setup refuses one the kind does not take)'}
            for name in ('area', 'module', 'asana', 'changed', 'suite', 'case')},
         'projects': {'type': 'array', 'items': {'type': 'string'}, 'maxItems': 10},
+        'shard': {'type': 'string', 'pattern': '^[1-9][0-9]{0,2}/[1-9][0-9]{0,2}$',
+                  'description': 'Playwright shard (i/N with 1 <= i <= N <= 100)'},
         'report': {'type': 'string', 'enum': ['add', 'new']},
         'rerun_failed': {'type': 'string', 'pattern': '^run-[0-9a-f]{12}$'},
         'rerun_not_run': {'type': 'string', 'pattern': '^run-[0-9a-f]{12}$',

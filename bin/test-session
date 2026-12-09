@@ -144,6 +144,7 @@ CHECK_KIND = re.compile(r'[a-z][a-z0-9-]{0,39}')
 SELECTORS = ('area', 'module', 'asana', 'changed', 'suite', 'case')  # make test kind=<kind>'s selection arguments
 SELECTOR_VALUE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._#:@/^~-]{0,199}')
 PLAYWRIGHT_PROJECT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,39}')
+SHARD = re.compile(r'([1-9][0-9]{0,2})/([1-9][0-9]{0,2})')
 REPORT_MODES = ('add', 'new')
 REPORT_DIRECTORY = 'report'  # the unified run report (tf report), below .generated/test/data/playwright; kept across runs
 FRAMEWORK_CONTENT = ('modules', 'core', 'theme', 'mocks')  # a tests_ref's spec directories (data only)
@@ -4014,7 +4015,7 @@ def autotest_fields(request, session):
         chosen[name] = value
     if kind != 'e2e':
         for key in ('grep', 'grep_invert', 'files', 'patch', 'projects', 'rerun_failed', 'rerun_not_run', 'tests_ref',
-                    'storage_states', 'workers'):
+                    'storage_states', 'workers', 'shard'):
             if request.get(key) is not None:
                 raise Refusal(400, f'{key} goes with kind e2e; a check kind is narrowed by '
                                    f'{", ".join(SELECTORS)}')
@@ -4065,6 +4066,29 @@ def check_files(files):
     return files
 
 
+def check_shard(value):
+    """Validate optional Playwright shard string i/N with 1 <= i <= N <= 100."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise Refusal(400, 'shard: i/N with 1 <= i <= N <= 100 (e.g. 1/4)')
+    match = SHARD.fullmatch(value)
+    if not match or not (1 <= int(match[1]) <= int(match[2]) <= 100):
+        raise Refusal(400, 'shard: i/N with 1 <= i <= N <= 100 (e.g. 1/4)')
+    return value
+
+
+def alone_warning(projects):
+    """Warn when Playwright projects include 'project' or 'candidate' without its '-alone' counterpart."""
+    if not isinstance(projects, list) or not projects:
+        return None
+    missing = [f'{name}-alone' for name in ('project', 'candidate') if name in projects and f'{name}-alone' not in projects]
+    if not missing:
+        return None
+    joined = ', '.join(missing)
+    return f'projects omits {joined}: serial tests in {joined} will not run'
+
+
 def read_storage_states(request, environment):
     """{role: the file's text} of the request's storage_states (Vault's handoff files), each checked as root: a regular
     file (opened without following a symlink), at most STATE_LIMIT bytes, written within TEST_STORAGE_STATE_MAX_AGE
@@ -4111,7 +4135,7 @@ def run_dir(identifier):
 # What "view" sees of a run that used storage states: its outcome in numbers, never text a page could have put there.
 VIEW_ONLY = ('id', 'kind', 'status', 'target', 'project', 'environment', 'session', 'client_run_id', 'summary', 'roles',
              'created_at', 'started_at', 'finished_at', 'executed', 'env_commit', 'tests_commit', 'workers', 'test_kind',
-             'position', 'report')
+             'position', 'report', 'shard')
 
 
 def public_run(data, full=True, positions=None):
@@ -4122,8 +4146,8 @@ def public_run(data, full=True, positions=None):
                                             'files', 'deploy_check', 'stage_write_safe', 'patch_sha256', 'patch_files', 'oom',
                                             'client_run_id', 'step', 'error', 'errors', 'summary', 'tests', 'artifacts',
                                             'created_by', 'roles', 'path', 'snapshot', 'workers', 'memory_mb', 'cpus', 'egress',
-                                            'tests_counts', 'artifacts_total', 'resources', 'note', 'test_kind',
-                                            'selection', 'projects', 'report', 'rerun_failed', 'rerun_not_run', 'tests_ref',
+                                            'tests_counts', 'artifacts_total', 'resources', 'note', 'warnings', 'test_kind',
+                                            'selection', 'projects', 'report', 'shard', 'rerun_failed', 'rerun_not_run', 'tests_ref',
                                             'tests_source', 'specs_commit', 'workers_auto', 'queue_note',
                                             'memory_available_min_mb', 'autotest_retried', 'not_run', 'end_reason', 'audit')}
     shown['actor'] = data.get('actor') or data.get('created_by')
@@ -5070,6 +5094,7 @@ def start_run(request, by, manage, states, kind='run'):
     if kind == 'run':
         grep, invert = selection(target, request, manage)
         data.update(grep=grep, grep_invert=invert, files=check_files(request.get('files')) or None,
+                    shard=check_shard(request.get('shard')),
                     deploy_check=request.get('deploy_check') is True or None,
                     stage_write_safe=(target == 'stage' and request.get('stage_write_safe') is True) or None)
     else:
@@ -5127,6 +5152,12 @@ def start_run(request, by, manage, states, kind='run'):
                 data['files'] = fields['rerun_files']
             data.update({key: value for key, value in fields.items() if key not in ('rerun_grep', 'rerun_files',
                                                                                     'rerun_limit')})
+            warn = alone_warning(data.get('projects'))
+            if warn:
+                data['warnings'] = [*(data.get('warnings') or []), warn]
+                data['note'] = f'{data["note"]}; {warn}' if data.get('note') else warn
+                if not data.get('queue_note'):
+                    data['queue_note'] = warn
             data['specs_commit'] = session.get('tests_commit')
     else:
         if request.get('session'):
@@ -5592,6 +5623,8 @@ def run_worker(identifier):
         # setup's session-autotest-v1: Playwright's projects, the session's unified report, a tests_ref's spec directories.
         if data.get('projects'):
             arguments.append('projects=' + ' '.join(data['projects']))
+        if data.get('shard'):
+            arguments.append(f'shard={data["shard"]}')
         if data.get('report'):
             arguments.append(f'report={run_report(data["report"], results)}')
         if framework_place:

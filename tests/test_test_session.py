@@ -3783,6 +3783,32 @@ class AutotestRunsTest(Base):
         self.assertIn("cpus=4", e2e_args)
         self.assertIn("memory=2048m", e2e_args)
 
+    def test_projects_without_alone_counterpart_emits_warning_and_shard_is_validated_and_passed(self):
+        session = self.ready()
+        # R9b: projects=["project"] without "project-alone" warns without failing.
+        warned = self.run_one(session, projects=["project"], workers=1)
+        self.assertTrue(warned["executed"])
+        self.assertIn("project-alone", warned.get("note") or "")
+        self.assertTrue(any("project-alone" in item for item in (warned.get("warnings") or [])))
+        # With its -alone counterpart: no warning.
+        clean = self.run_one(session, projects=["project", "project-alone"], workers=1)
+        self.assertIsNone(clean.get("warnings"))
+        self.assertNotIn("project-alone", clean.get("note") or "")
+        # R9b: projects=["candidate"] without "candidate-alone" warns too.
+        cand = self.run_one(session, projects=["candidate"], workers=1)
+        self.assertIn("candidate-alone", cand.get("note") or "")
+        # R12a: valid shard passed to make e2e and recorded on run.
+        sharded = self.run_one(session, shard="2/4", workers=1)
+        self.assertEqual(sharded["shard"], "2/4")
+        e2e_args = [args for target, args in self.made if target == "e2e"][-1]
+        self.assertIn("shard=2/4", e2e_args)
+        # R12a: invalid shards refused with 400.
+        for bad in ("0/4", "5/4", "1/0", "1/101", "abc", "1/2/3", 12):
+            with self.subTest(shard=bad):
+                self.refused(400, self.post, session, shard=bad)
+        # R12a: shard refused on non-e2e check kind.
+        self.refused(400, self.post, session, kind="phpstan", shard="1/2")
+
     def test_a_long_poll_answers_when_the_run_is_final(self):
         session = self.ready()
         run = self.post(session)
