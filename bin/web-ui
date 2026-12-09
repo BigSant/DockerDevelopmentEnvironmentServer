@@ -372,7 +372,8 @@ ACTION_SECTIONS = {'pipeline': ('overview',), 'unit': ('overview',), 'remove-pro
                    'tool-access': ('access',), 'tool-bulk': ('access',), 'tool-password': ('access',),
                    'tool-person': ('access',), 'tool-ips': ('access',), 'tool-apply': ('access',),
                    'testenv-create': ('testenv',), 'testenv-run': ('testenv',), 'testenv-cancel': ('testenv',),
-                   'testenv-extend': ('testenv',), 'testenv-reset-db': ('testenv',), 'testenv-destroy': ('testenv',), 'testenv-settings': ('testenv',),
+                   'testenv-extend': ('testenv',), 'testenv-reset-db': ('testenv',), 'testenv-resume': ('testenv',),
+                   'testenv-destroy': ('testenv',), 'testenv-settings': ('testenv',),
                    'testenv-fetch': ('testenv', 'projects'), 'testenv-media': ('testenv',), 'testenv-snapshot': ('testenv',)}
 # Actions that change this host's settings: an administrator's only (the group administrators), whatever the sections.
 ADMIN_ACTIONS = ('testenv-settings',)
@@ -1722,7 +1723,16 @@ def plan_testenv_reset_db(form, status):
     return TestenvPlan('testenv-reset-db', f'Reset the database of the session {session}', 'POST',
                        '/test-sessions/{session}/reset-db', {'{session}': session}, {}, testenv_project_back(project),
                        'The database is loaded again from what the session was created with and the after-import steps run '
-                       'again (minutes); no run may be running, queued runs start after it. If it fails the session ends.')
+                       'again (minutes); no run may be running, queued runs start after it (clearing any poisoned queue pause). '
+                       'If it fails the session ends.')
+
+
+def plan_testenv_resume(form, status):
+    session = value(form, 'session', re.compile(TESTENV_SESSION), 'Session', required=True)
+    project = value(form, 'project', NAME, 'Project', required=True)
+    return TestenvPlan('testenv-resume', f'Resume the paused queue of session {session}', 'POST',
+                       '/test-sessions/{session}/resume', {'{session}': session}, {}, testenv_project_back(project),
+                       'Clears the poisoned state without resetting the database and resumes dispatching queued runs.')
 
 
 def plan_testenv_destroy(form, status):
@@ -1782,7 +1792,7 @@ ACTIONS = {'add-project': plan_add_project, 'remove-project': plan_remove_projec
            'tool-person': plan_tool_person, 'tool-ips': plan_tool_ips, 'tool-apply': plan_tool_apply,
            'testenv-create': plan_testenv_create, 'testenv-run': plan_testenv_run,
            'testenv-cancel': plan_testenv_cancel, 'testenv-extend': plan_testenv_extend,
-           'testenv-reset-db': plan_testenv_reset_db,
+           'testenv-reset-db': plan_testenv_reset_db, 'testenv-resume': plan_testenv_resume,
            'testenv-destroy': plan_testenv_destroy, 'testenv-settings': plan_testenv_settings,
            'testenv-fetch': plan_testenv_fetch, 'testenv-media': plan_testenv_media, 'testenv-snapshot': plan_testenv_snapshot}
 
@@ -5955,6 +5965,7 @@ class Page:
         kind = self.testenv_kind(session.get('status'))
         memory = session.get('memory_mb')
         rows = [('State', badge(session.get('status') or '?', kind) +
+                 (' ' + badge('poisoned', 'bad') if session.get('poisoned') else '') +
                  (f' <span class="muted">step {e(session["step"])}</span>' if session.get('step') else '')),
                 ('Session', (f'<a href="/testenv/sessions/{e(session["id"])}"><code>{e(session["id"])}</code></a>'
                              if re.fullmatch(TESTENV_SESSION, str(session.get('id') or '')) else
@@ -6006,6 +6017,13 @@ class Page:
             rows.append(('Left out', '<span class="muted">of the shop code:</span> '
                                      + ', '.join(f'{e(str(reason)[:100])} {e(count)}' for reason, count in sorted(dropped.items())[:20])))
         rows.append(('Outbound', self.testenv_egress(session.get('egress'), session.get('egress_source'))))
+        if session.get('poisoned'):
+            by_run = session.get('poisoned_by')
+            run_link = (f'<a href="/testenv/runs/{e(by_run)}"><code>{e(by_run)}</code></a>'
+                        if isinstance(by_run, str) and re.fullmatch(TESTENV_RUN, by_run) else e(by_run or 'unknown run'))
+            rows.append(('Poisoned', f'{badge("queue paused", "bad")} by {run_link}'
+                         + (f' at {self.testenv_time(session.get("poisoned_at"))}' if session.get('poisoned_at') else '')
+                         + (f'<br><span class="bad">{e(session["poisoned_reason"])}</span>' if session.get('poisoned_reason') else '')))
         if session.get('step') == 'reset-db':
             rows.append(('Database reset', f'<span class="warn">running</span> <span class="muted">'
                                            f'{e(session.get("db_reset_step") or "starting")}</span>'))
@@ -6184,10 +6202,31 @@ class Page:
                      f'<p><a class="btn" href="{e(testenv_project_back(name))}">All runs and actions →</a></p>')
         return self.layout('Test environments', body, section='testenv')
 
+    def testenv_poisoned_banner(self, session):
+        """Warning callout for a sentinel-poisoned ready session, with Reset DB & resume queue and Resume queue actions."""
+        if not isinstance(session, dict) or session.get('status') != 'ready' or not session.get('poisoned'):
+            return ''
+        sid, project = str(session.get('id') or ''), str(session.get('project') or '')
+        if not re.fullmatch(TESTENV_SESSION, sid) or not NAME.fullmatch(project):
+            return ''
+        by_run = session.get('poisoned_by')
+        run_link = (f'<a href="/testenv/runs/{e(by_run)}"><code>{e(by_run)}</code></a>'
+                    if isinstance(by_run, str) and re.fullmatch(TESTENV_RUN, by_run) else e(by_run or 'a previous run'))
+        reason = f' ({e(session["poisoned_reason"])})' if session.get('poisoned_reason') else ''
+        actions = ''
+        if self.may('testenv-reset-db'):
+            actions += self.button('testenv-reset-db', {'project': project, 'session': sid}, 'Reset DB & resume queue', kind='go')
+        if self.may('testenv-resume'):
+            actions += self.button('testenv-resume', {'project': project, 'session': sid}, 'Resume queue')
+        return (f'<div class="callout bad"><p>{badge("poisoned", "bad")} Queue dispatch is paused because {run_link} '
+                f'stopped on an isolation sentinel check{reason}. Queued runs will not burn until the database is reset '
+                f'or the queue is resumed.</p>' + (f'<div class="controls">{actions}</div>' if actions else '') + '</div>')
+
     def testenv_project(self, name, session, runs, more, page_number, error):
         body = f'<p><a href="/testenv">← Test environments</a> · <a href="/project/{e(name)}">project {e(name)}</a></p>'
         if error:
             body += f'<div class="callout bad"><p>{e(error)}</p></div>'
+        body += self.testenv_poisoned_banner(session)
         body += self.testenv_origin(name, testenv_project_back(name))
         body += self.testenv_media(name)
         body += '<h2>Session</h2>' + self.testenv_session_facts(session)
@@ -6820,6 +6859,7 @@ class Page:
         identifier, project = session['id'], str(session.get('project') or '')
         body = (f'<p><a href="{e(testenv_project_back(project)) if NAME.fullmatch(project) else "/testenv"}">← Tests: '
                 f'{e(project or "?")}</a></p>')
+        body += self.testenv_poisoned_banner(session)
         body += self.testenv_session_facts(session)
         body += (f'<p><a class="btn" href="/testenv/sessions/{e(identifier)}/report">Unified report</a> '
                  f'<a class="btn" href="/testenv/sessions/{e(identifier)}/report.zip">Download report.zip</a> '
@@ -7744,10 +7784,15 @@ TESTENV_ROUTES = (
                                                             'rebuild or new containers; no body. 202, step reset-db: poll the '
                                                             'session (db_reset_step, then db_resets and db_reset_at) and its '
                                                             'log. 409 while a run runs, when the session is not ready or '
-                                                            'already resetting. Queued runs wait and start after it. A failure '
+                                                            'already resetting. Queued runs wait and start after it (clearing '
+                                                            'any poisoned queue pause). A failure '
                                                             'after the database was touched ends the session (failed, step '
                                                             'reset-db, error); one before it leaves the session ready with '
                                                             'db_reset_error.', (202, 400, 404, 409, 500, 503)),
+    ('POST', '/test-sessions/{session}/resume', 'manage', 'Clear a poisoned session\'s paused state without resetting its '
+                                                          'database and resume dispatching queued runs; no body. 200 {session}. '
+                                                          '409 when the session is not ready or is resetting its database.',
+     (200, 400, 404, 409, 500, 503)),
     ('DELETE', '/test-sessions/{session}', 'manage', 'Destroy a session (its run is cancelled, its queue too): 202, status '
                                                      'destroying.',
      (202, 400, 404, 500, 503)),
@@ -8034,6 +8079,9 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
     if route == '/test-sessions/{session}/reset-db':
         status, data = test_session_helper(['reset-db', ('--id', session), ('--by', caller)])
         return (202 if status == 200 else status), data, f'reset-db id={session} status={status}'
+    if route == '/test-sessions/{session}/resume':
+        status, data = test_session_helper(['resume', ('--id', session), ('--by', caller)])
+        return status, data, f'resume id={session} status={status}'
     if not isinstance(body, dict):
         return 400, {'error': 'the body must be a JSON object (Content-Type: application/json)', 'status': 400}, None
     if route == '/test-sessions':
@@ -8462,6 +8510,10 @@ TESTENV_SCHEMAS = {
         'db_reset_by': {'type': ['string', 'null']},
         'db_reset_error': {'type': ['string', 'null'], 'description': 'a reset that failed before it changed anything: '
                                                                      'the session stays ready'},
+        'poisoned': {'type': 'boolean', 'description': 'true when a run stopped on an isolation sentinel check: queue dispatch is paused'},
+        'poisoned_at': {'type': ['string', 'null'], 'format': 'date-time'},
+        'poisoned_by': {'type': ['string', 'null'], 'description': 'the run id that triggered the isolation sentinel failure'},
+        'poisoned_reason': {'type': ['string', 'null'], 'description': 'the isolation sentinel failure reason'},
         'auto_extended_at': {'type': ['string', 'null'], 'format': 'date-time'},
         'busy_max_expires_at': {'type': ['string', 'null'], 'format': 'date-time',
                                 'description': 'its absolute limit (TEST_SESSION_BUSY_MAX_MINUTES from its creation; '
@@ -8580,6 +8632,7 @@ TESTENV_SCHEMAS = {
         'shop_ref': {'type': 'string', 'description': 'a branch, tag or commit of the code'},
         'ttl_minutes': {'type': 'integer', 'minimum': 1}, 'client_run_id': {'type': 'string', 'pattern': '^[A-Za-z0-9._:-]{1,100}$'}}},
     'ResetDbRequest': {'type': 'object', 'properties': {}, 'description': 'no body is needed'},
+    'ResumeRequest': {'type': 'object', 'properties': {}, 'description': 'no body is needed'},
     'ExtendRequest': {'type': 'object', 'properties': {'minutes': {'type': 'integer', 'minimum': 1, 'default': 120}}},
     'SnapshotRequest': {'type': 'object', 'required': ['path'], 'properties': {
         'path': {'type': 'string', 'description': 'a path of the site, one leading /'}, 'role': {'const': 'guest'}}},
@@ -8612,6 +8665,7 @@ TESTENV_SCHEMAS = {
 # what the web UI's parity test (tests/test_ui.py) holds each form against.
 TESTENV_REQUESTS = {'/test-sessions': 'SessionRequest', '/test-sessions/{session}/extend': 'ExtendRequest',
                     '/test-sessions/{session}/reset-db': 'ResetDbRequest',
+                    '/test-sessions/{session}/resume': 'ResumeRequest',
                     '/test-sessions/{session}/snapshot': 'SnapshotRequest', '/snapshots': 'SiteSnapshotRequest',
                     '/media-sets/refresh': 'MediaRefreshRequest', '/runs': 'RunRequest', '/runs/cancel': 'CancelKeyRequest'}
 # The request bodies of the server's own actions (admin_request).
@@ -8726,7 +8780,8 @@ def testenv_openapi():
             schema = {'$ref': f'#/components/schemas/{TESTENV_REQUESTS[route]}'} if route in TESTENV_REQUESTS else {'type': 'object'}
             schema = ADMIN_BODIES.get(route, schema)
             operation['requestBody'] = {'required': route not in ('/test-sessions/{session}/extend',
-                                                                  '/test-sessions/{session}/reset-db', '/setup/update',
+                                                                  '/test-sessions/{session}/reset-db',
+                                                                  '/test-sessions/{session}/resume', '/setup/update',
                                                                   '/server/update'),
                                         'content': {'application/json': {'schema': schema}}}
         paths.setdefault(API_PREFIX + route, {})[method.lower()] = operation

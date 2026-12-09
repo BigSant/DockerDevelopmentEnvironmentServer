@@ -148,6 +148,7 @@ REPORT_MODES = ('add', 'new')
 REPORT_DIRECTORY = 'report'  # the unified run report (tf report), below .generated/test/data/playwright; kept across runs
 FRAMEWORK_CONTENT = ('modules', 'core', 'theme', 'mocks')  # a tests_ref's spec directories (data only)
 CONTAINERS_CHANGED = 'containers changed since make autotest-prepare'
+ISOLATION_SENTINEL = 'ISOLATED RUN STOPPED'  # isolation sentinel failure: session is poisoned, pause queue until reset-db/resume
 # workers "auto", the rule of the test hosts' old runner: 3, 4 for the shared suites (project candidate only) or project
 # specs of the front office only; one less when MemAvailable is under AUTO_LOW_MB, or when the session's previous run
 # was OOM-killed or left the host under AUTO_DROP_MB; then as many as the memory gate allows (at least 1).
@@ -2250,7 +2251,11 @@ def public_session(data):
                                             'client_run_id', 'memory_mb', 'playwright_memory_mb', 'host_problem',
                                             'egress', 'egress_source', 'fetch_note', 'media', 'setup', 'setup_rebuilt',
                                             'framework', 'diagnostics', 'cleanup', 'ttl_minutes', 'auto_extensions', 'db_resets',
-                                            'db_reset_step', 'db_reset_by', 'db_reset_error')}
+                                            'db_reset_step', 'db_reset_by', 'db_reset_error', 'poisoned_by', 'poisoned_reason')}
+    shown['poisoned'] = bool(data.get('poisoned'))
+    shown['poisoned_at'] = iso(data.get('poisoned_at'))
+    if isinstance(shown.get('poisoned_reason'), str):
+        shown['poisoned_reason'] = redact(shown['poisoned_reason'])
     shown['db_reset_at'] = iso(data.get('db_reset_at'))
     shown['db_reset_started_at'] = iso(data.get('db_reset_started_at'))
     shown['autotest_prepared_at'] = iso(data.get('autotest_prepared_at'))
@@ -3618,7 +3623,8 @@ def reset_db_worker(identifier):
         if unsteady_stack:
             raise RuntimeError(f'the session\'s stack is not steady: {unsteady_stack} - see the session log')
         if not update_session(project, identifier, ('ready',), step=None, db_reset_step=None, db_reset_at=now(),
-                              db_resets=int(data.get('db_resets') or 0) + 1, db_reset_error=None, worker=None, command=None):
+                              db_resets=int(data.get('db_resets') or 0) + 1, db_reset_error=None, worker=None, command=None,
+                              poisoned=False, poisoned_at=None, poisoned_by=None, poisoned_reason=None):
             return  # destroyed meanwhile: its destroy cleans up
         say(log, 'database reset done')
     except Cancelled:
@@ -3649,6 +3655,21 @@ def reset_db_worker(identifier):
     with contextlib.suppress(Refusal, OSError, RuntimeError, subprocess.SubprocessError):
         idle_again(identifier, settings())
         start_queued(identifier)
+
+
+def resume_session(identifier, by):
+    """Clear a poisoned session's paused state (POST /test-sessions/{id}/resume) and resume dispatching queued runs."""
+    data = find_session(identifier)
+    project = data['project']
+    if data['status'] != 'ready':
+        raise Refusal(409, f'session {identifier} is {data["status"]}', 'session_not_ready')
+    if resetting(data):
+        raise Refusal(409, f'session {identifier} is resetting its database', 'reset_in_progress')
+    update_session(project, identifier, ('ready',), poisoned=False, poisoned_at=None, poisoned_by=None, poisoned_reason=None)
+    say(session_dir(project) / 'log', f'queue resumed by {by}')
+    with contextlib.suppress(Refusal, OSError, RuntimeError, subprocess.SubprocessError):
+        start_queued(identifier)
+    return public_session(find_session(identifier))
 
 
 # --- Runs ------------------------------------------------------------------------------------------
@@ -4701,6 +4722,13 @@ def start_queued(session_id, new=None):
         if head.get('queue_note') != note:
             update_run(head['id'], ('queued',), queue_note=note)
         return None
+    if session.get('poisoned'):
+        # Isolation sentinel failure: pause dispatch so queued runs are not burned until reset-db or resume.
+        note = (f'session is poisoned (by {session.get("poisoned_by") or "a previous run"}): '
+                'queue paused until reset-db or resume')
+        if head.get('queue_note') != note:
+            update_run(head['id'], ('queued',), queue_note=note)
+        return None
     held = update_hold()
     if held:
         if head.get('queue_note') != held:
@@ -4733,8 +4761,8 @@ def start_queued(session_id, new=None):
         try:  # again, after the gates (they take a while): the session may have ended meanwhile
             latest = find_session(session_id)
             ended = latest.get('status') != 'ready'
-            if not ended and resetting(latest):
-                return None  # a reset claimed the session after the look above (reset_db checks the slot after its claim)
+            if not ended and (resetting(latest) or latest.get('poisoned')):
+                return None  # a reset or poison claimed the session after the look above
         except Refusal:
             ended = True
         if not ended:
@@ -5190,6 +5218,28 @@ def last_words(log, offset):
     return None
 
 
+def sentinel_reason(log, offset, outcome):
+    """When a run stopped because of an isolation sentinel failure (ISOLATED RUN STOPPED in its log or errors), return
+    a concise redacted reason; else None."""
+    sources = []
+    if isinstance(outcome.get('error'), str):
+        sources.append(outcome['error'])
+    for item in outcome.get('errors') or ():
+        if isinstance(item, str):
+            sources.append(item)
+    sources.append(log_since(log, offset))
+    for text in sources:
+        if ISOLATION_SENTINEL not in text:
+            continue
+        for line in text.splitlines():
+            clean = TERMINAL_CODES.sub('', line).strip()
+            clean = re.sub(r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ', '', clean)
+            if ISOLATION_SENTINEL in clean:
+                return redact(clean)[:500]
+        return f'{ISOLATION_SENTINEL} (isolation sentinel check failed)'
+    return None
+
+
 def check_outcome(code, results, directory, data, log, offset, started, limits):
     """The outcome of make test kind=<kind>: its cases of the session's unified report written since the run started
     (the kind's; the report keeps the latest result per case), its exit code (0 passed, 1 failed, else it could not run:
@@ -5367,6 +5417,14 @@ def run_worker(identifier):
                 outcome['error'] = f"{outcome.get('error') or 'error'} ({proxy})"
         if data['target'] == 'test' and outcome.get('status') in ('failed', 'error', 'timed_out'):
             attach_shop_logs(session, identifier, outcome, int(data.get('started_at') or now()), log)
+        if data['target'] == 'test' and (code != 0 or outcome.get('status') in ('failed', 'error')):
+            poison = sentinel_reason(log, offset, outcome)
+            if poison:
+                update_session(session['project'], session['id'], ('ready',), poisoned=True, poisoned_at=now(),
+                               poisoned_by=identifier, poisoned_reason=poison)
+                say(log, f'session {session["id"]} marked poisoned ({poison}): queue paused until reset-db or resume')
+                say(session_dir(session['project']) / 'log',
+                    f'session marked poisoned by {identifier}: {poison}; queue paused')
         update_run(identifier, ('running',), step=None, finished_at=now(), worker=None, **outcome)
     except Cancelled:
         pass
@@ -7000,7 +7058,7 @@ def session_media(project, dataset, content, place, log):
 
 
 # --- Entry -----------------------------------------------------------------------------------------
-PUBLIC = ('create', 'list', 'show', 'extend', 'destroy', 'reset-db', 'run', 'run-show', 'runs', 'artifact', 'snapshot', 'cancel',
+PUBLIC = ('create', 'list', 'show', 'extend', 'destroy', 'reset-db', 'resume', 'run', 'run-show', 'runs', 'artifact', 'snapshot', 'cancel',
           'cancel-key', 'reconcile', 'run-log', 'session-log', 'session-shop-logs', 'settings', 'settings-set', 'check-host', 'egress', 'origin',
           'fetch', 'media', 'media-refresh', 'session-report', 'test-history')
 INTERNAL = ('create-worker', 'destroy-worker', 'reset-db-worker', 'run-worker', 'media-worker')
@@ -7164,6 +7222,8 @@ def dispatch(options):
         return answer({'session': destroy(options.id, options.by)})
     if command == 'reset-db':
         return answer({'session': reset_db(options.id, options.by)})
+    if command == 'resume':
+        return answer({'session': resume_session(options.id, options.by)})
     if command in ('run', 'snapshot'):
         if getattr(options, 'checked', False):
             payload = read_request(sys.stdin.buffer, HANDOVER_LIMIT)

@@ -4039,6 +4039,56 @@ class ResetDbTest(Base):
         self.assertEqual((ended["status"], ended["step"]), ("failed", "reset-db"))
         self.assertEqual(ended["error"], "the database reset ended without a result")
 
+    def test_sentinel_poisoned_session_pauses_queue_until_reset_db_or_resume(self):
+        session = self.ready()
+        first, _ = self.ts.start_run({"target": "test", "session": session["id"], "workers": 1}, "t", True, {})
+        second, _ = self.ts.start_run({"target": "test", "session": session["id"], "workers": 1}, "t", True, {})
+        third, _ = self.ts.start_run({"target": "test", "session": session["id"], "workers": 1}, "t", True, {})
+        self.assertEqual(self.ts.find_run(second["id"])["waiting"], True)
+        self.assertEqual(self.ts.find_run(third["id"])["waiting"], True)
+
+        def sentinel_make(log, app, target, *arguments, **extra):
+            if target == "e2e":
+                self.ts.say(log, "ISOLATED RUN STOPPED: isolation sentinel check failed on cart")
+                return 1
+            return 0
+
+        self.detached.clear()
+        with patch.object(self.ts, "make", sentinel_make):
+            self.ts.run_worker(first["id"])
+
+        after = self.ts.public_session(self.ts.find_session(session["id"]))
+        self.assertTrue(after["poisoned"])
+        self.assertEqual(after["poisoned_by"], first["id"])
+        self.assertIsNotNone(after["poisoned_at"])
+        self.assertIn("ISOLATED RUN STOPPED", after["poisoned_reason"])
+        self.assertEqual(self.detached, [], "queued runs must NOT be dispatched while poisoned")
+        waiting_second = self.ts.find_run(second["id"])
+        self.assertEqual((waiting_second["status"], waiting_second.get("waiting")), ("queued", True))
+        self.assertIn("poisoned", waiting_second.get("queue_note") or "")
+        # Even reconcile leaves the queue paused while poisoned.
+        self.ts.start_queued(session["id"])
+        self.assertEqual(self.detached, [])
+        # reset-db clears poisoned on success and resumes dispatching the queue.
+        self.reset(session, worker=False)
+        self.detached.clear()
+        with patch.object(self.ts, "make", self.fake_make):
+            self.ts.reset_db_worker(session["id"])
+        healed = self.ts.public_session(self.ts.find_session(session["id"]))
+        self.assertFalse(healed["poisoned"])
+        self.assertIsNone(healed["poisoned_by"])
+        self.assertEqual(self.detached, [("run-worker", f"--id={second['id']}")], "reset-db resumed the queue")
+        # Also test explicit resume without reset-db.
+        self.ts.update_run(second["id"], status="passed", finished_at=int(time.time()))
+        self.ts.update_session("alpha", session["id"], active_run=None, poisoned=True, poisoned_at=int(time.time()),
+                               poisoned_by=second["id"], poisoned_reason="ISOLATED RUN STOPPED: db state")
+        self.ts.release_scope(self.ts.find_run(second["id"]))
+        self.detached.clear()
+        resumed = self.ts.resume_session(session["id"], "operator")
+        self.assertFalse(resumed["poisoned"])
+        self.assertEqual(self.detached, [("run-worker", f"--id={third['id']}")], "resume cleared poisoned and dispatched next run")
+
+
 
 class ShopLogsTest(Base):
     """GET /test-sessions/{id}/shop-logs: the shop copy's var/logs and the php-fpm container's output of a ready session."""

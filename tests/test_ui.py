@@ -958,6 +958,7 @@ WEB_COUNTERPARTS = {
     ('GET', '/test-sessions/{session}/shop-logs'): ('link', '/testenv/sessions/{session}', '/testenv/sessions/{session}/shop-logs'),
     ('POST', '/test-sessions/{session}/extend'): ('action', '/testenv/project/{project}', 'testenv-extend'),
     ('POST', '/test-sessions/{session}/reset-db'): ('action', '/testenv/project/{project}', 'testenv-reset-db'),
+    ('POST', '/test-sessions/{session}/resume'): ('action', '/testenv/sessions/{session}', 'testenv-resume'),
     ('DELETE', '/test-sessions/{session}'): ('action', '/testenv/project/{project}', 'testenv-destroy'),
     ('POST', '/test-sessions/{session}/snapshot'): ('action', '/testenv/project/{project}', 'testenv-snapshot'),
     ('POST', '/snapshots'): ('action', '/testenv/project/{project}', 'testenv-snapshot'),
@@ -2621,7 +2622,9 @@ class WebUiTest(Worker):
         places = {"{project}": "alpha_shop", "{session}": "ts-0123456789ab", "{run}": "run-0123456789ab",
                   "{running}": "run-0123456789ac"}
         pages = {"/testenv/project/alpha_shop?none": self.request("GET", "/testenv/project/alpha_shop")[2]}  # no session yet
-        directory = self.write_session(diagnostics={"step": "build", "containers": []})
+        directory = self.write_session(diagnostics={"step": "build", "containers": []}, poisoned=True,
+                                       poisoned_at=1765274400, poisoned_by="run-0123456789ab",
+                                       poisoned_reason="ISOLATED RUN STOPPED: sentinel changed")
         (directory / "diagnostics").write_text("the session failed at build\n")
         (directory / "repo/app/.generated/test/data/playwright/report").mkdir(parents=True)
         (directory / "repo/app/Makefile").write_text("")
@@ -2683,6 +2686,26 @@ class WebUiTest(Worker):
                                   "API_ONLY_REQUEST_FIELDS with the reason")
         for (route, field), why in API_ONLY_REQUEST_FIELDS.items():
             self.assertIn(field, requests[route]["properties"], f"API_ONLY_REQUEST_FIELDS: {route} has no field {field}")
+
+    def test_poisoned_session_banner_and_resume_endpoint(self):
+        self.testenv_fixture()
+        self.write_session(poisoned=True, poisoned_at=1765274400, poisoned_by="run-0123456789ab",
+                           poisoned_reason="ISOLATED RUN STOPPED: sentinel mismatch")
+        for path in ("/testenv/project/alpha_shop", "/testenv/sessions/ts-0123456789ab"):
+            status, _, body = self.request("GET", path)
+            self.assertEqual(status, 200, path)
+            self.assertIn("Reset DB &amp; resume queue", body)
+            self.assertIn("Resume queue", body)
+            self.assertIn("ISOLATED RUN STOPPED: sentinel mismatch", body)
+            self.assertNotIn("<script>", body.lower())
+            self.assertNotIn(" style=", body.lower())
+        status, _, preview = self.preview("testenv-resume", project="alpha_shop", session="ts-0123456789ab")
+        self.assertEqual(status, 200, preview)
+        self.assertIn("POST /api/v1/test-sessions/ts-0123456789ab/resume", preview)
+        token, _ = self.new_token("ops-bot", [self.agents_group(testenv="manage")])
+        code, _, data = self.api_call("/api/v1/test-sessions/ts-0123456789ab/resume", token, method="POST")
+        self.assertEqual(code, 200, data)
+        self.assertFalse(data["session"]["poisoned"])
 
     def test_the_overview_says_how_many_docker_networks_are_free_and_warns_when_few_are(self):
         (self.stubs / "networks.ls").write_text("".join(f"{index:012x}\n" for index in range(29)))
