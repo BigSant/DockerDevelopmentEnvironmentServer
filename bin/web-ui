@@ -6067,7 +6067,8 @@ class Page:
                 ('Memory', (f'{int(memory)} MB counted, Playwright {int(session.get("playwright_memory_mb") or 0)} MB'
                             + (f', PHP {int(session["php_memory_mb"])} MB / {session["php_cpus"]:g} CPU'
                                if isinstance(session.get('php_memory_mb'), int) and isinstance(session.get('php_cpus'), (int, float)) else '')
-                            + (f' · CACHE_MODE={e(session["cache_mode"])}' if session.get('cache_mode') else ''))
+                            + (f' · CACHE_MODE={e(session["cache_mode"])}' if session.get('cache_mode') else '')
+                            + (f' · TEST_TMPFS={e(session["tmpfs"])}' if session.get('tmpfs') not in (None, 'off') else ''))
                            if isinstance(memory, int) else '<span class="muted">not recorded (an older session)</span>'),
                 ('By', e(session.get('created_by') or '—') + (f' <span class="muted">client_run_id '
                                                                f'<code>{e(session["client_run_id"])}</code></span>'
@@ -8596,6 +8597,7 @@ TESTENV_SCHEMAS = {
         'php_memory_mb': {'type': ['integer', 'null'], 'description': 'PHP container memory limit (MB) applied to this session'},
         'php_cpus': {'type': ['number', 'null'], 'description': 'PHP container CPU limit applied to this session'},
         'cache_mode': {'type': ['string', 'null'], 'enum': ['on', 'off', None], 'description': 'CACHE_MODE written to env/test.env'},
+        'tmpfs': {'type': ['string', 'null'], 'enum': ['off', 'cache', 'on', None], 'description': 'TEST_TMPFS written to env/test.env'},
         'host_problem': {'type': ['string', 'null'], 'description': 'set while its remote test host cannot be reached'},
         'egress': {'type': ['array', 'null'], 'items': {'type': 'string'},
                    'description': 'outbound host:port its browser reaches through AUTOTEST_EGRESS_PROXY (null: none)'},
