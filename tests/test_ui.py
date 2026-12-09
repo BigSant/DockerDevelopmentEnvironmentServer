@@ -699,6 +699,19 @@ class ServerUnitTest(Worker):
         self.assertIn("would: systemctl restart setup-server-runner.service", result.stdout)
         self.assertEqual(self.changes(), [])
 
+    def test_a_test_sessions_make_is_no_pipeline_step_a_runner_stop_would_stop(self):
+        processes = self.root / "unit-proc"
+        for pid, cgroup in (("777", "0::/system.slice/setup-server-runner.service"),
+                            ("779", "0::/setup_server_tests.slice/run-r0123456789abcdef.scope")):
+            (processes / pid).mkdir(parents=True)
+            (processes / pid / "cgroup").write_text(cgroup + "\n")
+        tests = self.unit("--check", "stop", "runner", FAKE_MAKE="779", SETUP_SERVER_PROC=str(processes))
+        self.assertEqual(tests.returncode, 0, tests.stderr)
+        self.assertNotIn("pipeline step", tests.stdout)
+        pipeline = self.unit("--check", "stop", "runner", FAKE_MAKE="777 779", SETUP_SERVER_PROC=str(processes))
+        self.assertIn("a pipeline step of", pipeline.stdout)
+        self.assertIn("(make, PID 777)", pipeline.stdout)
+
     def test_only_the_listed_units_and_what_may_be_done_to_each(self):
         for arguments in (["start", "ui"], ["stop", "ui"], ["restart", "backup"], ["stop", "backup-full"], ["stop", "backup-files"],
                           ["restart", "ssh"],

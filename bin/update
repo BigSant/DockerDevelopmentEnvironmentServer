@@ -8,6 +8,9 @@
 # setup-server-backup-pull, setup-server-access and the web UI's setup-server-ui with $LIBRARY/bin, when installed) are rewritten
 # from the new checkout through sudo and returned with the checkouts. Without a terminal (the web UI runs it
 # so) sudo cannot ask for a password: its calls are then sudo -n and fail at once instead of waiting.
+# A running pipeline step (a make of the setup account outside the test sessions' slice) refuses the update; the test
+# sessions' makes (bin/test-session) do not: when setup moves, the update holds new test work and waits for them
+# (DRAIN_SECONDS), as the block "Test-session work while setup moves" says.
 # --check fetches and shows what would change; it changes no checkout.
 set -euo pipefail
 
@@ -21,6 +24,8 @@ BITBUCKET_RUNNERS='setup-server-runner@*.service'
 CHECKOUT=${SETUP_SERVER_CHECKOUT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)}
 SETUP="$ROOT/setup"
 SBIN=${SETUP_SERVER_SBIN:-/usr/local/sbin}
+# test-sessions.env: where bin/test-session keeps its runs (TEST_WORK_DIRECTORY), so its hold file is found.
+CONFIG=${SETUP_SERVER_CONFIG:-/etc/setup-server}
 # The web UI's root-owned copies of bin/ (bin/install-ui): refreshed and returned with setup-server-ui.
 LIBRARY=${SETUP_SERVER_LIBRARY:-/usr/local/lib/setup-server}
 # Installed copy of a command : the installer whose --refresh rewrites it.
@@ -35,11 +40,15 @@ Usage: $0 [--check] [--server-ref REF] [--setup-ref REF]
   --setup-ref REF   move the shared setup checkout ($SETUP) to REF
   --check           fetch and show what would change; change no checkout
 REF is a tag (preferred), a branch of origin or a commit id. setup off a vX.Y.Z tag is for stage only:
-prod releases need setup on a release tag. Exit: 0 updated, 1 health check failed and both checkouts
-returned, 2 the return failed too (see the printed commands), 64 usage, 65 refused, 75 a pipeline runs.
+prod releases need setup on a release tag. A pipeline step that runs refuses the update. When setup moves, new
+test-session work is held and the update waits for the test sessions' running makes (up to
+SETUP_SERVER_UPDATE_DRAIN_SECONDS, $DRAIN_SECONDS s); the hold goes when the update ends, however it ends.
+Exit: 0 updated, 1 health check failed and both checkouts returned, 2 the return failed too (see the printed
+commands), 64 usage, 65 refused, 75 a pipeline runs, or test-session makes did not finish in time.
 Environment: SETUP_SERVER_ROOT ($ROOT), SETUP_SERVER_USER ($ACCOUNT), SETUP_SERVER_RUNNER ($RUNNER),
-SETUP_SERVER_CHECKOUT (this checkout), SETUP_SERVER_SBIN ($SBIN), SETUP_SERVER_LIBRARY ($LIBRARY);
-SETUP_SERVER_CONFIG, SETUP_SERVER_SYSTEMD and SETUP_SERVER_SUDOERS are passed to the installers
+SETUP_SERVER_CHECKOUT (this checkout), SETUP_SERVER_SBIN ($SBIN), SETUP_SERVER_LIBRARY ($LIBRARY),
+SETUP_SERVER_UPDATE_DRAIN_SECONDS ($DRAIN_SECONDS); SETUP_SERVER_CONFIG ($CONFIG: test-sessions.env), SETUP_SERVER_SYSTEMD
+and SETUP_SERVER_SUDOERS are passed to the installers
 EOF
 }
 
@@ -51,15 +60,82 @@ fail() { echo "$1" >&2; exit "${2:-65}"; }
 # The setup account owns the shared checkout; others reach it through sudo. Run from / so that git
 # does not start in a directory the account cannot read (a caller's 0750 home breaks git).
 as_account() { if [ "$(id -un)" = "$ACCOUNT" ]; then "$@"; else (cd / && "${SUDO[@]}" -u "$ACCOUNT" -H "$@"); fi; }
-# The account's make processes outside containers: a pipeline step. A project's cron container runs its jobs' make
-# under the same UID (APP_UID); those are no step.
-pipeline_makes() {
-    local pid cgroup
+# The account's make processes outside containers, by kind: pipeline (a pipeline step, or a make run by hand) or tests
+# (bin/test-session's work: it runs in the transient scopes of setup_server_tests.slice on a systemd host). A project's
+# cron container runs its jobs' make under the same UID (APP_UID); those are neither.
+account_makes() {  # account_makes pipeline|tests — their PIDs, each followed by a space
+    local pid cgroup kind
     for pid in $(pgrep -u "$ACCOUNT" -x make 2>/dev/null || true); do
         cgroup=$(cat "${SETUP_SERVER_PROC:-/proc}/$pid/cgroup" 2>/dev/null) || continue
-        grep -qE 'docker[-/]|containerd|libpod' <<<"$cgroup" || printf '%s ' "$pid"
+        ! grep -qE 'docker[-/]|containerd|libpod' <<<"$cgroup" || continue
+        if grep -qF 'setup_server_tests.slice' <<<"$cgroup"; then kind=tests; else kind=pipeline; fi
+        [ "$kind" != "$1" ] || printf '%s ' "$pid"
     done
 }
+# --- Test-session work while setup moves (the same in bin/update and bin/update-setup) --------------------------------
+# bin/test-session's makes read the setup checkout as a pipeline step's do. Before the switch a hold file tells it to
+# start no new run or session (its update_hold; a hold older than 45 min counts no more there, so an update that died
+# cannot stop the test queues for good); then the switch waits until none of its makes runs, twice in a row
+# DRAIN_PAUSE apart (a worker may be just starting one), at most DRAIN_SECONDS. The hold goes on every way out (the
+# EXIT trap); reconcile (setup-server-test-sessions.timer, every minute) then starts the held runs.
+DRAIN_SECONDS=${SETUP_SERVER_UPDATE_DRAIN_SECONDS:-1800}
+DRAIN_PAUSE=${SETUP_SERVER_UPDATE_DRAIN_PAUSE:-5}
+HOLD_NAME=.setup-update-hold.json
+hold=
+test_work() {  # where bin/test-session keeps its sessions and runs: TEST_WORK_DIRECTORY, read as it reads it, else $ROOT
+    local line found=
+    while IFS= read -r line; do
+        [[ "$line" =~ ^[[:space:]]*TEST_WORK_DIRECTORY[[:space:]]*=[[:space:]]*(/[A-Za-z0-9._/-]{1,200})[[:space:]]*$ ]] || continue
+        [[ "/${BASH_REMATCH[1]}/" == */../* ]] || found=${BASH_REMATCH[1]}
+    done < <(as_account cat "$CONFIG/test-sessions.env" 2>/dev/null || true)
+    echo "${found:-$ROOT}"
+}
+hold_tests() {  # hold_tests BY — write (or renew) the hold, as the setup account; none on a host without test sessions
+    local work runs
+    work=$(test_work)
+    as_account test -d "$work/test-sessions" || as_account test -d "$work/test-runs" || return 0
+    runs="$work/test-runs"
+    trap release_tests EXIT
+    trap 'echo "Interrupted" >&2; exit 130' INT TERM
+    # shellcheck disable=SC2016  # the account's sh expands them
+    as_account sh -c 'mkdir -p "$1" && printf "%s\n" "$3" > "$1/$2.tmp" && mv -f "$1/$2.tmp" "$1/$2"' sh "$runs" "$HOLD_NAME" \
+            "{\"since\": $(date +%s), \"by\": \"$(tr -cd 'A-Za-z0-9._@/ -' <<<"$1")\"}" \
+        || fail "Cannot write the test-session hold $runs/$HOLD_NAME as $ACCOUNT; setup was not changed"
+    [ -n "$hold" ] || echo "==> Holding new test-session work ($runs/$HOLD_NAME): queued runs and new sessions wait, running ones go on"
+    hold="$runs/$HOLD_NAME"
+}
+release_tests() {  # remove the hold: the held runs start with reconcile's next round (every minute)
+    [ -n "$hold" ] || return 0
+    if as_account rm -f "$hold"; then
+        echo "==> Released the test-session hold: held runs start within a minute"
+    else
+        echo "Cannot remove the test-session hold $hold; bin/test-session ignores it 45 min after it was written" >&2
+    fi
+    hold=
+}
+drain_tests() {  # wait until no test-session make runs; past DRAIN_SECONDS release the hold and refuse (75)
+    local start=$SECONDS quiet=0 busy shown=
+    [ -n "$hold" ] || [ -n "$(account_makes tests)" ] || return 0  # no test sessions here: nothing to wait for
+    while :; do
+        busy=$(account_makes tests)
+        if [ -z "$busy" ]; then
+            quiet=$((quiet + 1))
+            [ "$quiet" -lt 2 ] || return 0
+        else
+            quiet=0
+            if [ "$busy" != "$shown" ]; then
+                echo "==> Waiting for $(wc -w <<<"$busy") test-session make(s) to finish (PIDs ${busy% }) before switching setup"
+                shown=$busy
+            fi
+            if [ $((SECONDS - start)) -ge "$DRAIN_SECONDS" ]; then
+                release_tests
+                fail "Test-session make(s) still running after $DRAIN_SECONDS s (PIDs ${busy% }): setup was not changed and the held runs start again. Update when the test queues are quieter (SETUP_SERVER_UPDATE_DRAIN_SECONDS sets the wait)" 75
+            fi
+        fi
+        sleep "$DRAIN_PAUSE"
+    done
+}
+# --- end of the test-session work
 git_in() {  # git_in server|setup ARGS — git in that checkout, as its owner
     local side=$1; shift
     if [ "$side" = setup ]; then as_account git -C "$SETUP" "$@"; else git -C "$CHECKOUT" "$@"; fi
@@ -306,7 +382,7 @@ main() {
         [ -z "$changes" ] || fail "$(name_of "$side") has local changes; commit, stash or discard them first:
 $changes"
     done
-    local busy; busy=$(pipeline_makes)
+    local busy; busy=$(account_makes pipeline)
     if [ -n "$busy" ]; then
         [ "$check" = 1 ] || fail "A pipeline step of $ACCOUNT is running (make, PID ${busy% }); update when it has finished" 75
         say "Note: a pipeline step of $ACCOUNT is running (make, PID ${busy% }); an update now would be refused"
@@ -361,6 +437,10 @@ $changes"
         say "Then refresh the installed copies:$(printf " $SBIN/%s" "${copies[@]%%:*}") (sudo; back with the checkouts on a failure)"
     fi
     if [ "$check" = 1 ]; then
+        local tests; tests=$(account_makes tests)
+        if [ -n "$setup_target" ] && [ -n "$tests" ]; then
+            say "Note: $(wc -w <<<"$tests") test-session make(s) running; an update waits for them (new runs are held meanwhile)"
+        fi
         say "After updating: setup-server tests, setup at the new commit and readable by $ACCOUNT, every active runner still active with the same PID; on a failure both checkouts return."
         say "Check finished; nothing was changed (only fetched)."
         exit 0
@@ -369,6 +449,14 @@ $changes"
     # --- Update -----------------------------------------------------------------------------------
     if [ ${#copies[@]} -gt 0 ] && [ ! -t 0 ] && [ "$(id -u)" != 0 ] && ! "${SUDO[@]}" true 2>/dev/null; then
         fail "Without a terminal sudo cannot ask for $owner's password, and refreshing the installed copies needs it: run bin/update in a terminal" 77
+    fi
+    if [ -n "$setup_target" ]; then
+        # Held until the end: a failed health check returns setup, and a run started in between would see both.
+        hold_tests "bin/update by $owner"
+        drain_tests
+        busy=$(account_makes pipeline)
+        [ -z "$busy" ] || fail "A pipeline step of $ACCOUNT is running (make, PID ${busy% }); update when it has finished" 75
+        hold_tests "bin/update by $owner"  # renewed: its 45 min count from the switch, not from the wait
     fi
     say "Previous commits (for a manual return): setup-server $server_previous, setup $setup_previous"
     saved=$(mktemp -d)

@@ -3275,6 +3275,95 @@ class AutotestRunsTest(Base):
         self.ts.reconcile()
         self.assertEqual(self.detached[-1], ("run-worker", f"--id={waiting['id']}"), "the timer starts it once it fits")
 
+    def test_a_setup_updates_hold_keeps_queued_runs_waiting_until_it_is_gone_or_stale(self):
+        session = self.ready()
+        self.detached.clear()
+        hold = self.ts.UPDATE_HOLD
+        self.assertEqual(hold, self.ts.RUNS / ".setup-update-hold.json", "where bin/update and bin/update-setup write it")
+        self.ts.write_json(hold, {"since": int(time.time()), "by": "bin/update by admin"})
+        first = self.post(session)
+        self.assertEqual((first["status"], first.get("queued"), first.get("position")), ("queued", True, 1),
+                         "first in line: it waits instead of being refused")
+        self.assertIn("setup update in progress (bin/update by admin, since ", first["queue_note"])
+        self.assertEqual(self.detached, [], "no worker while the hold is there")
+        self.ts.reconcile()
+        self.assertEqual(self.detached, [], "nor from the timer")
+        # An update that died: its hold counts no more after UPDATE_HOLD_MAX.
+        self.ts.write_json(hold, {"since": int(time.time()) - self.ts.UPDATE_HOLD_MAX - 1, "by": "bin/update by admin"})
+        self.ts.reconcile()
+        self.assertEqual(self.detached, [("run-worker", f"--id={first['id']}")])
+        self.assertNotIn("queue_note", self.ts.find_run(first["id"]))
+        # A run behind it waits while a fresh hold (an ISO time too) is there, and starts once it is gone.
+        self.ts.write_json(hold, {"since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "by": "bin/update-setup by root"})
+        second = self.post(session)
+        self.ts.update_run(first["id"], status="passed", finished_at=int(time.time()))
+        self.ts.finish_run(first["id"])
+        self.assertEqual(len(self.detached), 1, "held when the slot came free")
+        self.assertIn("bin/update-setup by root", self.ts.find_run(second["id"])["queue_note"])
+        hold.unlink()
+        self.ts.reconcile()
+        self.assertEqual(self.detached[-1], ("run-worker", f"--id={second['id']}"), "reconcile starts it within a minute")
+
+    def test_a_hold_is_fresh_by_its_since_else_by_the_files_time(self):
+        hold = self.ts.UPDATE_HOLD
+        self.assertIsNone(self.ts.update_hold(), "no hold")
+        for content, fresh in (({"since": int(time.time()) - 60}, True), ({"since": int(time.time()) - 46 * 60}, False),
+                               ({"since": "2020-01-01T00:00:00Z"}, False), ({"since": int(time.time()) + 86400}, True),
+                               ({"since": True}, True), ("not json", True)):
+            with self.subTest(content=content):
+                hold.parent.mkdir(parents=True, exist_ok=True)
+                hold.write_text(content if isinstance(content, str) else json.dumps(content))
+                self.assertEqual(bool(self.ts.update_hold()), fresh)
+        os.utime(hold, (time.time() - 46 * 60,) * 2)
+        self.assertIsNone(self.ts.update_hold(), "an unreadable hold counts by its file's time")
+
+    def test_a_started_worker_and_a_new_session_wait_for_the_hold_before_their_first_make(self):
+        hold = self.ts.UPDATE_HOLD
+        hold.parent.mkdir(parents=True, exist_ok=True)
+        released = []
+
+        def release_later():
+            time.sleep(0.4)
+            released.append(time.time())
+            hold.unlink(missing_ok=True)
+        with patch.object(self.ts, "UPDATE_HOLD_POLL", 0.05):
+            # A new session's create: its make build comes after the hold.
+            hold.write_text(json.dumps({"since": int(time.time()), "by": "bin/update by admin"}))
+            made = self.ts.create(self.options())[0]
+            builds = []
+
+            def make(*arguments, **keywords):
+                builds.append(time.time())
+                return self.fake_make()(*arguments, **keywords)
+            thread = threading.Thread(target=release_later)
+            thread.start()
+            with patch.object(self.ts, "make", make):
+                self.ts.create_worker(made["id"])
+            thread.join()
+            session = self.ts.find_session(made["id"])
+            self.assertEqual(session["status"], "ready")
+            self.assertGreaterEqual(min(builds), released[0], "no make before the hold was gone")
+            self.assertIn("the create waits", (self.ts.SESSIONS / "alpha/log").read_text())
+            # A run's worker (a stage/live run, or one started just before the hold): queue_note while it waits.
+            run = self.post(session)
+            hold.write_text(json.dumps({"since": int(time.time()), "by": "bin/update by admin"}))
+            notes = []
+
+            def watch():
+                time.sleep(0.2)
+                notes.append(self.ts.find_run(run["id"]).get("queue_note"))
+                release_later()
+            thread = threading.Thread(target=watch)
+            thread.start()
+            self.assertTrue(self.ts.held_run(run["id"]))
+            thread.join()
+            self.assertIn("setup update in progress", notes[0])
+            self.assertIsNone(self.ts.find_run(run["id"]).get("queue_note"))
+            # Cancelled while it waits: the worker ends without starting.
+            hold.write_text(json.dumps({"since": int(time.time()), "by": "bin/update by admin"}))
+            self.ts.update_run(run["id"], status="cancelled")
+            self.assertFalse(self.ts.held_run(run["id"]))
+
     def test_the_new_fields_need_setup_session_autotest_v1(self):
         session = self.ready()
         self.capable = False

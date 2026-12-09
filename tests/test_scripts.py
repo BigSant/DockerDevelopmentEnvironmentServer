@@ -15,6 +15,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -54,9 +55,11 @@ class ScriptTest(unittest.TestCase):
         self.addCleanup(stand_ins.stop)
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        # The processes a pgrep stub names (FAKE_MAKE): 777 a pipeline step's make, 778 a cron container job's.
+        # The processes a pgrep stub names (FAKE_MAKE): 777 a pipeline step's make, 778 a cron container job's, 779 a
+        # test session's (bin/test-session's transient scope in the tests' slice).
         for pid, cgroup in (("777", "0::/system.slice/setup-server-runner.service"),
-                            ("778", "0::/system.slice/docker-e86bc6cb5b9b.scope")):
+                            ("778", "0::/system.slice/docker-e86bc6cb5b9b.scope"),
+                            ("779", "0::/setup_server_tests.slice/run-r0123456789abcdef.scope")):
             (self.root / "proc" / pid).mkdir(parents=True)
             (self.root / "proc" / pid / "cgroup").write_text(cgroup + "\n")
         processes = patch.dict(os.environ, {"SETUP_SERVER_PROC": str(self.root / "proc")})
@@ -93,6 +96,21 @@ class ScriptTest(unittest.TestCase):
 
     def meminfo(self, gigabytes):
         (self.root / "meminfo").write_text(f"MemTotal:       {gigabytes * 1048576} kB\n")
+
+    def start_script(self, name, *arguments, **overrides):
+        """run_script in the background: the Popen (its output in text pipes)."""
+        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "SETUP_SERVER_ROOT": str(self.root / "srv"),
+               "SETUP_SERVER_USER": "setup-test-account-missing", **overrides}
+        process = subprocess.Popen([str(ROOT / "bin" / name), *arguments], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, env=env, text=True)
+        self.addCleanup(lambda: process.poll() is not None or (process.kill(), process.communicate()))
+        return process
+
+    def wait_for(self, condition, what, seconds=30):
+        deadline = time.monotonic() + seconds
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, f"waited in vain for {what}")
+            time.sleep(0.05)
 
     def run_script(self, name, *arguments, stdin="", **overrides):
         env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
@@ -1209,7 +1227,16 @@ class PipelineMakesTest(unittest.TestCase):
         pattern = re.compile(r"^# The account's make processes.*?^}\n", re.M | re.S)
         copies = {name: pattern.findall((ROOT / "bin" / name).read_text()) for name in ("update", "update-setup", "server-unit")}
         self.assertTrue(all(len(found) == 1 for found in copies.values()), copies)
-        self.assertEqual(len({found[0] for found in copies.values()}), 1, "pipeline_makes drifted apart")
+        self.assertEqual(len({found[0] for found in copies.values()}), 1, "account_makes drifted apart")
+
+    def test_both_setup_updates_hold_and_drain_the_test_sessions_alike(self):
+        pattern = re.compile(r"^# --- Test-session work while setup moves.*?^# --- end of the test-session work\n", re.M | re.S)
+        copies = {name: pattern.findall((ROOT / "bin" / name).read_text()) for name in ("update", "update-setup")}
+        self.assertTrue(all(len(found) == 1 for found in copies.values()), copies)
+        self.assertEqual(copies["update"], copies["update-setup"], "the hold and drain drifted apart")
+        # bin/test-session reads the file they write, where they write it.
+        self.assertIn("UPDATE_HOLD = RUNS / '.setup-update-hold.json'", (ROOT / "bin/test-session").read_text())
+        self.assertIn("HOLD_NAME=.setup-update-hold.json", copies["update"][0])
 
 
 class UpdateSetupTest(ScriptTest):
@@ -1279,6 +1306,44 @@ class UpdateSetupTest(ScriptTest):
         self.assertEqual(dirty.returncode, 65)
         self.assertIn("local changes", dirty.stderr)
 
+
+    def test_test_session_makes_are_waited_for_with_new_work_held(self):
+        # The test sessions' work lives in TEST_WORK_DIRECTORY here: the hold goes where bin/test-session reads it.
+        work = self.root / "work"
+        (work / "test-sessions").mkdir(parents=True)
+        config = Path(os.environ["SETUP_SERVER_CONFIG"])
+        config.mkdir(parents=True, exist_ok=True)
+        (config / "test-sessions.env").write_text(f"TEST_WORK_DIRECTORY={work}\n")
+        hold = work / "test-runs/.setup-update-hold.json"
+        check = self.update("--check", FAKE_MAKE="779")
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertIn("note: 1 test-session make(s) running; a switch waits for them (new runs are held meanwhile)", check.stdout)
+        busy = self.update(FAKE_MAKE="777 779")
+        self.assertEqual(busy.returncode, 75, busy.stdout + busy.stderr)
+        self.assertIn("A pipeline step of", busy.stderr)
+        self.assertFalse(hold.exists())
+        late = self.update(FAKE_MAKE="779", SETUP_SERVER_UPDATE_DRAIN_SECONDS="1", SETUP_SERVER_UPDATE_DRAIN_PAUSE="0.2")
+        self.assertEqual(late.returncode, 75, late.stdout + late.stderr)
+        self.assertIn(f"Holding new test-session work ({hold})", late.stdout)
+        self.assertIn("Test-session make(s) still running after 1 s (PIDs 779): setup was not changed", late.stderr)
+        self.assertFalse(hold.exists(), "the held runs start again")
+        self.assertEqual(self.version(), "2.4.0")
+        makes = self.root / "makes"
+        makes.write_text("779\n")
+        self.stub("pgrep", f"cat {makes}\n")
+        process = self.start_script("update-setup", PATH=f"{self.root_bin}:{self.bin}:{os.environ['PATH']}",
+                                    SETUP_SERVER_USER=getpass.getuser(), SETUP_SERVER_UPDATE_DRAIN_PAUSE="0.1")
+        self.wait_for(hold.exists, "the hold")
+        self.assertTrue(json.loads(hold.read_text())["by"].startswith("bin/update-setup by "))
+        time.sleep(0.5)
+        self.assertIsNone(process.poll(), "it waits for the test session's make")
+        self.assertEqual(self.version(), "2.4.0")
+        makes.write_text("")
+        output, errors = process.communicate(timeout=60)
+        self.assertEqual(process.returncode, 0, output + errors)
+        self.assertIn("Waiting for 1 test-session make(s) to finish (PIDs 779) before switching setup", output)
+        self.assertEqual(self.version(), "2.7.0")
+        self.assertFalse(hold.exists())
 
     # Never back, nor to a release without a capability a live test session was built with, unless --allow-downgrade
     # (the Update page's explicit confirmation).
@@ -1995,6 +2060,86 @@ class UpdateTest(ScriptTest):
         self.assertIn("pipeline", busy.stderr)
         self.assertEqual((self.head(self.server), self.head(self.setup)), ("v0.1.0", "v1.0.0"))
         self.runner_untouched()
+
+    def start_update(self, *arguments, **env):
+        settings = dict(SETUP_SERVER_CHECKOUT=str(self.server), SETUP_SERVER_USER=getpass.getuser(),
+                        SETUP_SERVER_SBIN=str(self.root / "sbin"), SETUP_SERVER_SYSTEMD=str(self.root / "systemd"),
+                        SETUP_SERVER_CONFIG=str(self.root / "etc"), SETUP_SERVER_SUDOERS=str(self.root / "sudoers.d"),
+                        SETUP_SERVER_LIBRARY=str(self.root / "lib"), SETUP_SERVER_UPDATE_DRAIN_PAUSE="0.1")
+        return self.start_script("update", *arguments, **{**settings, **env})
+
+    def held_makes(self):
+        """Test sessions on this host, their runs' hold file (not there yet) and the makes pgrep answers (a file)."""
+        runs = self.root / "srv/test-runs"
+        runs.mkdir(parents=True)
+        makes = self.root / "makes"
+        makes.write_text("779\n")
+        self.stub("pgrep", f"cat {makes}\n")
+        return runs / ".setup-update-hold.json", makes
+
+    def test_test_session_makes_are_waited_for_with_new_work_held_until_the_end(self):
+        hold, makes = self.held_makes()
+        check = self.update("--check", "--setup-ref", "v1.1.0")
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertIn("Note: 1 test-session make(s) running; an update waits for them (new runs are held meanwhile)",
+                      check.stdout)
+        self.assertFalse(hold.exists(), "--check holds nothing")
+        # A release whose health check sees the hold: it stays until the update has ended.
+        self.commit("server", "v0.5.0", {"tests/test_health.py": PASSING_TESTS.replace(
+            "pass", f"from pathlib import Path\n        self.assertTrue(Path({str(hold)!r}).exists())")}, "Hold seen")
+        process = self.start_update("--server-ref", "v0.5.0", "--setup-ref", "v1.1.0")
+        self.wait_for(hold.exists, "the hold")
+        held = json.loads(hold.read_text())
+        self.assertEqual(held["by"], f"bin/update by {getpass.getuser()}")
+        self.assertLess(abs(held["since"] - time.time()), 60)
+        time.sleep(0.5)
+        self.assertIsNone(process.poll(), "it waits for the test session's make")
+        self.assertEqual((self.head(self.server), self.head(self.setup)), ("v0.1.0", "v1.0.0"))
+        makes.write_text("")
+        output, errors = process.communicate(timeout=60)
+        self.assertEqual(process.returncode, 0, output + errors)
+        self.assertIn("Waiting for 1 test-session make(s) to finish (PIDs 779) before switching setup", output)
+        self.assertIn("setup-server tests: ok", output, "the hold was there during the health check")
+        self.assertIn("Released the test-session hold", output)
+        self.assertEqual((self.head(self.server), self.head(self.setup)), ("v0.5.0", "v1.1.0"))
+        self.assertFalse(hold.exists())
+        self.runner_untouched()
+
+    def test_a_pipeline_step_refuses_at_once_and_test_session_makes_that_do_not_end_in_time_too(self):
+        hold, makes = self.held_makes()
+        makes.write_text("777 779\n")
+        busy = self.update("--setup-ref", "v1.1.0")
+        self.assertEqual(busy.returncode, 75, busy.stdout + busy.stderr)
+        self.assertIn("A pipeline step of", busy.stderr)
+        self.assertFalse(hold.exists())
+        makes.write_text("779\n")
+        late = self.update("--setup-ref", "v1.1.0", SETUP_SERVER_UPDATE_DRAIN_SECONDS="1", SETUP_SERVER_UPDATE_DRAIN_PAUSE="0.2")
+        self.assertEqual(late.returncode, 75, late.stdout + late.stderr)
+        self.assertIn("Test-session make(s) still running after 1 s (PIDs 779): setup was not changed", late.stderr)
+        self.assertFalse(hold.exists(), "the held runs start again")
+        self.assertEqual(self.head(self.setup), "v1.0.0")
+        # A pipeline step that starts during the wait refuses it too, and the hold goes.
+        process = self.start_update("--setup-ref", "v1.1.0")
+        self.wait_for(hold.exists, "the hold")
+        makes.write_text("777\n")
+        output, errors = process.communicate(timeout=60)
+        self.assertEqual(process.returncode, 75, output + errors)
+        self.assertIn("A pipeline step of", errors)
+        self.assertFalse(hold.exists())
+        # Interrupted while it waits: the hold goes too.
+        makes.write_text("779\n")
+        process = self.start_update("--setup-ref", "v1.1.0")
+        self.wait_for(hold.exists, "the hold")
+        process.terminate()
+        output, errors = process.communicate(timeout=60)
+        self.assertNotEqual(process.returncode, 0, output + errors)
+        self.assertFalse(hold.exists(), output + errors)
+        self.assertEqual(self.head(self.setup), "v1.0.0")
+        # Only setup-server moves: the test sessions' makes do not read it, nothing is held or waited for.
+        only = self.update("--server-ref", "v0.2.0")
+        self.assertEqual(only.returncode, 0, only.stdout + only.stderr)
+        self.assertNotIn("Holding", only.stdout)
+        self.assertEqual(self.head(self.server), "v0.2.0")
 
     def test_a_tag_moved_upstream_is_an_error_and_the_local_tag_stays(self):
         self.assertEqual(self.update("--check", "--setup-ref", "v1.1.0").returncode, 0)  # fetches v1.1.0

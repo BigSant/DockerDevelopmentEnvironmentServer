@@ -15,8 +15,13 @@ import re
 import signal
 import subprocess
 import sys
+import time
 
 CHANNEL = 'refs/remotes/origin/deploy/local'
+# bin/test-session's work runs in transient scopes of this slice; its makes are no pipeline step (see hold_tests).
+TESTS_SLICE = 'setup_server_tests.slice'
+CONTAINER = re.compile(r'docker[-/]|containerd|libpod')
+HOLD_NAME = '.setup-update-hold.json'
 
 
 def run(command, cwd=None, timeout=120):
@@ -52,19 +57,106 @@ def clean_master(path):
     return git(path, 'rev-parse', 'HEAD')
 
 
-def pipeline_busy():
-    """A make of this account outside a container (a pipeline step or a hand-run make) is running. SETUP_SERVER_PROC: the
-    tests' /proc (sudo and the units never pass it), so the health check does not depend on what the host runs."""
+def account_makes(kind):
+    """The PIDs of this account's makes outside a container, of kind pipeline (a pipeline step or a hand-run make) or
+    tests (bin/test-session's, in TESTS_SLICE). SETUP_SERVER_PROC: the tests' /proc (sudo and the units never pass it), so
+    the health check does not depend on what the host runs."""
+    found = []
     for process in Path(os.environ.get('SETUP_SERVER_PROC') or '/proc').iterdir():
         if not process.name.isdigit():
             continue
         try:
             if process.stat().st_uid == os.getuid() and (process / 'comm').read_text().strip() == 'make':
-                if not re.search(r'docker[-/]|containerd|libpod', (process / 'cgroup').read_text()):
-                    return True
-        except OSError:
+                cgroup = (process / 'cgroup').read_text()
+                if not CONTAINER.search(cgroup) and ('tests' if TESTS_SLICE in cgroup else 'pipeline') == kind:
+                    found.append(int(process.name))
+        except (OSError, ValueError):
             continue
-    return False
+    return sorted(found)
+
+
+def pipeline_busy():
+    return bool(account_makes('pipeline'))
+
+
+def test_work(setup):
+    """Where bin/test-session keeps its runs when its makes read this setup clone ($SETUP_SERVER_ROOT/setup; its
+    TEST_WORK_DIRECTORY read as it reads it), else None: their makes do not read this clone then."""
+    root = Path(os.environ.get('SETUP_SERVER_ROOT') or '/srv/setup-server')
+    if Path(os.path.realpath(root / 'setup')) != setup:
+        return None
+    config = Path(os.environ.get('SETUP_SERVER_CONFIG') or '/etc/setup-server') / 'test-sessions.env'
+    found = None
+    try:
+        lines = config.read_text().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        match = re.fullmatch(r'\s*TEST_WORK_DIRECTORY\s*=\s*(/[A-Za-z0-9._/-]{1,200})\s*', line)
+        if match and '..' not in match[1].split('/'):
+            found = match[1]
+    return Path(found) if found else root
+
+
+def hold_tests(setup):
+    """bin/update's hold and drain of the test sessions' work when setup moves: a hold file that bin/test-session reads
+    (no new run or session starts; it counts no more after 45 min), then a wait until none of their makes runs, twice in
+    a row (a worker may be just starting one), at most SETUP_SERVER_UPDATE_DRAIN_SECONDS (1800). The hold's path (to
+    remove), or None when there is none; past the wait the hold goes and the update is postponed."""
+    work = test_work(setup)
+    if work is None:
+        return None
+    hold = work / 'test-runs' / HOLD_NAME if (work / 'test-sessions').is_dir() or (work / 'test-runs').is_dir() else None
+
+    def write():  # renewed after the wait: its 45 min count from the switch
+        if hold is None:
+            return
+        try:
+            hold.parent.mkdir(exist_ok=True)
+            temporary = hold.with_name(HOLD_NAME + '.tmp')
+            temporary.write_text(json.dumps({'since': int(time.time()), 'by': 'bin/auto-update'}) + '\n')
+            temporary.replace(hold)
+        except OSError as error:
+            raise RuntimeError('Cannot write the test-session hold {}: {}'.format(hold, error.strerror)) from None
+    write()
+    try:
+        drain()
+        write()
+    except BaseException:
+        release(hold)
+        raise
+    return hold
+
+
+def drain():
+    """Until no make of the test sessions runs, twice in a row; past SETUP_SERVER_UPDATE_DRAIN_SECONDS a RuntimeError."""
+    bound = float(os.environ.get('SETUP_SERVER_UPDATE_DRAIN_SECONDS') or 1800)
+    pause = float(os.environ.get('SETUP_SERVER_UPDATE_DRAIN_PAUSE') or 5)
+    started, quiet, shown = time.monotonic(), 0, None
+    while True:
+        busy = account_makes('tests')
+        if not busy:
+            quiet += 1
+            if quiet >= 2:
+                return
+        else:
+            quiet = 0
+            if busy != shown:
+                print('Waiting for {} test-session make(s) to finish (PIDs {}) before switching setup'.format(
+                    len(busy), ' '.join(map(str, busy))), flush=True)
+                shown = busy
+            if time.monotonic() - started >= bound:
+                raise RuntimeError('Test-session make(s) still running after {:g} s (PIDs {}); setup was not changed, '
+                                   'the held runs start again; retry later'.format(bound, ' '.join(map(str, busy))))
+        time.sleep(pause)
+
+
+def release(hold):
+    if hold is not None:
+        try:
+            hold.unlink(missing_ok=True)
+        except OSError as error:
+            print('Cannot remove the test-session hold {}: {}'.format(hold, error.strerror), file=sys.stderr, flush=True)
 
 
 def save(path, state):
@@ -151,10 +243,22 @@ def update(args, paths, journal, previous):
         return 0
     for name in paths:
         print('{}: {} -> {}'.format(name, before[name][:12], targets[name][:12]), flush=True)
+    moves_setup = targets['setup'] != before['setup'] and test_work(paths['setup']) is not None
     if args.check:
+        if moves_setup and account_makes('tests'):
+            print('Note: {} test-session make(s) running; an update waits for them (new runs are held meanwhile)'.format(
+                len(account_makes('tests'))), flush=True)
         print('Check finished; working checkouts were not changed', flush=True)
         return 0
-    # Recheck after fetching; no checkout is moved if the user started editing or switched branches.
+    hold = hold_tests(paths['setup']) if moves_setup else None
+    try:
+        return switch(paths, journal, state, before, targets)
+    finally:
+        release(hold)
+
+
+def switch(paths, journal, state, before, targets):
+    # Recheck after fetching (and the wait); no checkout is moved if the user started editing or switched branches.
     if pipeline_busy() or {name: clean_master(path) for name, path in paths.items()} != before:
         raise RuntimeError('A checkout changed while fetching; retry later')
     state['result'] = 'updating'

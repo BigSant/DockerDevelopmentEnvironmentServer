@@ -1481,7 +1481,8 @@ def plan_update(form, status):
         raise Invalid('Give at least one ref (Server OPS or setup).')
     arguments = (['--server-ref', server_ref] if server_ref else []) + (['--setup-ref', setup_ref] if setup_ref else [])
     base = ['sudo', '-n', '-H', '-u', where['admin'], f"{where['checkout']}/bin/update"]
-    return Plan('update', 'Update', base + ['--check'] + arguments, base + arguments, timeout=3600)
+    # A move of setup first waits for the test sessions' running makes (at most 30 min), then the health check runs.
+    return Plan('update', 'Update', base + ['--check'] + arguments, base + arguments, timeout=5400)
 
 
 def plan_update_setup(form, status):
@@ -1492,7 +1493,8 @@ def plan_update_setup(form, status):
     # (its --check too, so the preview has no Run); the explicit --allow-downgrade is this box.
     allow = flag(form, 'allow_downgrade')
     return Plan('update-setup', f'Update setup {"to " + tag if tag else "to the newest"}',
-                *command('update-setup', (['--allow-downgrade'] if allow else []) + ([tag] if tag else [])), timeout=600,
+                # It first waits for the test sessions' running makes, at most 30 min (bin/update-setup).
+                *command('update-setup', (['--allow-downgrade'] if allow else []) + ([tag] if tag else [])), timeout=2400,
                 danger='setup may move back to an older release or lose capabilities live test sessions use: they may '
                        'fail until setup is moved forward again.' if allow else None)
 
@@ -7742,7 +7744,9 @@ TESTENV_ROUTES = (
                                         'origin such as origin/master, a tag or a commit id: setup off a release tag, e.g. '
                                         'merged changes whose release was not tagged yet) → bin/update --setup-ref <ref> after '
                                         'its --check (a refused check: 400/409 with its output, nothing run), with the health '
-                                        'check and rollback of bin/update; {check: true}: only the check (200). GET '
+                                        'check and rollback of bin/update; {check: true}: only the check (200). Either '
+                                        'way a running pipeline step refuses it, while the test sessions\' running makes '
+                                        'are waited for (up to 30 min; meanwhile their queued runs and new sessions wait). GET '
                                         '/setup/update/{job} or /overview for the version. The next session create builds '
                                         'that setup\'s images first (make build ENV=test). 409 job_running while another '
                                         'action runs.', (200, 202, 400, 409, 500, 503)),
@@ -8395,7 +8399,7 @@ TESTENV_SCHEMAS = {
                                                                     'less), available_mb, chosen, gate, workers'},
         'queued': {'type': 'boolean', 'description': 'waiting in its session\'s queue'},
         'position': {'type': 'integer', 'description': 'its place in the session\'s queue (1: next)'},
-        'queue_note': {'type': 'string', 'description': 'why the first run of the queue has not started (its gates)'},
+        'queue_note': {'type': 'string', 'description': 'why the first run of the queue has not started (its gates, or a setup update in progress)'},
         'test_kind': {'type': 'string', 'description': 'e2e or the check kind (make test kind=<kind>)'},
         'selection': {'type': ['object', 'null'], 'description': 'a check kind\'s area, module, asana, changed, suite, case'},
         'projects': {'type': 'array', 'items': {'type': 'string'}, 'description': 'Playwright projects'},

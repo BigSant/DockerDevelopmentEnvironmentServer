@@ -28,7 +28,9 @@ its idle time counts from the end of its last run.
 A run is make e2e json=1 with the selection this program builds: the target's tag rule, which the caller can only
 narrow. One run at a time per session (its further runs wait in its queue) and per project's external clone; each in
 a container named after the run, with limits, which a timeout, a cancel or reconcile removes. Results: $ROOT/test-runs/<id>/ (run.json, report.json, the
-artifacts of the tests that did not pass); kept TEST_RUN_KEEP_DAYS (7) and within TEST_RUNS_TOTAL_MB.
+artifacts of the tests that did not pass); kept TEST_RUN_KEEP_DAYS (7) and within TEST_RUNS_TOTAL_MB. While bin/update or
+bin/update-setup moves setup it holds new work ($ROOT/test-runs/.setup-update-hold.json, at most 45 min): queued runs,
+stage/live runs and new sessions wait before their first make, and what runs goes on (update_hold).
 
 Usage (as the UI calls it, --OPTION=VALUE; every value is checked again here):
   test-session create --project=P [--db=dataset:NAME|backup:ENV] [--env-ref=REF] [--shop-ref=REF] [--ttl=MINUTES]
@@ -2675,6 +2677,16 @@ def create_worker(identifier):
     log = directory / 'log'
     if not update_session(project, identifier, ('creating',), worker=identity(os.getpid())):
         return
+    # A setup update holds new work (update_hold): the create starts once it is over, so that its make build and
+    # make test-prepare read the same setup.
+    held = update_hold()
+    if held:
+        say(log, f'{held}: the create waits')
+        while held:
+            if not update_session(project, identifier, ('creating',), step='setup-update'):
+                return  # destroyed while it waited
+            time.sleep(UPDATE_HOLD_POLL)
+            held = update_hold()
     RECORDER['record'] = session_recorder(project, identifier)
     HOST.update(data.get('remote') or {})  # its whole life on the host it was created for
     limits = settings()
@@ -4096,11 +4108,57 @@ def run_sizing(data, session, limits):
     return workers, run_memory_mb(limits, workers), None
 
 
+# --- A setup update's hold -----------------------------------------------------------------------
+# bin/update and bin/update-setup move the setup checkout that every make here reads. Before they do, they write this
+# file ({"since": epoch seconds or ISO time, "by"}; the setup account's) and wait until no make of this program runs
+# (README "Updates"). Meanwhile no queued run starts (it waits in its queue, queue_note says why), a stage/live run's
+# worker and a new session's create wait before their first make, and what already runs goes on. A hold older than
+# UPDATE_HOLD_MAX counts no more: an update that died cannot stop the test queues for good. Once the hold is gone,
+# reconcile (every minute) starts the queues again.
+UPDATE_HOLD = RUNS / '.setup-update-hold.json'
+UPDATE_HOLD_MAX = 45 * 60
+UPDATE_HOLD_POLL = 10  # seconds between two looks of a waiting worker
+
+
+def update_hold():
+    """Why new work waits now (a fresh hold of a setup update), else None."""
+    try:
+        written = UPDATE_HOLD.stat().st_mtime
+    except OSError:
+        return None
+    data = read_json(UPDATE_HOLD)
+    data = data if isinstance(data, dict) else {}
+    since = data.get('since')
+    if isinstance(since, str):
+        with contextlib.suppress(ValueError):
+            from datetime import datetime
+            since = datetime.fromisoformat(since.replace('Z', '+00:00')).timestamp()
+    if isinstance(since, bool) or not isinstance(since, (int, float)) or since > now() + 60:
+        since = written  # unreadable or in the future: the file's own time
+    if now() - since >= UPDATE_HOLD_MAX:
+        return None
+    by = str(data.get('by') or 'a setup update')[:80]
+    return f'setup update in progress ({by}, since {iso(int(since))}): it starts once the update is over'
+
+
+def held_run(identifier):
+    """A run's worker waits before its first make while a setup update holds new work (a stage/live run, or a session's
+    run started just before the hold); queue_note says why. False when the run was cancelled meanwhile."""
+    noted = False
+    while (held := update_hold()):
+        if not update_run(identifier, ('queued',), queue_note=held):
+            return False
+        noted = True
+        time.sleep(UPDATE_HOLD_POLL)
+    return not noted or bool(update_run(identifier, ('queued',), queue_note=None))
+
+
 def start_queued(session_id, new=None):
     """Start the first run waiting in a session's queue when the session's slot is free and it is prepared: its gates
     (on the session's host) and workers now, the slot, its worker. A refusal of the gates leaves it waiting (queue_note
     says why; reconcile tries again) - except for new, the run just asked for when it is first in line: then the
-    refusal is the request's answer and nothing is created. A session no longer ready cancels its queue."""
+    refusal is the request's answer and nothing is created. A session no longer ready cancels its queue. While a setup
+    update holds new work (update_hold) it waits too, new as well: the request's answer is the queued run."""
     with locked(RUNS / '.lock'):
         queue = waiting_runs(session_id)
         if not queue or queue[0].get('preparing') or slot_holder(session_id):
@@ -4115,6 +4173,11 @@ def start_queued(session_id, new=None):
         cancel_queue(session_id, why)
         if head['id'] == new:
             raise Refusal(409, f'session {session_id} is {session["status"] if session else "gone"}', 'session_not_ready')
+        return None
+    held = update_hold()
+    if held:
+        if head.get('queue_note') != held:
+            update_run(head['id'], ('queued',), queue_note=held)
         return None
     limits = settings()
     cap = busy_cap(session, limits)
@@ -4621,6 +4684,8 @@ def check_outcome(code, results, directory, data, log, offset, started, limits):
 
 
 def run_worker(identifier):
+    if not held_run(identifier):
+        return  # cancelled while a setup update held it
     data = update_run(identifier, ('queued',), status='running', started_at=now(), worker=identity(os.getpid()))
     if not data:
         return  # cancelled before it started

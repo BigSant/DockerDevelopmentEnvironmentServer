@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest import mock
 
@@ -105,6 +106,60 @@ class AutoUpdateTest(unittest.TestCase):
         self.assertEqual(self.heads(), self.before)
         (process / 'cgroup').write_text('0::/system.slice/docker-0123abcd.scope\n')
         self.assertNotIn('A make/pipeline process is running', self.invoke().stderr, 'a make inside a container is not ours')
+
+    def test_test_session_makes_are_waited_for_with_new_work_held_when_they_read_this_setup(self):
+        targets = {name: self.advance(name) for name in self.paths}
+        process = self.root / 'proc/4343'
+        process.mkdir()
+        (process / 'comm').write_text('make\n')
+        (process / 'cgroup').write_text('0::/setup_server_tests.slice/run-r0123456789abcdef.scope\n')
+        # Test sessions whose $ROOT/setup is this setup clone; their runs (and the hold) under $ROOT/test-runs.
+        (self.root / 'test-sessions').mkdir()
+        hold = self.root / 'test-runs/.setup-update-hold.json'
+        environment = {**os.environ, 'SETUP_SERVER_ROOT': str(self.root), 'SETUP_SERVER_CONFIG': str(self.root / 'etc'),
+                       'SETUP_SERVER_UPDATE_DRAIN_PAUSE': '0.1'}
+        command = [sys.executable, str(ROOT / 'bin/auto-update'), '--server-dir', str(self.paths['server']),
+                   '--setup-dir', str(self.paths['setup']), '--state-dir', str(self.state)]
+        check = subprocess.run([*command, '--check'], capture_output=True, text=True, timeout=45, env=environment)
+        self.assertIn('Note: 1 test-session make(s) running; an update waits for them', check.stdout)
+        late = subprocess.run(command, capture_output=True, text=True, timeout=45,
+                              env={**environment, 'SETUP_SERVER_UPDATE_DRAIN_SECONDS': '1'})
+        self.assertEqual(late.returncode, 1, late.stdout + late.stderr)
+        self.assertIn('Test-session make(s) still running after 1 s (PIDs 4343)', late.stderr)
+        self.assertNotIn('A make/pipeline process is running', late.stderr, 'no pipeline step')
+        self.assertEqual(self.heads(), self.before)
+        self.assertFalse(hold.exists(), 'the held runs start again')
+        running = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment)
+        try:
+            deadline = time.monotonic() + 30
+            while not hold.exists():
+                self.assertLess(time.monotonic(), deadline, 'no hold')
+                time.sleep(0.05)
+            self.assertEqual(json.loads(hold.read_text())['by'], 'bin/auto-update')
+            time.sleep(0.5)
+            self.assertIsNone(running.poll(), 'it waits for the test session\'s make')
+            self.assertEqual(self.heads(), self.before)
+            shutil.rmtree(process)
+        finally:
+            output, error = running.communicate(timeout=60)
+        self.assertEqual(running.returncode, 0, output + error)
+        self.assertIn('Waiting for 1 test-session make(s) to finish (PIDs 4343) before switching setup', output)
+        self.assertEqual(self.heads(), targets)
+        self.assertFalse(hold.exists())
+
+    def test_test_session_makes_of_another_setup_checkout_neither_wait_nor_hold(self):
+        targets = {name: self.advance(name) for name in self.paths}
+        process = self.root / 'proc/4343'
+        process.mkdir()
+        (process / 'comm').write_text('make\n')
+        (process / 'cgroup').write_text('0::/setup_server_tests.slice/run-r0123456789abcdef.scope\n')
+        result = subprocess.run([sys.executable, str(ROOT / 'bin/auto-update'), '--server-dir', str(self.paths['server']),
+                                 '--setup-dir', str(self.paths['setup']), '--state-dir', str(self.state)],
+                                capture_output=True, text=True, timeout=45,
+                                env={**os.environ, 'SETUP_SERVER_ROOT': str(self.root / 'elsewhere')})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('Waiting', result.stdout)
+        self.assertEqual(self.heads(), targets)
 
     def test_service_waits_for_ci_lock_then_applies_the_approved_commits(self):
         targets = {name: self.advance(name) for name in self.paths}

@@ -51,7 +51,8 @@ Group=$group
 UMask=0022
 WorkingDirectory=$CHECKOUT
 ExecStart=/usr/bin/python3 $CHECKOUT/bin/auto-update --server-dir $CHECKOUT --setup-dir $SETUP --state-dir $STATE --wait-lock
-TimeoutStartSec=50min
+# The health checks take up to 45 min, a wait for the test sessions' makes up to 30 more (bin/auto-update).
+TimeoutStartSec=85min
 TimeoutStopSec=2min
 KillMode=mixed
 EOF

@@ -888,8 +888,26 @@ bin/update --server-ref v0.2.0 --setup-ref v2.0.0           # updates, checks, r
   ahead/behind, a summary of changed files and the list of commits (`+` – will appear, `-` – will disappear).
   It does not change the checkouts.
 - It refuses if a checkout has local changes, the ref is unknown (it shows the newest tags) or a
-  pipeline step is running (a `make` process of the `setup` account outside a container; `make` of the project cron container's jobs with
-  the same UID is not counted) – then wait until it finishes.
+  pipeline step is running (code 75: a `make` process of the `setup` account outside a container and outside the test
+  sessions' slice; `make` of the project cron container's jobs with the same UID is not counted) – then wait until it finishes.
+- **Test sessions are waited for, not refused.** The test sessions' work (`bin/test-session`: a session's create, every
+  run's `make e2e` …) runs as `setup` too, in transient scopes of `setup_server_tests.slice`, and reads the setup checkout
+  as well; with queued runs of several projects there is hardly ever a moment without one. So when setup moves (a
+  `--setup-ref` that changes it; `bin/update-setup` alike), the update first **holds new test work**: it writes
+  `$WORK/test-runs/.setup-update-hold.json` (`{"since", "by"}`, as `setup`; `$WORK` is `TEST_WORK_DIRECTORY` of
+  `test-sessions.env`, else `/srv/setup-server`). While that file is there `bin/test-session` starts no queued run (it
+  waits in its queue, its `queue_note` says "setup update in progress …"; a new run is queued, not refused), a stage/live
+  run's worker and a new session's create wait before their first `make`, and what already runs goes on. Then the update
+  waits until none of the test sessions' `make`s runs (twice in a row, 5 s apart), printing `==> Waiting for N
+  test-session make(s) to finish (PIDs …) before switching setup`, at most `SETUP_SERVER_UPDATE_DRAIN_SECONDS` (1800 s):
+  past that it removes the hold and refuses with code 75, setup unchanged. A pipeline step that starts meanwhile still
+  refuses it (75). Then it switches and checks as below; the hold stays until the update has ended – also on a return
+  and when it is interrupted – and the test sessions' timer (`reconcile`, every minute) then starts the held runs. A
+  hold older than 45 minutes counts no more in `bin/test-session`, so an update that died cannot stop the test queues
+  for good. A snapshot is not held (it is short; the update waits for its `make`). When only Server OPS moves, the test
+  sessions' `make`s do not matter: nothing is held or waited for. `--check` notes `N test-session make(s) running; an
+  update waits for them`. On a host without systemd's `systemd-run` the test sessions' `make`s have no slice and still
+  count as a pipeline step. The web UI's job allows the update 90 minutes (setup only: 40).
 - Tags are fetched without `--force`: if an `origin` tag was moved to another commit (rewritten), the local one
   stays where it was, and `bin/update` (and `--check`) ends with an error, showing the tag and both commits.
   A release tag must not move – find out who moved it and why.
@@ -995,7 +1013,10 @@ the running update service to finish.
 
 `bin/auto-update` keeps `master` in both clones and only does a fast-forward. If there are modified or
 untracked files, another branch, an unfinished Git operation, unpublished commits or that user's `make` outside a
-container, the update is postponed. A newer local `master` whose CI is still running is not moved back.
+container (and outside the test sessions' slice), the update is postponed. When the setup clone it moves is the test
+sessions' `$SETUP_SERVER_ROOT/setup`, their running `make`s are waited for with new test work held, as `bin/update` does
+(at most `SETUP_SERVER_UPDATE_DRAIN_SECONDS`, then postponed); the unit allows it 85 minutes (re-run
+`bin/install-auto-update` for that). A newer local `master` whose CI is still running is not moved back.
 The setup update commit must match the release tag corresponding to its `VERSION`. New MAJOR
 releases are allowed too: these are two working clones, not a production project's choice of version.
 
@@ -1034,8 +1055,10 @@ sudo bin/update-setup v2.6.0           # or to the given release tag
 sudo bin/update-setup --allow-downgrade v2.6.0   # also when that moves setup back (below)
 ```
 
-- Only release tags (`vX.Y.Z`), only a clean checkout, not during a pipeline step (`make` of the `setup` account outside a container).
-  If the switch fails the checkout returns. The Git work is done by the `setup` account.
+- Only release tags (`vX.Y.Z`), only a clean checkout, not during a pipeline step (`make` of the `setup` account outside a
+  container and outside the test sessions' slice: code 75). The test sessions' running `make`s are waited for with new
+  test work held, as `bin/update` does (above). If the switch fails the checkout returns. The Git work is done by the
+  `setup` account.
 - **Never back by itself.** A release that is not a descendant of the checkout (setup moved past its newest release with
   `bin/update --setup-ref`, then "Update to the newest") or that lacks a capability (`SETUP_CAPABILITIES` of its
   `docker/project.mk`, read as data) a live test session (creating, ready; `$WORK/test-sessions/*/session.json`'s `setup`)
@@ -2123,6 +2146,9 @@ with the run `queued` (`queued: true`, `position`: 1 is next) and the run starts
 before it has ended (its worker starts the next; the timer looks every minute too). Its gates (memory, disk) and its
 workers are decided when it starts, not when it was asked for: a run waiting for room stays first with `queue_note`
 saying why. A run first in line that does not fit is still refused at once (`409 memory`, nothing created), as before.
+While a setup update holds new test work (see "Updating": at most 45 minutes) every run waits in its queue, also the
+first in line (`202`, `queue_note` "setup update in progress …"), and starts once the hold is gone; a stage/live run's
+worker and a new session's create wait before their first `make` as well (the session's `step` is `setup-update`).
 `POST /runs/{id}/cancel` and `POST /runs/cancel` take a waiting run out of the queue (`cancelled`, `executed: false`);
 `DELETE` of the session, its expiry or a teardown cancel the whole queue. `GET /runs?session=` and the session's
 `runs` list the waiting ones with their position. Runs against stage/live and snapshots have no queue (`409

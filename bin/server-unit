@@ -40,13 +40,16 @@ done
 action=${positional[0]}
 name=${positional[1]}
 refuse() { echo "$1" >&2; exit 65; }
-# The account's make processes outside containers: a pipeline step. A project's cron container runs its jobs' make
-# under the same UID (APP_UID); those are no step.
-pipeline_makes() {
-    local pid cgroup
+# The account's make processes outside containers, by kind: pipeline (a pipeline step, or a make run by hand) or tests
+# (bin/test-session's work: it runs in the transient scopes of setup_server_tests.slice on a systemd host). A project's
+# cron container runs its jobs' make under the same UID (APP_UID); those are neither.
+account_makes() {  # account_makes pipeline|tests — their PIDs, each followed by a space
+    local pid cgroup kind
     for pid in $(pgrep -u "$ACCOUNT" -x make 2>/dev/null || true); do
         cgroup=$(cat "${SETUP_SERVER_PROC:-/proc}/$pid/cgroup" 2>/dev/null) || continue
-        grep -qE 'docker[-/]|containerd|libpod' <<<"$cgroup" || printf '%s ' "$pid"
+        ! grep -qE 'docker[-/]|containerd|libpod' <<<"$cgroup" || continue
+        if grep -qF 'setup_server_tests.slice' <<<"$cgroup"; then kind=tests; else kind=pipeline; fi
+        [ "$kind" != "$1" ] || printf '%s ' "$pid"
     done
 }
 
@@ -86,7 +89,7 @@ load=$(systemctl show --property=LoadState --value "$unit" 2>/dev/null || true)
 echo "==> $unit: $(state)"
 case "$name:$action" in
     runner:stop|runner:restart|github-runner@*:stop|github-runner@*:restart)
-        busy=$(pipeline_makes)
+        busy=$(account_makes pipeline)
         [ -z "$busy" ] || echo "    note: a pipeline step of $ACCOUNT is running (make, PID ${busy% }): $action stops it" ;;
     ui:restart)
         echo "    note: the page loses its preview forms; an action that is running goes on" ;;
