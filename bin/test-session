@@ -147,6 +147,9 @@ PLAYWRIGHT_PROJECT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,39}')
 SHARD = re.compile(r'([1-9][0-9]{0,2})/([1-9][0-9]{0,2})')
 REPORT_MODES = ('add', 'new')
 REPORT_DIRECTORY = 'report'  # the unified run report (tf report), below .generated/test/data/playwright; kept across runs
+# setup's run-e2e.sh: the unit gates' clean passes per input (gate-cache.cjs), kept across a session's runs so its later
+# runs with the same framework, specs and environment skip them; gone with the session's clone.
+GATE_CACHE_DIRECTORY = '.gate-cache'
 FRAMEWORK_CONTENT = ('modules', 'core', 'theme', 'mocks')  # a tests_ref's spec directories (data only)
 CONTAINERS_CHANGED = 'containers changed since make autotest-prepare'
 ISOLATION_SENTINEL = 'ISOLATED RUN STOPPED'  # isolation sentinel failure: session is poisoned, pause queue until reset-db/resume
@@ -278,11 +281,14 @@ SETTING_TEXTS = {
     'TEST_RUN_CPUS': 'Base CPUs of a run\'s Playwright container (scaled to workers + 1 up to TEST_RUN_CPUS_MAX).',
     'TEST_RUN_CPUS_MAX': 'Maximum CPUs a multi-worker Playwright container may scale to (1–64; default 8).',
     'TEST_CACHE_MODE': 'on (default): enables PHP OPcache/Smarty caching (CACHE_MODE=on) in test sessions; off disables it.',
+    'TEST_TMPFS': 'off (default), cache or on: setup\'s TEST_TMPFS in every session\'s env/test.env - PrestaShop\'s '
+                  'var/cache (cache), and also the test database\'s data and /tmp (on), in memory; the memory gate '
+                  'counts the tmpfs caps. A session takes the value at its create.',
     'TEST_HOST_RESOURCES': 'Per-host resource profile overrides (semicolon/space-separated host:key=val,key=val; keys: '
                            'php_memory_mb, database_memory_mb, webserver_memory_mb, proxy_memory_mb, cron_memory_mb, '
                            'mailpit_memory_mb, mock_memory_mb, php_cpus, database_cpus, webserver_cpus, proxy_cpus, '
                            'cron_cpus, mailpit_cpus, mock_cpus, playwright_memory_mb, playwright_worker_memory_mb, '
-                           'playwright_cpus, playwright_cpus_max, cache_mode).',
+                           'playwright_cpus, playwright_cpus_max, cache_mode, tmpfs).',
     'TEST_PHP_CPUS': 'CPUs of a session\'s php-fpm container (1–64); a session takes the value at its create.',
     'TEST_DATABASE_CPUS': 'CPUs of a session\'s database container (1–64); a session takes the value at its create.',
     'TEST_WEBSERVER_CPUS': 'CPUs of a session\'s web server container (0.05–64); a session takes the value at its create.',
@@ -343,6 +349,7 @@ HOST_RESOURCE_KEYS = {
     'playwright_cpus': 'TEST_RUN_CPUS',
     'playwright_cpus_max': 'TEST_RUN_CPUS_MAX',
     'cache_mode': 'TEST_CACHE_MODE',
+    'tmpfs': 'TEST_TMPFS',
 }
 
 
@@ -369,7 +376,7 @@ def parse_host_resources(text):
             problem = setting_problem(setting_key, raw)
             if problem:
                 raise ValueError(f'{host}:{key}={raw}: {problem}')
-            if setting_key == 'TEST_CACHE_MODE':
+            if setting_key in ('TEST_CACHE_MODE', 'TEST_TMPFS'):
                 target[setting_key] = raw
             elif setting_key in SESSION_CPU_SETTINGS and setting_key not in WHOLE_CPU_SETTINGS:
                 target[setting_key] = float(raw)
@@ -379,12 +386,14 @@ def parse_host_resources(text):
 
 
 def host_settings(host=None, base=None):
-    """Effective settings for a session host ('local' or remote hostname): global settings() plus TEST_CACHE_MODE and
-    any matching per-host overrides from TEST_HOST_RESOURCES."""
+    """Effective settings for a session host ('local' or remote hostname): global settings() plus TEST_CACHE_MODE,
+    TEST_TMPFS and any matching per-host overrides from TEST_HOST_RESOURCES."""
     values = dict(base if base is not None else settings())
     text = config_text()
     mode = env_value_of(text, 'TEST_CACHE_MODE')
     values['TEST_CACHE_MODE'] = mode if mode in ('on', 'off') else 'on'
+    tmpfs = env_value_of(text, 'TEST_TMPFS')
+    values['TEST_TMPFS'] = tmpfs if tmpfs in TMPFS_MODES else 'off'
     raw = env_value_of(text, 'TEST_HOST_RESOURCES')
     if raw:
         with contextlib.suppress(ValueError):
@@ -398,6 +407,33 @@ def host_settings(host=None, base=None):
 def cache_mode(limits):
     """CACHE_MODE written to env/test.env: 'on' by default (OPcache/Smarty enabled), 'off' when configured off."""
     return 'off' if limits.get('TEST_CACHE_MODE') == 'off' else 'on'
+
+
+TMPFS_MODES = ('off', 'cache', 'on')
+# setup's project_test_tmpfs: the var/cache tmpfs (php-fpm and cron mount it), the database's /tmp beside its data.
+TMPFS_CACHE_MB = 512
+TMPFS_DATABASE_TMP_MB = 512
+
+
+def tmpfs_mode(limits):
+    """TEST_TMPFS written to env/test.env: off (default), cache or on."""
+    mode = limits.get('TEST_TMPFS')
+    return mode if mode in TMPFS_MODES else 'off'
+
+
+def tmpfs_sizes(limits):
+    """(database MB, cache MB) of setup's TEST_TMPFS for a session, written explicitly so the budget is exact: the
+    database's data twice its memory (at least 1024 MB), the cache TMPFS_CACHE_MB; 0 where nothing is in memory."""
+    mode = tmpfs_mode(limits)
+    database = max(1024, 2 * session_memory(limits)['DATABASE']) if mode == 'on' else 0
+    return database, TMPFS_CACHE_MB if mode != 'off' else 0
+
+
+def tmpfs_memory_mb(limits):
+    """What setup adds to the session's memory limits for TEST_TMPFS: the database's tmpfs and /tmp, the cache's for
+    php-fpm and cron."""
+    database, cache = tmpfs_sizes(limits)
+    return (database + TMPFS_DATABASE_TMP_MB if database else 0) + 2 * cache
 
 
 def setting_problem(key, text):
@@ -414,6 +450,8 @@ def setting_problem(key, text):
         return None if re.fullmatch(r'[0-9]{1,9}', text) else 'a whole number (0–999999999)'
     if key == 'TEST_CACHE_MODE':
         return None if text in ('on', 'off') else 'on or off'
+    if key == 'TEST_TMPFS':
+        return None if text in TMPFS_MODES else 'off, cache or on'
     if key == 'TEST_HOST_RESOURCES':
         try:
             parse_host_resources(text)
@@ -474,9 +512,10 @@ def settings_view():
     rows = []
     for key, description in SETTING_TEXTS.items():
         given = env_value_of(text, key)
-        default = 'on' if key == 'TEST_CACHE_MODE' else DEFAULTS.get(key)
+        default = {'TEST_CACHE_MODE': 'on', 'TEST_TMPFS': 'off'}.get(key, DEFAULTS.get(key))
         effective = (limits[key] if key in DEFAULTS else
-                     (given if given in ('on', 'off') else 'on') if key == 'TEST_CACHE_MODE' else (given or None))
+                     (given if given in ('on', 'off') else 'on') if key == 'TEST_CACHE_MODE' else
+                     (given if given in TMPFS_MODES else 'off') if key == 'TEST_TMPFS' else (given or None))
         rows.append({'key': key, 'value': given, 'default': default,
                      'effective': effective, 'description': description,
                      'problem': setting_problem(key, given) if given else None})
@@ -654,8 +693,9 @@ def session_memory(limits):
 
 
 def session_memory_mb(limits):
-    """What the memory gate counts for a session: every service's limit as it writes them, and its Playwright."""
-    return sum(session_memory(limits).values()) + limits['TEST_RUN_MEMORY_MB']
+    """What the memory gate counts for a session: every service's limit as it writes them (TEST_TMPFS's caps
+    included), and its Playwright."""
+    return sum(session_memory(limits).values()) + tmpfs_memory_mb(limits) + limits['TEST_RUN_MEMORY_MB']
 
 
 # --- Files -----------------------------------------------------------------------------------------
@@ -1269,10 +1309,11 @@ def sync_down(log, app, fetch):
 
 def remote_clear(app, relative):
     """Empty a directory below .generated on the remote test target (a run's results), as clear_results does here: the
-    unified run report (report/) stays, except stale live inbox files (inbox/e2e)."""
+    unified run report (report/) and the unit-gate cache (.gate-cache) stay, except stale live inbox files (inbox/e2e)."""
     target = shlex.quote(remote_of(Path(app) / relative))
     inboxes = ' '.join(f'{target}/{name}/inbox/e2e' for name in LIVE_INBOXES)
     return ssh_answer(f'mkdir -p -- {target} && find {target} -mindepth 1 -maxdepth 1 ! -name {REPORT_DIRECTORY} '
+                      f'! -name {GATE_CACHE_DIRECTORY} '
                       f'-exec rm -rf -- {{}} + && rm -rf -- {inboxes}')[0] == 0
 
 
@@ -2365,7 +2406,7 @@ def public_session(data):
                                             'shop_source',
                                             'shop_dropped', 'step', 'error', 'created_by', 'destroyed_by', 'active_run', 'domain',
                                             'client_run_id', 'memory_mb', 'playwright_memory_mb', 'php_memory_mb', 'php_cpus',
-                                            'cache_mode', 'host_problem',
+                                            'cache_mode', 'tmpfs', 'host_problem',
                                             'egress', 'egress_source', 'fetch_note', 'media', 'setup', 'setup_rebuilt',
                                             'framework', 'diagnostics', 'cleanup', 'ttl_minutes', 'auto_extensions', 'db_resets',
                                             'db_reset_step', 'db_reset_by', 'db_reset_error', 'poisoned_by', 'poisoned_reason',
@@ -2590,7 +2631,7 @@ def create(options):
                 'needed_mb': pending_memory.get('needed_mb') if pending_memory else None,
                 'memory_mb': session_memory_mb(limits), 'playwright_memory_mb': limits['TEST_RUN_MEMORY_MB'],
                 'php_memory_mb': session_memory(limits)['PHP'], 'php_cpus': float(session_cpus(limits)['PHP']),
-                'cache_mode': cache_mode(limits),
+                'cache_mode': cache_mode(limits), 'tmpfs': tmpfs_mode(limits),
                 # Where it runs, fixed at its creation (a later change of the test target moves the next session).
                 'host': remote.get('host') or 'local', 'remote': remote or None,
                 # Its outbound allowlist, fixed at its creation from its trusted commit (empty: fully closed).
@@ -2672,6 +2713,10 @@ def session_env(limits, content, data=None):
              *[f'{name}_MEMORY={size}m' for name, size in session_memory(limits).items() if name != 'DOCTRINE'],
              *[f'{name}_CPUS={cpus}' for name, cpus in session_cpus(limits).items() if name != 'DOCTRINE'],
              f'PLAYWRIGHT_MEMORY={limits["TEST_RUN_MEMORY_MB"]}m', f'PLAYWRIGHT_CPUS={limits["TEST_RUN_CPUS"]}']
+    if tmpfs_mode(limits) != 'off':
+        database, cache = tmpfs_sizes(limits)
+        lines += [f'TEST_TMPFS={tmpfs_mode(limits)}', f'TEST_TMPFS_CACHE_SIZE={cache}m',
+                  *([f'TEST_TMPFS_DB_SIZE={database}m'] if database else [])]
     return '\n'.join(lines) + '\n' + content_settings(content, data)
 
 
@@ -5349,11 +5394,11 @@ def check_report(requested, results):
 
 def clear_results(path):
     """A session's results directory emptied for a run, except the unified run report (report/: kept across runs, the
-    session's one report that report=add adds to); stale live inbox files (inbox/e2e) are removed so live_tests matches
-    the active run."""
+    session's one report that report=add adds to) and setup's unit-gate cache (.gate-cache); stale live inbox files
+    (inbox/e2e) are removed so live_tests matches the active run."""
     real_directory_below(path.parent, path.name)
     for entry in os.listdir(path):
-        if entry != REPORT_DIRECTORY:
+        if entry not in (REPORT_DIRECTORY, GATE_CACHE_DIRECTORY):
             remove_tree(path / entry)
     for name in LIVE_INBOXES:
         inbox = path / name / 'inbox' / 'e2e'

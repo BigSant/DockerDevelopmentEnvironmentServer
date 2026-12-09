@@ -1925,8 +1925,14 @@ the configured values. CPUs, each a Test setting `TEST_<SERVICE>_CPUS`: PHP `TES
 rest 0.25 each, fixed; Playwright `TEST_RUN_CPUS` (2, scaled per run to `workers + 1` up to `TEST_RUN_CPUS_MAX`, default
 8, passed as `cpus=` alongside `memory=`): at most 7.5 CPUs together with the defaults. `CACHE_MODE=on` is written to
 `env/test.env` by default (configurable via `TEST_CACHE_MODE=on|off`) so PHP OPcache and Smarty caching run in test
-sessions. **Per-host resource profiles (`TEST_HOST_RESOURCES`)** allow per-host overrides in `test-sessions.env` (and
-*Test settings*, e.g. `test-host.example:php_memory_mb=2048,database_memory_mb=2048,php_cpus=4,database_cpus=2,playwright_cpus_max=8`)
+sessions. **`TEST_TMPFS=off|cache|on`** (default `off`; opt-in because it takes memory) writes setup's `TEST_TMPFS` into
+`env/test.env` with explicit sizes: `cache` keeps PrestaShop's `var/cache` in memory (`TEST_TMPFS_CACHE_SIZE=512m`,
+mounted by php-fpm and cron), `on` also the test database's data (`TEST_TMPFS_DB_SIZE`, twice the database's memory, at
+least 1024 MB) and its 512 MB `/tmp`. setup adds each cap to its container's memory limit, and the memory gate and the
+check of the final model count them too (`cache`: 1024 MB more, `on` with the default database: 3072 MB more). A database
+container that restarts loses the test data with `on`: the session's next prepare or run fails and the session is
+recreated. A session records it (`tmpfs`) and takes the value at its create. **Per-host resource profiles (`TEST_HOST_RESOURCES`)** allow per-host overrides in `test-sessions.env` (and
+*Test settings*, e.g. `test-host.example:php_memory_mb=2048,database_memory_mb=2048,php_cpus=4,database_cpus=2,playwright_cpus_max=8,tmpfs=on`)
 so a dedicated remote test host is not constrained by local host caps. `workers: "auto"` also caps workers against the
 session's `PHP_CPUS` and estimated `pm.max_children` (derived from `php_memory_mb` and `PHP_MEMORY_LIMIT`, requiring
 `pm.max_children >= workers * 2`) with the explanation recorded in `workers_auto.php_cap`; explicit `workers` exceeding
@@ -2122,6 +2128,11 @@ session's next runs **wait in its queue** (below); one at a time per project for
   log is read incrementally: `progress.json` beside it keeps the offset, so each look reads only what is new; partial,
   garbled and coloured lines are handled, and the final progress stays beside the report. Like the run's other text,
   "view" does not see it for a run that used storage states.
+- **Results between runs**: before each run the session's results directory (`.generated/test/data/playwright`, here
+  or on the remote test target) is emptied except the unified report (`report/`) and setup's unit-gate cache
+  (`.gate-cache`: a clean pass of the framework's pre-run unit gates per input), so a later run with the same framework,
+  specs, environment and workers skips the gates (`[gate-cache] hit <sha8>` in its log); any change runs them again,
+  and only a clean pass is kept.
 - **Failures as they come** (a session's e2e run with the shared framework). Its reporter writes every finished test to
   the results' `report/inbox/e2e/<n>.json` while the run goes on (setup runs it with `TF_REPORT_LIVE=0`); while the run
   is not final `GET /runs/{id}` (and its page) carries `live`: `tests` (finished so far) and `failures` – each test that
