@@ -908,6 +908,10 @@ bin/update --server-ref v0.2.0 --setup-ref v2.0.0           # updates, checks, r
   sessions' `make`s do not matter: nothing is held or waited for. `--check` notes `N test-session make(s) running; an
   update waits for them`. On a host without systemd's `systemd-run` the test sessions' `make`s have no slice and still
   count as a pipeline step. The web UI's job allows the update 90 minutes (setup only: 40).
+- **Downgrade & active-session guards (`bin/update --setup-ref` and `bin/update-setup`):** both refuse moving setup to an
+  older version, non-ancestor commit, or a commit missing capabilities required by a live test session unless
+  `--allow-downgrade` is passed, and both refuse mutating setup while live test sessions (`creating`, `ready`, `destroying`)
+  are active (printing which sessions are live) unless `--force` is passed.
 - Tags are fetched without `--force`: if an `origin` tag was moved to another commit (rewritten), the local one
   stays where it was, and `bin/update` (and `--check`) ends with an error, showing the tag and both commits.
   A release tag must not move – find out who moved it and why.
@@ -1053,12 +1057,14 @@ sudo bin/update-setup --check          # the current version, the newest release
 sudo bin/update-setup                  # switches to it
 sudo bin/update-setup v2.6.0           # or to the given release tag
 sudo bin/update-setup --allow-downgrade v2.6.0   # also when that moves setup back (below)
+sudo bin/update-setup --force v2.7.0             # also while live test sessions are active
 ```
 
 - Only release tags (`vX.Y.Z`), only a clean checkout, not during a pipeline step (`make` of the `setup` account outside a
   container and outside the test sessions' slice: code 75). The test sessions' running `make`s are waited for with new
-  test work held, as `bin/update` does (above). If the switch fails the checkout returns. The Git work is done by the
-  `setup` account.
+  test work held, as `bin/update` does (above). If live test sessions are active (`creating`, `ready`, `destroying`), both
+  `bin/update-setup` and `bin/update --setup-ref` print which sessions are live and refuse with exit 65 unless `--force`
+  is passed. If the switch fails the checkout returns. The Git work is done by the `setup` account.
 - **Never back by itself.** A release that is not a descendant of the checkout (setup moved past its newest release with
   `bin/update --setup-ref`, then "Update to the newest") or that lacks a capability (`SETUP_CAPABILITIES` of its
   `docker/project.mk`, read as data) a live test session (creating, ready; `$WORK/test-sessions/*/session.json`'s `setup`)
@@ -1640,7 +1646,12 @@ requests, what needs a look. It is part of the web UI (the same status and the s
 reached the same way: `https://ops.local/api/v1/…` on the LAN (nginx), or `http://localhost:9102/api/v1/…` through the
 SSH tunnel.
 
-**A token.** *Users* → *API tokens* → "+ New token": a name (who uses it, e.g. `release-agent`) and its groups. The groups
+**A token.** *Users* → *API tokens* → "+ New token": a name (who uses it, e.g. `release-agent`), its groups, and an
+optional **project scope** (space/comma-separated project names; empty = all projects). Project-scoped tokens may also
+be supplied via the `API_PROJECT_TOKENS` environment variable (`token:label:alpha,beta`, semicolon/newline-separated).
+A token scoped to `alpha` can manage `alpha`'s sessions and runs, and receives `403` (`reason: "project_scope"`) when
+attempting to mutate another project's session or run. Every mutating test-session and run action records `actor` (the
+token label or web user) in both `ui-actions.log` and the session/run `audit` trail. The groups
 decide what it reads, as they do for a user: the endpoints need "view" of *Overview* or *Projects* (make e.g. a group
 "Agents" with those two). The token (`ops_` and 43 characters) is shown **once**, on the page right after it is made;
 only its sha256 is kept (`accounts.json`, next to the users), it is never written to a log. Lost – "Regenerate" (the old one
@@ -1911,8 +1922,15 @@ journal grows with a run); the other optional services 64–128 MB, fixed; Playw
 MB in all with the defaults and setup's 512 MB Doctrine runner. The memory gate and the check of the final model count
 the configured values. CPUs, each a Test setting `TEST_<SERVICE>_CPUS`: PHP `TEST_PHP_CPUS` (1) and database
 `TEST_DATABASE_CPUS` (1) in whole CPUs (1–64), web server 0.5, proxy, cron and mailpit 0.25, mock 0.5 (0.05–64); the
-rest 0.25 each, fixed; Playwright `TEST_RUN_CPUS` (2): at most 7.5 CPUs together with the defaults. A session takes the
-values at its create. Size them per server: on a host with more cores and memory, raise `TEST_PHP_CPUS` and
+rest 0.25 each, fixed; Playwright `TEST_RUN_CPUS` (2, scaled per run to `workers + 1` up to `TEST_RUN_CPUS_MAX`, default
+8, passed as `cpus=` alongside `memory=`): at most 7.5 CPUs together with the defaults. `CACHE_MODE=on` is written to
+`env/test.env` by default (configurable via `TEST_CACHE_MODE=on|off`) so PHP OPcache and Smarty caching run in test
+sessions. **Per-host resource profiles (`TEST_HOST_RESOURCES`)** allow per-host overrides in `test-sessions.env` (and
+*Test settings*, e.g. `test-host.example:php_memory_mb=2048,database_memory_mb=2048,php_cpus=4,database_cpus=2,playwright_cpus_max=8`)
+so a dedicated remote test host is not constrained by local host caps. `workers: "auto"` also caps workers against the
+session's `PHP_CPUS` and estimated `pm.max_children` (derived from `php_memory_mb` and `PHP_MEMORY_LIMIT`, requiring
+`pm.max_children >= workers * 2`) with the explanation recorded in `workers_auto.php_cap`; explicit `workers` exceeding
+PHP capacity adds a warning in the run's `note`. A session takes the values at its create. Size them per server: on a host with more cores and memory, raise `TEST_PHP_CPUS` and
 `TEST_DATABASE_CPUS` first (php-fpm at its limit is what slows a run), and give mailpit and the mock room for a long run. Then `make build`, the specs and the shop code are written,
 `make test-init`, `make test-prepare set=<data set>` and `make e2e-install`. At the end of `make test-prepare` setup
 runs the project's after-load scripts in ENV=test's php-fpm (setup 5.13.0+: the trusted commit's
@@ -1946,6 +1964,15 @@ when the work ahead of it does not fit says so in its `note`. Runs a destroy or 
 `run_estimate_s`, `basis`, `fits`, `left_s`); the UI its expiry, "extended automatically while busy", the absolute
 limit with the time left, the queue's estimate and a warning when it does not fit. The compose project name is kept in `session.json`, the command a
 create is running too, so a destroy or the timer stops it.
+- **Queueing a session when memory is full (`pending_memory`):** passing `"wait_for_memory": true` on `POST /test-sessions`
+  (or ticking the *wait for memory if full* box in the Web UI) creates the session in `status: "pending_memory"` instead
+  of failing with `409 memory`. `reconcile` automatically promotes the oldest `pending_memory` session (FIFO per host) to
+  `creating` once sufficient RAM frees up.
+- **Sentinel-poisoned sessions pause the queue:** if a test run stops with `ISOLATED RUN STOPPED` (isolation sentinel
+  check failure), the session is marked `poisoned: true` (with `poisoned_at`, `poisoned_by`, `poisoned_reason`) and queue
+  dispatch pauses so queued runs are not burned. The Web UI shows a warning banner with *Reset DB & resume queue* and
+  *Resume queue*. A successful `POST /test-sessions/{id}/reset-db` clears `poisoned` and resumes dispatching queued runs;
+  `POST /test-sessions/{id}/resume` clears `poisoned` and resumes dispatch without resetting the database.
 - **Resetting the database** (`POST /test-sessions/{id}/reset-db`, the session page's *Reset the database*): a leftover row of
   a test case that stopped early would poison every later run of a session, and a new session takes about 20 minutes (clone,
   image build, load, prepare). The reset puts the database back without a re-clone, a rebuild of the stack or new
@@ -2275,13 +2302,14 @@ schemas):
 | Method, path | Needs | Answer |
 |---|---|---|
 | `GET /test-sessions` | testenv: view | `{"sessions": [Session…]}`: every project's sessions (each with `project`, `status`) |
-| `POST /test-sessions` | testenv: manage | `202 {"session": Session}` (status `creating`); `400`, `404`, `409`, `503` |
+| `POST /test-sessions` | testenv: manage | `202 {"session": Session}` (status `creating`, or `pending_memory` with `"wait_for_memory": true` when RAM is full); `400`, `404`, `409`, `503` |
 | `GET /test-sessions/{id}` | testenv: view | `{"session": Session, "runs": [Run…]}` (each run with its `client_run_id`) |
 | `GET /test-sessions/{id}/log` | testenv: manage | `{"log", "offset", "next_offset", "size", "eof"}`: a page of the session's log as for a run (`?offset=&limit=`, whole lines, credentials redacted): the create's steps, `make test-prepare` with the data set, the media set and the after-load scripts' output, why it failed; an ended session's for 24 h. The UI: the session's *Log* (`/testenv/sessions/{id}/log`, the last page first) |
 | `GET /test-sessions/{id}/shop-logs[?since=&lines=&level=]` | testenv: manage | `{"session", "since", "files": [{"name", "lines", "truncated"}], "note"?}`: the lines of a ready session's shop logs (`var/logs`, `log`) and its php-fpm container since a time, `level=error` (default) or `all`, the newest `lines` (200, at most 2000) per file, redacted. The UI: the session's *Shop logs* (`/testenv/sessions/{id}/shop-logs`) |
 | `GET /test-sessions/{id}/diagnostics` | testenv: manage | `{"log", "offset", "next_offset", "size", "eof"}`: a page of a failed create's diagnostics (collected before its teardown: the step, the stack's containers and their logs' ends, the shop's `var/logs`; credentials redacted), as long as its record is readable. The UI: `/testenv/sessions/{id}/diagnostics` |
 | `POST /test-sessions/{id}/extend` | testenv: manage | `200 {"session": Session}`; body `{"minutes": 120}` |
-| `POST /test-sessions/{id}/reset-db` | testenv: manage | `202 {"session": Session}` (no body; `step: "reset-db"`, `db_reset_step`); see *Resetting a session's database* below. `409` (`run_active`, `session_not_ready`, `reset_in_progress`) |
+| `POST /test-sessions/{id}/reset-db` | testenv: manage | `202 {"session": Session}` (no body; `step: "reset-db"`, `db_reset_step`); clears `poisoned` and resumes queued runs on success. `409` (`run_active`, `session_not_ready`, `reset_in_progress`) |
+| `POST /test-sessions/{id}/resume` | testenv: manage | `200 {"session": Session}` (no body): clears a poisoned session's paused state and resumes dispatching queued runs without resetting the database. `409` (`session_not_ready`, `reset_in_progress`) |
 | `DELETE /test-sessions/{id}` | testenv: manage | `202 {"session": Session}` (status `destroying`; later `destroyed`) |
 | `POST /test-sessions/{id}/snapshot` | testenv: manage | `200 {"run": Run}` with `snapshot`; body `{"path": "/", "role": "guest"}` |
 | `POST /snapshots` | testenv: manage | the same of a real site; body `{"project", "environment": "stage"\|"live", "path"}` |
@@ -2290,14 +2318,14 @@ schemas):
 | `GET /test-sessions/{id}/report` | testenv: view (manage after a run with roles) | `{"session", "report"}`: the session's unified run report (tf report's `report.json`: every case of every run and check kind with `outcome`, `annotations`, `kind`); `404` until a run wrote one. An ended session's own report, kept at its teardown, as long as its record is readable (24 h). The UI: `/testenv/sessions/{id}/report` |
 | `GET /test-sessions/{id}/report.zip` | testenv: view (manage after a run with roles) | the report's directory (its HTML report) as a zip; regular files only, at most 512 MiB |
 | `GET /runs[?session=ID]` | testenv: view | `{"runs": [Run…]}` (newest 200, the ones waiting in a queue too; summaries: no `tests`, `artifacts`, `snapshot`, `errors`) |
-| `POST /runs` | testenv: manage | `202 {"run": Run, "created": true}` (a session's run while another runs there: `status: "queued"`, `queued: true`, `position`); `200 … "created": false` for a known `client_run_id` |
+| `POST /runs` | testenv: manage | `202 {"run": Run, "created": true}` (supports optional `shard`: `"i/N"` with `1 <= i <= N <= 100` passed as `shard=i/N` to `make e2e`; warns in `note`/`warnings` when `projects` omits a `-alone` counterpart; a session's run while another runs there: `status: "queued"`, `queued: true`, `position`); `200 … "created": false` for a known `client_run_id` |
 | `POST /runs/cancel` | testenv: manage | `200 {"cancelled": true, "run": Run\|null}`; body `{"project", "client_run_id"}`; idempotent |
 | `GET /runs/{id}[?wait=S]` | testenv: view | `{"run": Run}`; `?wait=` (≤ 600 s) answers once the run is final or the time is up (a long poll) |
 | `POST /runs/{id}/cancel` | testenv: manage | `200 {"run": Run}` (no body): `cancelled` (or `cancelling` while the stop completes); a finished run unchanged |
 | `GET /runs/{id}/artifacts/{name}` | testenv: view (manage with roles) | the file |
-| `POST /setup/update` | update: manage | `202 {"job", "setup"}`: `bin/update-setup <tag>` in the background (body `{"tag": "vX.Y.Z"}`; without it the newest of setup's MAJOR version; `"allow_downgrade": true` also back or without a live session's capability, else the job ends refused, exit 65), as the Update page's form; `409 job_running` while another action runs |
+| `POST /setup/update` | update: manage | `202 {"job", "setup"}`: `bin/update-setup <tag>` in the background (body `{"tag": "vX.Y.Z"}`; without it the newest of setup's MAJOR version; `"allow_downgrade": true` also back or without a live session's capability; `"force": true` also while live test sessions are active; else exit 65), as the Update page's form; `409 job_running` while another action runs |
 | `GET /setup/update/{job}` | update: view | `{"job": Job, "setup": {describe, commit, tag}}` |
-| `POST /setup/update {"ref"}` | update: manage | `bin/update --setup-ref <ref>` after its `--check` (below) → `202 {"job", "check", "setup"}` |
+| `POST /setup/update {"ref"}` | update: manage | `bin/update --setup-ref <ref>` (also accepts `allow_downgrade` and `force`) after its `--check` (below) → `202 {"job", "check", "setup"}` |
 | `POST /server/update` | update: manage | `bin/update --server-ref <ref>` (body `{"ref"}`, default `origin/master`) after its `--check` → `202 {"job", "check", "server_ops", "note"}`; it restarts the UI |
 | `GET /server/update/{job}` | update: view | `{"job": Job, "server_ops": {installed, checkout, commit, tag}}` |
 | `GET /projects/{name}/targets` | projects: view | `{"project", "targets": [{environment, file, mode, remote, ssh, path, docker_context}], "test": {target, file, mode, ssh, path} \| null, "branch"}` |
@@ -2305,6 +2333,20 @@ schemas):
 | `GET /projects/{name}/targets/{job}` | projects: view | `{"job": Job, …targets}` |
 | `POST /projects/{name}/branch` | projects: manage | `{"branch", "check"?}` → `bin/add-project --deploy-branch` after its `--check`: `200 {"job", "check", "branch"}`, `202 {"job"}` past 45 s |
 | `GET /projects/{name}/branch/{job}` | projects: view | `{"job": Job, "branch"}` |
+
+**Thin CLI (`bin/ops-cli`):** a zero-dependency Python 3.10 CLI reading `OPS_URL` and `OPS_TOKEN` from flags (`--url`,
+`--token`), environment variables, or `~/.config/setup-server/ops.env` (or `config.json`):
+
+```bash
+bin/ops-cli sessions [--project alpha]
+bin/ops-cli status ts-0123456789ab
+bin/ops-cli run ts-0123456789ab --projects candidate candidate-alone --workers auto --shard 1/4 --wait
+bin/ops-cli wait ts-0123456789ab run-0123456789ab   # uses ?wait= long-polling (no sleep loops)
+bin/ops-cli logs ts-0123456789ab run-0123456789ab --all
+bin/ops-cli failures ts-0123456789ab run-0123456789ab
+bin/ops-cli reset-db ts-0123456789ab
+bin/ops-cli resume ts-0123456789ab
+```
 
 **What the API guarantees** (the runner relies on these):
 - A Session always has `id`, `project`, `status`, `db` (as given), `env_ref` (as given, else the deploy branch),
