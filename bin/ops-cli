@@ -232,6 +232,8 @@ def cmd_run(url, token, options):
         body['report'] = options.report
     if options.tests_ref:
         body['tests_ref'] = options.tests_ref
+    if options.specs_ref:
+        body['specs_ref'] = options.specs_ref
     if options.rerun_failed:
         body['rerun_failed'] = options.rerun_failed
     if options.rerun_not_run:
@@ -356,6 +358,7 @@ def build_parser():
     r.add_argument('--kind', help='e2e or a check kind')
     r.add_argument('--report', choices=('add', 'new'))
     r.add_argument('--tests-ref', help='Test framework ref')
+    r.add_argument('--specs-ref', help='Environment repo ref for project specs (tests/playwright, config/playwright)')
     r.add_argument('--rerun-failed', help='Run id to rerun failed tests from')
     r.add_argument('--rerun-not-run', help='Run id to run not-run tests from')
     r.add_argument('--deploy-check', action='store_true')

@@ -2709,10 +2709,13 @@ def content_settings(content, data=None):
 
 def session_env(limits, content, data=None):
     """env/test.env of a session: no host route or published port, no cron schedule, its container limits, session mode."""
+    memory = session_memory(limits)
     lines = ['TEST_TLS=self-signed', 'TEST_HOST_ROUTE=off', 'CRON_SCHEDULE=off', f'CACHE_MODE={cache_mode(limits)}',
-             *[f'{name}_MEMORY={size}m' for name, size in session_memory(limits).items() if name != 'DOCTRINE'],
+             *[f'{name}_MEMORY={size}m' for name, size in memory.items() if name != 'DOCTRINE'],
              *[f'{name}_CPUS={cpus}' for name, cpus in session_cpus(limits).items() if name != 'DOCTRINE'],
              f'PLAYWRIGHT_MEMORY={limits["TEST_RUN_MEMORY_MB"]}m', f'PLAYWRIGHT_CPUS={limits["TEST_RUN_CPUS"]}']
+    if cache_mode(limits) != 'off' and memory['PHP'] >= 1024:
+        lines.append('PHP_OPCACHE_MEMORY=256m')
     if tmpfs_mode(limits) != 'off':
         database, cache = tmpfs_sizes(limits)
         lines += [f'TEST_TMPFS={tmpfs_mode(limits)}', f'TEST_TMPFS_CACHE_SIZE={cache}m',
@@ -4081,7 +4084,7 @@ def autotest_fields(request, session):
         chosen[name] = value
     if kind != 'e2e':
         for key in ('grep', 'grep_invert', 'files', 'patch', 'projects', 'rerun_failed', 'rerun_not_run', 'tests_ref',
-                    'storage_states', 'workers', 'shard'):
+                    'specs_ref', 'storage_states', 'workers', 'shard'):
             if request.get(key) is not None:
                 raise Refusal(400, f'{key} goes with kind e2e; a check kind is narrowed by '
                                    f'{", ".join(SELECTORS)}')
@@ -4214,7 +4217,7 @@ def public_run(data, full=True, positions=None):
                                             'created_by', 'roles', 'path', 'snapshot', 'workers', 'memory_mb', 'cpus', 'egress',
                                             'tests_counts', 'artifacts_total', 'resources', 'note', 'warnings', 'test_kind',
                                             'selection', 'projects', 'report', 'shard', 'rerun_failed', 'rerun_not_run', 'tests_ref',
-                                            'tests_source', 'specs_commit', 'workers_auto', 'queue_note',
+                                            'tests_source', 'specs_ref', 'specs_commit', 'specs_source', 'workers_auto', 'queue_note',
                                             'memory_available_min_mb', 'autotest_retried', 'not_run', 'end_reason', 'audit')}
     shown['actor'] = data.get('actor') or data.get('created_by')
     shown['host'] = data.get('host') or 'local'
@@ -5203,6 +5206,13 @@ def start_run(request, by, manage, states, kind='run'):
         if len(patch.encode()) > PATCH_LIMIT:
             raise Refusal(413, f'patch: at most {PATCH_LIMIT} bytes')
         data['patch_sha256'] = hashlib.sha256(patch.encode()).hexdigest()
+    specs_ref = request.get('specs_ref')
+    if specs_ref is not None:
+        if kind != 'run' or target != 'test':
+            raise Refusal(400, 'specs_ref goes with target test run only')
+        if not isinstance(specs_ref, str) or not REF.fullmatch(specs_ref):
+            raise Refusal(400, 'specs_ref: a branch, tag or commit of the environment repository')
+        data['specs_ref'] = specs_ref
     if target == 'test':
         if request.get('env_ref') is not None:
             raise Refusal(400, 'env_ref goes with the session (POST /test-sessions), not with its runs')
@@ -5305,7 +5315,9 @@ def start_run(request, by, manage, states, kind='run'):
             write_json(slot, {'run': identifier})
     try:
         if patch is not None:
-            specs = session_specs(find_session(data['session']), directory / 'log')
+            sess = find_session(data['session'])
+            specs = (session_specs_ref(sess, data['specs_ref'], directory / 'log')[0]
+                     if data.get('specs_ref') else session_specs(sess, directory / 'log'))
             patch_files = patch_paths(patch, directory)
             apply_patch(specs, patch, directory)  # a patch that does not apply is a 400 now
             write_private(directory / 'patch.diff', patch)
@@ -5660,7 +5672,11 @@ def run_worker(identifier):
                 raise RuntimeError(f'the remote test host {HOST["host"]} cannot be reached')
             step = 'specs'
             advance(step)
-            specs = session_specs(session, log)
+            if data.get('specs_ref'):
+                specs, specs_commit, specs_source = session_specs_ref(session, data['specs_ref'], log)
+                update_run(identifier, specs_commit=specs_commit, specs_source=specs_source)
+            else:
+                specs = session_specs(session, log)
             if (directory / 'patch.diff').is_file():
                 specs = apply_patch(specs, (directory / 'patch.diff').read_text(), directory)
             content = session_dir(session['project']) / 'content'
@@ -6024,6 +6040,21 @@ def session_specs(session, log):
     clone_dir = directory / (session.get('clone') or 'repo')
     return spec_files(clone_dir, session.get('git_dirs') or {}, session['tests_commit'], session['env_commit'], log,
                       session.get('spec_prefix', 'app'))
+
+
+def session_specs_ref(session, ref, log):
+    """The project specs (tests/playwright minus package files, and config/playwright) of a session at specs_ref,
+    fetched from the environment repository's remote into the session's clone. (specs, commit, source)."""
+    root = build_root(session['project'])
+    directory = session_dir(session['project'])
+    clone_dir = directory / (session.get('clone') or 'repo')
+    origin = git(env_repo(root), 'config', '--get', 'remote.origin.url', check=False)
+    commit, source = fetch_ref(clone_dir, ref, origin, log)
+    if not commit:
+        raise Refusal(400, f'specs_ref {ref} is not a commit, tag or branch of the environment repository')
+    specs = spec_files(clone_dir, session.get('git_dirs') or {}, commit, session['env_commit'], log,
+                       session.get('spec_prefix', 'app'))
+    return specs, commit, source
 
 
 def finish_run(identifier):
