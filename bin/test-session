@@ -28,7 +28,7 @@ its idle time counts from the end of its last run.
 A run is make e2e json=1 with the selection this program builds: the target's tag rule, which the caller can only
 narrow. One run at a time per session (its further runs wait in its queue) and per project's external clone; each in
 a container named after the run, with limits, which a timeout, a cancel or reconcile removes. Results: $ROOT/test-runs/<id>/ (run.json, report.json, the
-artifacts of the tests that did not pass); kept TEST_RUN_KEEP_DAYS (7) and within TEST_RUNS_TOTAL_MB. While bin/update or
+artifacts of the tests that did not pass, and shop-logs.txt: the shop's error lines logged while a run that did not pass ran); kept TEST_RUN_KEEP_DAYS (7) and within TEST_RUNS_TOTAL_MB. While bin/update or
 bin/update-setup moves setup it holds new work ($ROOT/test-runs/.setup-update-hold.json, at most 45 min): queued runs,
 stage/live runs and new sessions wait before their first make, and what runs goes on (update_hold).
 
@@ -2815,10 +2815,10 @@ SHOP_LOGS = ('cd /var/www/html 2>/dev/null || exit 0; ls -t var/logs/*.log log/*
              f'while read -r f; do echo "== $f"; tail -n {DIAGNOSTIC_LINES} -- "$f"; done')
 
 
-def diagnostic_line(text):
+def diagnostic_line(text, limit=400):
     """One line of a diagnostic: terminal codes out, credentials redacted (URLs, query strings, headers and NAME=value
-    of a password, secret, token or key), at most 400 characters."""
-    return SECRET_ASSIGNMENT.sub(r'\1\2***', redact(TERMINAL_CODES.sub('', text).replace('\r', '')))[:400]
+    of a password, secret, token or key), at most limit characters."""
+    return SECRET_ASSIGNMENT.sub(r'\1\2***', redact(TERMINAL_CODES.sub('', text).replace('\r', '')))[:limit]
 
 
 def collect_diagnostics(data, step, message, directory):
@@ -2867,6 +2867,349 @@ def collect_diagnostics(data, step, message, directory):
             'containers': [{key: item[key] for key in ('name', 'status', 'restarts', 'oom', 'exit')}
                            for item in containers[:DIAGNOSTIC_CONTAINERS]],
             'shop_logs': shop_logs}
+
+
+# --- A live session's shop logs ----------------------------------------------------------------------
+# GET /test-sessions/{id}/shop-logs, and the error lines a failed run keeps (shop-logs.txt). Read-only, takes no lock: the
+# shop copy's own var/logs (PrestaShop 1.7+/Symfony) or log (1.6) files, read from their ends, and the PHP container's
+# error output (docker logs). A shop writes its own zone's time without saying which (setup's php.ini: Europe/Paris, or the
+# shop's PS_TIMEZONE), docker's stamps are UTC: a file's zone is worked out from its modification time (zone_shift).
+SHOP_LOG_TAIL = 2 * 1024 * 1024  # bytes read from the end of one file (or of one container's log)
+SHOP_LOG_FILES = 5  # the newest log files read
+SHOP_LOG_CONTAINERS = 2
+SHOP_LOG_BYTES = 1024 * 1024  # the lines of one file at most (the newest), so an answer stays small
+SHOP_LOG_LINE = 2000  # characters of one line
+SHOP_LOG_LINES, SHOP_LOG_LINES_MAX = 200, 2000
+SHOP_LOG_DIRECTORIES = ('var/logs', 'log')
+SHOP_LOG_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,100}\.log')
+SHOP_LOG_LEVELS = ('error', 'all')
+LOG_ZONE = r'(Z|[+-]\d\d(?::?\d\d)?)'
+LOG_ISO = r'(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)(?:[.,]\d+)?\s?' + LOG_ZONE + '?'
+DOCKER_STAMP = re.compile(r'(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d+)?' + LOG_ZONE + ' ?')
+BODY_STAMP = re.compile(r'\[?' + LOG_ISO + r'\]?')  # Monolog's [YYYY-MM-DD HH:MM:SS] and ISO 8601
+PS16_STAMP = re.compile(r'\*[A-Z]+\*\s+(\d{4})/(\d\d)/(\d\d) - (\d\d):(\d\d):(\d\d)')  # PrestaShop 1.6's log/
+FPM_STAMP = re.compile(r'\[(\d\d)-([A-Za-z]{3})-(\d{4}) (\d\d):(\d\d):(\d\d)(?:\.\d+)?(?: [A-Za-z0-9_/+-]+)?\]')
+LOG_MONTHS = {name: number for number, name in enumerate(
+    ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'), 1)}
+# A container line that begins an entry although it has no timestamp of its own (docker's prefix is on every line).
+ENTRY_START = re.compile(r'(?:\[|PHP (?:Fatal error|Parse error|Warning|Notice|Deprecated|Catchable fatal error)|'
+                         r'(?:NOTICE|WARNING|ERROR|ALERT|DEBUG): |(?:Fatal error|Parse error|Warning|Notice|Deprecated): )')
+# level=error: Monolog's ERROR/CRITICAL/ALERT/EMERGENCY (channel.LEVEL:), PHP's fatal, parse and uncaught errors, php-fpm's
+# pool warnings and errors and a child that exited.
+ERROR_ENTRY = re.compile(r'\b[\w-]+\.(?:ERROR|CRITICAL|ALERT|EMERGENCY):|^\*ERROR\*|\b(?:Fatal error|Parse error|Catchable fatal error)\b|'
+                         r'\bUncaught\b|\bWARNING: \[pool |\bNOTICE: .*\bchild\b.*\bexited\b|(?:^|\]\s)(?:ERROR|ALERT): ')
+SHOP_LOG_SECRETS = (
+    (re.compile(r'(?i)("[^"\s]*(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|authorization|cookie|'
+                r'session)[^"\s]*"\s*:\s*)("(?:[^"\\]|\\.)*"|[^,}\s]+)'), r'\1"***"'),
+    (re.compile(r'(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}'), r'\1 ***'),
+    (re.compile(r'(?i)\b(PHPSESSID|[a-z0-9_]*session[_-]?id|sid|PrestaShop-[0-9a-f]{8,})(\s*[=:]\s*)[^\s;,&"\']+'), r'\1\2***'),
+    (re.compile(r'\b[A-Za-z0-9_-]{40,}\b'), '***'),  # a long token-shaped value
+)
+
+
+def log_moment(parts, zone):
+    """Epoch seconds of parsed date parts (year, month, day, hour, minute, second) in a zone (Z, ±HH[:MM]; none: UTC)."""
+    try:
+        year, month, day, hour, minute, second = (int(item) for item in parts)
+        moment = calendar.timegm((year, month, day, hour, minute, second, 0, 0, 0))
+    except (ValueError, OverflowError):
+        return None
+    if zone and zone != 'Z':
+        digits = zone[1:].replace(':', '')
+        offset = int(digits[:2]) * 3600 + int(digits[2:4] or 0) * 60
+        moment -= offset if zone[0] == '+' else -offset
+    return moment
+
+
+def parse_since(text):
+    """since= as epoch seconds: an ISO 8601 time (no zone: UTC) or a Unix time in seconds (or milliseconds)."""
+    text = (text or '').strip()
+    text = re.sub(r' (\d\d:\d\d)$', r'+\1', text)  # a "+" in a query string arrives as a space
+    if re.fullmatch(r'\d{1,13}', text):
+        value = int(text)
+        return value // 1000 if value >= 10 ** 11 else value
+    found = re.fullmatch(LOG_ISO, text)
+    moment = log_moment(found.groups()[:6], found[7]) if found else None
+    if moment is None:
+        raise Refusal(400, 'since: an ISO 8601 time (2026-12-09T10:00:00Z) or a Unix time in seconds')
+    return moment
+
+
+def log_stamp(line, docker):
+    """(moment, body, begins, own) of one log line: its time (docker's --timestamps prefix, else the line's own stamp), the
+    line without docker's prefix, whether it begins an entry (a stamp of its own, or in a container's log a line that
+    looks like one) and whether the time is the shop's own clock (no zone said: see zone_shift). A line that begins no
+    entry is the rest of the entry before it (a stack trace)."""
+    moment, body = None, line
+    if docker:
+        found = DOCKER_STAMP.match(line)
+        if found:
+            moment, body = log_moment(found.groups()[:6], found[7]), line[found.end():]
+    own = BODY_STAMP.match(body)
+    if own:
+        return (moment if moment is not None else log_moment(own.groups()[:6], own[7]), body, True,
+                moment is None and not own[7])
+    own = FPM_STAMP.match(body)
+    if own:
+        if moment is not None:
+            return moment, body, True, False
+        return log_moment((own[3], LOG_MONTHS.get(own[2], 0), own[1], own[4], own[5], own[6]), None), body, True, True
+    own = PS16_STAMP.search(body[:60]) if body.startswith('*') else None
+    if own:
+        return log_moment(own.groups(), None), body, True, True
+    return moment, body, bool(docker and moment is not None and ENTRY_START.match(body)), False
+
+
+def zone_shift(lines, modified):
+    """Seconds the shop's clock is ahead of UTC in a file: its last stamp without a zone against the file's modification
+    time (the last write is the last entry), to the nearest quarter hour; 0 when it cannot be told (within 14 h only)."""
+    if modified is None:
+        return 0
+    for line in reversed(lines[-300:]):
+        moment, _, begins, own = log_stamp(line, False)
+        if begins and own and moment is not None:
+            shift = round((moment - modified) / 900) * 900
+            return shift if abs(shift) <= 14 * 3600 else 0
+    return 0
+
+
+def filter_log(lines, since, until, level, docker=False, shift=0):
+    """The lines of whole entries inside since…until (epoch seconds; None: open) that level asks for: error (see
+    ERROR_ENTRY) or all; the shop's own clock is shifted by `shift` to UTC. (kept lines, the first moment seen). A line
+    that begins no entry stays with the entry before it; before the first entry such a line is kept only without any
+    filter."""
+    kept, keep, first = [], since is None and level == 'all', None
+    for line in lines:
+        moment, body, begins, own = log_stamp(line, docker)
+        if moment is not None and own:
+            moment -= shift
+        if moment is not None and first is None:
+            first = moment
+        if begins:
+            keep = ((since is None or (moment is not None and moment >= since))
+                    and (until is None or moment is None or moment <= until)
+                    and (level == 'all' or bool(ERROR_ENTRY.search(body))))
+        if keep:
+            kept.append(line)
+    return kept, first
+
+
+def shop_log_line(line):
+    """One kept line as it is shown: terminal codes out, credentials, cookies and session ids redacted, cut."""
+    text = diagnostic_line(line[:SHOP_LOG_LINE * 4], SHOP_LOG_LINE * 4)
+    for pattern, replacement in SHOP_LOG_SECRETS:
+        text = pattern.sub(replacement, text)
+    return text[:SHOP_LOG_LINE]
+
+
+def shop_log_file(name, text, cut, since, until, level, count, docker=False, modified=None):
+    """{name, lines, truncated} of one log's tail (cut: the file or output was longer than what was read): its entries by
+    filter_log, the newest `count` lines, each redacted and cut, at most SHOP_LOG_BYTES; truncated says older ones exist."""
+    lines = [TERMINAL_CODES.sub('', item).replace('\r', '') for item in text.split('\n')]
+    if lines and not lines[-1]:
+        lines.pop()
+    if cut and lines:
+        lines.pop(0)  # the first line of a window is cut in the middle
+    kept, first = filter_log(lines, since, until, level, docker, zone_shift(lines, modified))
+    more = len(kept) > count
+    shown, size = [], 0
+    for item in reversed(kept[-count:]):
+        item = shop_log_line(item)
+        size += len(item) + 1
+        if size > SHOP_LOG_BYTES:
+            more = True
+            break
+        shown.append(item)
+    shown.reverse()
+    # Older lines may exist: more kept than shown, or the window began after since (and so may have cut matching ones).
+    return {'name': name, 'lines': shown, 'truncated': bool(more or (cut and (since is None or first is None or first >= since)))}
+
+
+def shop_log_tail(handle, size):
+    """(text, cut) of the last SHOP_LOG_TAIL bytes of an open file."""
+    start = max(0, size - SHOP_LOG_TAIL)
+    handle.seek(start)
+    return handle.read(SHOP_LOG_TAIL).decode('utf-8', 'replace'), start > 0
+
+
+def local_shop_files(app):
+    """[(modified, relative name, text, cut)] of the newest SHOP_LOG_FILES logs in the shop copy's var/logs and log. Every
+    component below the session's app directory is opened without following a symlink and each file must be a regular
+    one: a link out of the copy is never read."""
+    found = []
+    with contextlib.ExitStack() as stack:
+        for directory in SHOP_LOG_DIRECTORIES:
+            try:
+                descriptor = open_directory(app, ('.generated', 'test', 'app', *directory.split('/')))
+            except OSError:
+                continue
+            stack.callback(os.close, descriptor)
+            with contextlib.suppress(OSError):
+                for entry in os.scandir(descriptor):
+                    if SHOP_LOG_NAME.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
+                        found.append((entry.stat(follow_symlinks=False).st_mtime, directory, entry.name, descriptor))
+        found.sort(key=lambda item: (item[0], item[2]), reverse=True)
+        files = []
+        for modified, directory, name, descriptor in found[:SHOP_LOG_FILES]:
+            try:
+                opened, size = open_regular(descriptor, name)
+            except OSError:
+                continue
+            with os.fdopen(opened, 'rb') as handle:
+                text, cut = shop_log_tail(handle, size)
+            files.append((modified, f'{directory}/{name}', text, cut))
+    return files
+
+
+def remote_shop_files(app):
+    """The same on the session's remote test host, over ssh: one read-only shell loop (no symlinked directory or file, the
+    copy's real path inside the session's own, each file's end with tail -c). []: nothing there or not reachable."""
+    copy = remote_of(app)
+    base = f'{copy}/.generated/test/app'
+    marker = f'@@shop-log-{secrets.token_hex(8)}@@'
+    script = (f'cd -P -- {shlex.quote(copy)} 2>/dev/null || exit 0; top=$(pwd -P); '
+              f'cd -P -- {shlex.quote(base)} 2>/dev/null || exit 0; root=$(pwd -P); '
+              'case "$root" in "$top"/*) ;; *) exit 0;; esac; '
+              f'for d in {" ".join(SHOP_LOG_DIRECTORIES)}; do '
+              '[ -d "$d" ] || continue; real=$(cd -P -- "$d" 2>/dev/null && pwd -P) || continue; '
+              'case "$real" in "$root"/*) ;; *) continue;; esac; '
+              f'ls -t -- "$d" 2>/dev/null | head -n {SHOP_LOG_FILES} | while IFS= read -r n; do '
+              'case "$n" in *.log) ;; *) continue;; esac; case "$n" in *[!A-Za-z0-9._-]*) continue;; esac; '
+              'f="$d/$n"; [ -f "$f" ] && [ ! -L "$f" ] || continue; '
+              f'printf \'%s %s %s %s\\n\' {shlex.quote(marker)} "$f" "$(stat -c %Y -- "$f")" "$(wc -c < "$f")"; '
+              f'tail -c {SHOP_LOG_TAIL} -- "$f"; echo; done; done')
+    try:
+        result = subprocess.run(ssh_command(f'sh -c {shlex.quote(script)}'), capture_output=True, timeout=60,
+                                env=child_environment())
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode:
+        return None
+    files = []
+    parts = re.split(rb'(?m)^' + re.escape(marker.encode()) + rb' (\S+) (\d+) (\d+)\n', result.stdout)
+    for index in range(1, len(parts) - 3, 4):
+        name, modified, size, text = parts[index].decode(), int(parts[index + 1]), int(parts[index + 2]), parts[index + 3]
+        text = text[:-1] if text.endswith(b'\n') else text  # the newline the loop added after tail
+        files.append((modified, name, text[-SHOP_LOG_TAIL:].decode('utf-8', 'replace'), size > SHOP_LOG_TAIL))
+    files.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return files[:SHOP_LOG_FILES]
+
+
+def utc(moment):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(moment))
+
+
+def container_log(name, since, until):
+    """(text, cut) of a container's output (stdout and stderr together, docker's timestamps on each line) since a time:
+    only its last SHOP_LOG_TAIL bytes are kept in memory. None when docker cannot say."""
+    command = ['docker', 'logs', '--timestamps', '--tail', '20000', *(['--since', utc(since)] if since is not None else []),
+               *(['--until', utc(until + 1)] if until is not None else []), name]
+    try:
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=child_environment())
+    except OSError:
+        return None
+    window, cut = bytearray(), False
+    timer = threading.Timer(30, process.kill)
+    timer.start()
+    try:
+        for chunk in iter(lambda: process.stdout.read(65536), b''):
+            window += chunk
+            if len(window) > 2 * SHOP_LOG_TAIL:
+                del window[:len(window) - SHOP_LOG_TAIL]
+                cut = True
+    finally:
+        timer.cancel()
+        process.stdout.close()
+        process.wait()
+    if process.returncode:
+        return None
+    if len(window) > SHOP_LOG_TAIL:
+        del window[:len(window) - SHOP_LOG_TAIL]
+        cut = True
+    return bytes(window).decode('utf-8', 'replace'), cut
+
+
+def shop_logs_of(session, since=None, until=None, count=SHOP_LOG_LINES, level='error'):
+    """{session, since, files: [{name, lines, truncated}], note?} of a ready session: its shop copy's logs (on the
+    session's own host: HOST) and its php-fpm container's output. Best effort: what cannot be read is said in note."""
+    notes, files = [], []
+    app = session_app(session)
+    found = remote_shop_files(app) if HOST.get('ssh') else local_shop_files(app)
+    if found is None:
+        notes.append(f'the remote test host {HOST.get("host")} could not be reached: its shop logs are not shown')
+        found = []
+    elif not found:
+        notes.append('the shop copy has no log file in var/logs or log (nothing has been logged yet)')
+    for modified, name, text, cut in found:
+        files.append(shop_log_file(name, text, cut, since, until, level, count, modified=modified))
+    project = session.get('compose_project')
+    containers = (stack_containers(project) if project else None)
+    if containers is None:
+        notes.append('docker could not be asked for the stack\'s containers: no container output is shown')
+    else:
+        php = [item for item in containers if 'php-fpm' in item['name']][:SHOP_LOG_CONTAINERS]
+        if not php:
+            notes.append(f'no php-fpm container of {project} was found')
+        for item in php:
+            output = container_log(item['name'], since, until)
+            if output is None:
+                notes.append(f'docker logs of {item["name"]} could not be read')
+                continue
+            files.append(shop_log_file(f'docker:{item["name"]}', output[0], output[1], since, until, level, count, docker=True))
+    return {'session': session['id'], 'since': utc(since) if since is not None else None, 'files': files, **({'note': '; '.join(notes)} if notes else {})}
+
+
+def session_shop_logs(identifier, since=None, count=None, level=None):
+    """GET /test-sessions/{id}/shop-logs: the lines of the shop's own logs and of its php-fpm container since a time (see
+    shop_logs_of), validated here (400) and only for a ready session with a stack (404 unknown, 409 otherwise)."""
+    count = SHOP_LOG_LINES if count is None else count
+    level = level or 'error'
+    if not 1 <= count <= SHOP_LOG_LINES_MAX:
+        raise Refusal(400, f'lines: 1–{SHOP_LOG_LINES_MAX}')
+    if level not in SHOP_LOG_LEVELS:
+        raise Refusal(400, 'level: error or all')
+    moment = parse_since(since) if since not in (None, '') else None
+    data = find_session(identifier)
+    if data['status'] != 'ready':
+        why = {'creating': 'is still being created and has no shop logs yet'}.get(data['status'], f'is {data["status"]}: its stack is gone')
+        kept = (f'; the diagnostics of its failed create were kept: GET /test-sessions/{identifier}/diagnostics'
+                if data.get('diagnostics') else '')
+        raise Refusal(409, f'session {identifier} {why}{kept}', 'session_not_ready')
+    if not data.get('compose_project'):
+        raise Refusal(409, f'session {identifier} has no stack', 'session_not_ready')
+    with on_host(data.get('remote')):
+        return shop_logs_of(data, moment, None, count, level)
+
+
+def attach_shop_logs(session, run, outcome, started, log):
+    """A run that did not pass: the error lines the shop and its php-fpm container logged while it ran (shop-logs.txt,
+    redacted and cut as the API shows them) become its first artifact. Best effort: it never changes the run's outcome."""
+    directory = run_dir(run)
+    try:
+        found = shop_logs_of(session, started - 2, now() + 2, 500, 'error')
+        sections = [f'== {item["name"]}{" (older lines were cut)" if item["truncated"] else ""}\n' + '\n'.join(item['lines'])
+                    for item in found['files'] if item['lines']]
+        if not sections:
+            return
+        text = f'error-level lines logged between {utc(started)} and now, newest last\n' + \
+               '\n\n'.join(sections) + '\n'
+        data = text.encode('utf-8', 'replace')[:SHOP_LOG_BYTES * 2]
+        output = real_directory_below(directory, 'artifacts')
+        descriptor = open_directory(output, ())
+        try:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink('shop-logs.txt', dir_fd=descriptor)
+            write_new(descriptor, 'shop-logs.txt', data, 0o640)
+        finally:
+            os.close(descriptor)
+        entry = {'name': 'shop-logs.txt', 'size': len(data), 'test_id': None, 'content_type': 'text/plain'}
+        listed = read_json(directory / 'artifacts.json')
+        listed = [entry] + [item for item in (listed if isinstance(listed, list) else outcome.get('artifacts') or [])
+                            if isinstance(item, dict) and item.get('name') != 'shop-logs.txt']
+        write_private(directory / 'artifacts.json', json.dumps(listed))
+        outcome.update(artifacts=listed[:RECORD_ARTIFACTS], artifacts_total=len(listed))
+    except Exception as error:  # noqa: BLE001 - a run's results are never lost to its shop logs
+        say(log, f'the shop logs of the run could not be kept: {redact(str(error))[:200]}')
 
 
 def check_networks(project_name):
@@ -5016,6 +5359,8 @@ def run_worker(identifier):
             proxy = stack_state(log, f'{session_name(session)}-test')
             if proxy:
                 outcome['error'] = f"{outcome.get('error') or 'error'} ({proxy})"
+        if data['target'] == 'test' and outcome.get('status') in ('failed', 'error', 'timed_out'):
+            attach_shop_logs(session, identifier, outcome, int(data.get('started_at') or now()), log)
         update_run(identifier, ('running',), step=None, finished_at=now(), worker=None, **outcome)
     except Cancelled:
         pass
@@ -6625,7 +6970,7 @@ def session_media(project, dataset, content, place, log):
 
 # --- Entry -----------------------------------------------------------------------------------------
 PUBLIC = ('create', 'list', 'show', 'extend', 'destroy', 'reset-db', 'run', 'run-show', 'runs', 'artifact', 'snapshot', 'cancel',
-          'cancel-key', 'reconcile', 'run-log', 'session-log', 'settings', 'settings-set', 'check-host', 'egress', 'origin',
+          'cancel-key', 'reconcile', 'run-log', 'session-log', 'session-shop-logs', 'settings', 'settings-set', 'check-host', 'egress', 'origin',
           'fetch', 'media', 'media-refresh', 'session-report', 'test-history')
 INTERNAL = ('create-worker', 'destroy-worker', 'reset-db-worker', 'run-worker', 'media-worker')
 
@@ -6654,6 +6999,9 @@ def parser(internal):
     found.add_argument('--artifacts-limit', type=int)
     found.add_argument('--timing-sort')
     found.add_argument('--timing-offset', type=int)
+    found.add_argument('--since')
+    found.add_argument('--level')
+    found.add_argument('--lines', type=int)
     found.add_argument('--by', default='-')
     found.add_argument('--manage', action='store_true', help='the caller has "Test environments: manage"')
     if internal:
@@ -6856,6 +7204,10 @@ def dispatch(options):
         if options.name not in (None, 'log', DIAGNOSTICS):
             raise Refusal(400, f'name: log or {DIAGNOSTICS}')
         return answer({'session': options.id, **session_log_range(options.id, options.offset, limit, options.name or 'log')})
+    if command == 'session-shop-logs':
+        if not options.manage:
+            raise Refusal(403, 'a session\'s shop logs need the permission "manage" of Test environments')
+        return answer(session_shop_logs(options.id, options.since, options.lines, options.level))
     if command == 'settings':
         return answer(settings_view())
     if command in ('origin', 'fetch'):

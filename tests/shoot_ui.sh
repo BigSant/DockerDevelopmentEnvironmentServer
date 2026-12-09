@@ -10,11 +10,11 @@ base=http://127.0.0.1:9178
 desktop=(/ /projects /projects/backups /projects/new /runners /runners/new /runners/github/bigsant /access /access/tomas /access/new /files /files/alpha_shop/prod
          /update /actions /instructions /instructions/example /logs /worker-metrics /users /users/new /groups/operators /tokens/new /tokens/release-agent
          /account /project/alpha_shop /project/catalog /login
-         /testenv /testenv/project/alpha_shop /testenv/sessions/ts-0123456789ab /testenv/sessions/ts-0123456789ab/report
+         /testenv /testenv/project/alpha_shop /testenv/sessions/ts-0123456789ab /testenv/sessions/ts-0123456789ab/report /testenv/sessions/ts-0123456789ab/shop-logs
          /testenv/sessions/ts-00000000000a /testenv/sessions/ts-00000000000a/diagnostics /testenv/runs/run-0000000000a1
          /testenv/runs/run-0000000000a2 /testenv/runs/run-0000000000a3 /testenv/runs/run-0000000000a1/log /testenv/settings)
 phone=(/ /projects /projects/backups /projects/new /project/alpha_shop /project/catalog /runners /actions /users/new /users /tokens/release-agent /access
-       /testenv/project/alpha_shop /testenv/sessions/ts-0123456789ab/report /testenv/runs/run-0000000000a1 /testenv/runs/run-0000000000a2)
+       /testenv/project/alpha_shop /testenv/sessions/ts-0123456789ab/report /testenv/sessions/ts-0123456789ab/shop-logs /testenv/runs/run-0000000000a1 /testenv/runs/run-0000000000a2)
 shot() {  # width height path file
     local profile; profile=$(mktemp -d)
     # Reduced motion, and a dark system theme (the UI is dark only; this keeps native controls dark too).

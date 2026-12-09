@@ -66,6 +66,7 @@ case "$1 $2" in
   "stats --no-stream") cat "$here/stats.txt" 2>/dev/null; exit 0;;
   "inspect --format") cat "$here/stack.inspect" 2>/dev/null; exit 0;;
   "logs --tail") cat "$here/proxy.log" 2>/dev/null; exit 0;;
+  "logs --timestamps") cat "$here/fpm.log" 2>/dev/null; exit 0;;
   "exec "*) cat "$here/shop.log" 2>/dev/null; exit 0;;
   "run --rm")
     # A throwaway root container that empties a directory (find /target -mindepth 1 -delete): as root would.
@@ -1345,6 +1346,33 @@ class RemoteTargetTest(Base):
         (self.root / "fakebin/ssh.down").unlink()
         self.ts.reconcile()
         self.assertIsNone(self.ts.public_session(self.ts.find_session(session["id"]))["host_problem"])
+
+    def test_the_shop_logs_of_a_remote_session_are_read_on_its_host_without_leaving_its_copy(self):
+        session = self.ready()
+        logs = self.remote / "test-sessions/alpha/repo/app/.generated/test/app/var/logs"
+        logs.mkdir(parents=True)
+        (logs / "prod.log").write_text("[2026-12-09 10:00:00] app.ERROR: remote failure password=hunter2 [] []\n#0 {main}\n"
+                                       "[2026-12-09 10:00:01] app.INFO: fine [] []\n")
+        outside = self.root / "outside.log"
+        outside.write_text("[2026-12-09 10:00:00] app.ERROR: outside secret [] []\n")
+        (logs / "link.log").symlink_to(outside)
+        (self.root / "fakebin/stack.ids").write_text("c1\n")
+        (self.root / "fakebin/stack.inspect").write_text("/alpha-x-test-php-fpm\trunning\t0\tfalse\t0\t2026-12-09T09:00:00Z\n")
+        (self.root / "fakebin/fpm.log").write_text("2026-12-09T10:05:00.000000000Z PHP Fatal error:  boom\n")
+        answer = self.ts.session_shop_logs(session["id"], "2026-12-09T10:00:00Z")
+        files = {item["name"]: item for item in answer["files"]}
+        self.assertEqual(files["var/logs/prod.log"]["lines"], ["[2026-12-09 10:00:00] app.ERROR: remote failure password=*** [] []",
+                                                              "#0 {main}"])
+        self.assertNotIn("var/logs/link.log", files, "a link out of the copy is not followed there either")
+        self.assertNotIn("outside secret", json.dumps(answer))
+        self.assertEqual(files["docker:alpha-x-test-php-fpm"]["lines"][0][-22:], "PHP Fatal error:  boom")
+        self.assertTrue(any(line.startswith("ssh://tests@vm.example logs --timestamps") for line in self.hosts()),
+                        "the container's output comes from that host's Docker")
+        self.assertIn("tests@vm.example", (self.root / "fakebin/ssh.log").read_text())
+        (self.root / "fakebin/ssh.down").write_text("")
+        down = self.ts.session_shop_logs(session["id"])
+        self.assertEqual([item["name"] for item in down["files"]], ["docker:alpha-x-test-php-fpm"])
+        self.assertIn("vm.example could not be reached", down["note"])
 
     def test_a_remote_host_that_also_deploys_needs_the_operators_acceptance(self):
         other = self.ts.PROJECTS / "beta"
@@ -4000,6 +4028,255 @@ class ResetDbTest(Base):
         ended = self.ts.find_session(session["id"])
         self.assertEqual((ended["status"], ended["step"]), ("failed", "reset-db"))
         self.assertEqual(ended["error"], "the database reset ended without a result")
+
+
+class ShopLogsTest(Base):
+    """GET /test-sessions/{id}/shop-logs: the shop copy's var/logs and the php-fpm container's output of a ready session."""
+
+    def setUp(self):
+        super().setUp()
+        self.fakebin = self.root / "fakebin"
+        (self.fakebin / "stack.ids").write_text("c1\nc2\n")
+        (self.fakebin / "stack.inspect").write_text("/alpha-x-test-php-fpm\trunning\t0\tfalse\t0\t2026-12-09T09:00:00Z\n"
+                                                    "/alpha-x-test-nginx-proxy\trunning\t0\tfalse\t0\t2026-12-09T09:00:00Z\n")
+        self.session()
+        self.app = self.ts.SESSIONS / "alpha/repo/app"
+        self.logs = self.app / ".generated/test/app/var/logs"
+        self.logs.mkdir(parents=True)
+        (self.app / "Makefile").write_text("")
+
+    def read(self, since=None, lines=None, level=None):
+        return self.ts.session_shop_logs("ts-0123456789ab", since, lines, level)
+
+    def files(self, answer):
+        return {item["name"]: item for item in answer["files"]}
+
+    TRACE = ("[2026-12-09 09:00:00] app.ERROR: an old failure [] []\n#0 the old trace\n"
+             "[2026-12-09 10:00:05] app.INFO: fine [] []\n"
+             "[2026-12-09 10:01:00] request.CRITICAL: Uncaught RuntimeException: boom {\"exception\":\"x\"} []\n"
+             "Stack trace:\n#0 /var/www/html/index.php(10): run()\n#1 {main}\n"
+             "[2026-12-09 10:02:00] app.WARNING: only a warning [] []\n")
+
+    def test_only_entries_at_or_after_since_stay_whole_with_their_stack_traces(self):
+        (self.logs / "prod-20261209.log").write_text(self.TRACE)
+        found = self.files(self.read("2026-12-09T10:00:00Z"))["var/logs/prod-20261209.log"]
+        self.assertEqual(found["lines"], ["[2026-12-09 10:01:00] request.CRITICAL: Uncaught RuntimeException: boom "
+                                          "{\"exception\":\"x\"} []", "Stack trace:", "#0 /var/www/html/index.php(10): run()",
+                                          "#1 {main}"], "an error entry and its trace; not the old one, not the warning")
+        self.assertFalse(found["truncated"])
+        everything = self.files(self.read("2026-12-09T10:00:00Z", level="all"))["var/logs/prod-20261209.log"]["lines"]
+        self.assertEqual([line for line in everything if line.startswith("[")],
+                         ["[2026-12-09 10:00:05] app.INFO: fine [] []", found["lines"][0],
+                          "[2026-12-09 10:02:00] app.WARNING: only a warning [] []"])
+        self.assertNotIn("#0 the old trace", everything)
+        epoch = self.ts.parse_since("2026-12-09T10:00:00Z")
+        for given in (str(epoch), str(epoch * 1000), "2026-12-09 10:00:00", "2026-12-09T12:00:00+02:00", "2026-12-09T12:00:00 02:00"):
+            with self.subTest(since=given):
+                self.assertEqual(self.ts.parse_since(given), epoch)
+        answer = self.read("2026-12-09T10:00:00Z")
+        self.assertEqual(answer["since"], "2026-12-09T10:00:00Z")
+        self.assertEqual(self.read()["since"], None)
+        self.assertEqual(len(self.files(self.read())["var/logs/prod-20261209.log"]["lines"]), 6,
+                         "no since: every error entry, the old one with its trace")
+
+    def test_the_newest_lines_per_file_and_a_cut_file_say_truncated(self):
+        (self.logs / "prod.log").write_text("".join(f"[2026-12-09 10:{n // 60:02d}:{n % 60:02d}] app.ERROR: failure {n} [] []\n"
+                                                    for n in range(300)))
+        default = self.files(self.read())["var/logs/prod.log"]
+        self.assertEqual((len(default["lines"]), default["truncated"]), (200, True))
+        self.assertTrue(default["lines"][-1].endswith("failure 299 [] []"))
+        five = self.files(self.read(lines=5))["var/logs/prod.log"]
+        self.assertEqual([line.rsplit(" ", 3)[1] for line in five["lines"]], ["295", "296", "297", "298", "299"])
+        self.assertFalse(self.files(self.read(lines=2000))["var/logs/prod.log"]["truncated"])
+        with patch.object(self.ts, "SHOP_LOG_TAIL", 1000):
+            cut = self.files(self.read(lines=2000))["var/logs/prod.log"]
+        self.assertTrue(cut["truncated"], "only the end of a big file is read")
+        self.assertTrue(0 < len(cut["lines"]) < 40)
+        self.assertTrue(all(line.startswith("[2026-12-09 10:") and line.endswith("[] []") for line in cut["lines"]),
+                        "the line cut in the middle is dropped")
+        (self.logs / "prod.log").write_text("[2026-12-09 10:00:00] app.ERROR: " + "word " * 1000 + "[] []\n")
+        self.assertEqual(len(self.files(self.read())["var/logs/prod.log"]["lines"][0]), 2000, "a line is cut")
+
+    def test_the_shops_own_clock_is_worked_out_per_file_and_since_zero_is_a_time(self):
+        """setup's php.ini says Europe/Paris: Monolog's stamps are an hour or two ahead of UTC and say no zone."""
+        now = time.time()
+        local = lambda moment: time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(moment + 7200))  # a shop two hours ahead
+        path = self.logs / "prod.log"
+        path.write_text(f"[{local(now - 3600)}] app.ERROR: an hour ago [] []\n[{local(now - 60)}] app.ERROR: a minute ago [] []\n")
+        os.utime(path, (now - 60, now - 60))
+        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 1800))
+        lines = self.files(self.read(since))["var/logs/prod.log"]["lines"]
+        self.assertEqual(len(lines), 1, "an hour ago is before since whatever the shop's zone")
+        self.assertIn("a minute ago", lines[0])
+        self.assertEqual(len(self.read("0")["files"][0]["lines"]), 2, "since=0 is the epoch, not no time")
+        self.assertEqual(self.read("0")["since"], "1970-01-01T00:00:00Z")
+        # PrestaShop 1.6's log/ has its own format.
+        legacy = self.app / ".generated/test/app/log"
+        legacy.mkdir()
+        (legacy / "20261209_exception.log").write_text("*WARNING*\t2026/12/09 - 10:00:00: a warning\n"
+                                                      "*ERROR*\t2026/12/09 - 10:01:00: Table 'x' doesn't exist\n#0 trace\n")
+        found = self.files(self.read("2026-12-09T10:00:30Z"))["log/20261209_exception.log"]["lines"]
+        self.assertEqual(found, ["*ERROR*\t2026/12/09 - 10:01:00: Table 'x' doesn't exist", "#0 trace"])
+
+    def test_a_file_older_than_the_newest_five_is_not_read_and_the_other_directory_is_too(self):
+        old = 1700000000
+        for number in range(7):
+            path = self.logs / f"dev-2026120{number}.log"
+            path.write_text("[2026-12-09 10:00:00] app.ERROR: x [] []\n")
+            os.utime(path, (old + number, old + number))
+        (self.logs / "notes.txt").write_text("[2026-12-09 10:00:00] app.ERROR: not a log [] []\n")
+        legacy = self.app / ".generated/test/app/log"
+        legacy.mkdir()
+        (legacy / "1.6.log").write_text("[2026-12-09 10:00:00] app.ERROR: legacy [] []\n")
+        names = sorted(self.files(self.read()))
+        self.assertEqual(len([name for name in names if name.startswith("var/logs/")]) + ("log/1.6.log" in names), 5,
+                         "the five newest files of both directories")
+        self.assertNotIn("var/logs/notes.txt", names)
+
+    def test_credentials_cookies_and_session_ids_are_redacted(self):
+        (self.logs / "prod.log").write_text(
+            "[2026-12-09 10:00:00] app.ERROR: db failed mysql://shop:hunter2@db.example/x password=hunter2 [] []\n"
+            "[2026-12-09 10:00:01] app.ERROR: request {\"password\":\"hunter2\",\"token\":\"abcdef123456\"} [] []\n"
+            "[2026-12-09 10:00:02] app.ERROR: headers Authorization: Bearer abcdef123456 [] []\n"
+            "[2026-12-09 10:00:03] app.ERROR: cookie PHPSESSID=0123abcd and Cookie: a=hunter2; b=2\n"
+            "[2026-12-09 10:00:04] app.ERROR: key " + "k" * 48 + " api_key: alpha-secret-9999 /shop/?access_token=hunter2\n")
+        text = "\n".join(self.files(self.read())["var/logs/prod.log"]["lines"])
+        for secret in ("hunter2", "abcdef123456", "0123abcd", "kkkkkkkkkkkk", "alpha-secret-9999"):
+            self.assertNotIn(secret, text)
+        self.assertIn("password=***", text)
+        self.assertEqual(text.count("***") >= 6, True)
+
+    def test_a_link_out_of_the_shop_copy_is_never_read(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "secret.log").write_text("[2026-12-09 10:00:00] app.ERROR: outside secret [] []\n")
+        (self.logs / "prod.log").symlink_to(outside / "secret.log")
+        answer = self.read()
+        self.assertEqual([item["name"] for item in answer["files"] if item["name"].startswith("var/")], [], "a linked file")
+        shutil.rmtree(self.logs)
+        self.logs.symlink_to(outside)
+        answer = self.read()
+        self.assertEqual([item["name"] for item in answer["files"] if item["name"].startswith("var/")], [], "a linked directory")
+        self.assertIn("no log file", answer["note"])
+        self.assertNotIn("outside secret", json.dumps(answer))
+        self.logs.unlink()
+        shutil.rmtree(self.app / ".generated/test/app/var")
+        (self.app / ".generated/test/app/var").symlink_to(outside)
+        (outside / "logs").mkdir()
+        (outside / "logs/other.log").write_text("[2026-12-09 10:00:00] app.ERROR: outside secret [] []\n")
+        self.assertNotIn("outside secret", json.dumps(self.read()), "a linked parent")
+
+    def test_the_php_container_output_is_read_since_a_time_with_its_error_lines(self):
+        stamp = "2026-12-09T10:0%d:00.123456789Z "
+        (self.fakebin / "fpm.log").write_text(
+            "2026-12-09T09:00:00.000000000Z [09-Dec-2026 09:00:00] WARNING: [pool www] child 9 said into stderr: \"old\"\n"
+            + stamp % 5 + "[09-Dec-2026 10:05:00] WARNING: [pool www] child 11 exited on signal 11 (SIGSEGV) after 3.2 seconds\n"
+            + stamp % 6 + "PHP Fatal error:  Uncaught Error: Call to undefined function foo() in /var/www/html/a.php:3\n"
+            + stamp % 6 + "Stack trace:\n" + stamp % 6 + "#0 {main}\n"
+            + stamp % 7 + "[09-Dec-2026 10:07:00] NOTICE: [pool www] child 12 exited with code 0 after 5.1 seconds from start\n"
+            + stamp % 8 + "[09-Dec-2026 10:08:00] NOTICE: ready to handle connections\n"
+            + stamp % 9 + "[09-Dec-2026 10:09:00] WARNING: Authorization: Bearer abcdef123456 [pool www] oops\n")
+        found = self.files(self.read("2026-12-09T10:00:00Z"))["docker:alpha-x-test-php-fpm"]
+        self.assertEqual([line[31:] for line in found["lines"]],
+                         ["[09-Dec-2026 10:05:00] WARNING: [pool www] child 11 exited on signal 11 (SIGSEGV) after 3.2 seconds",
+                          "PHP Fatal error:  Uncaught Error: Call to undefined function foo() in /var/www/html/a.php:3",
+                          "Stack trace:", "#0 {main}",
+                          "[09-Dec-2026 10:07:00] NOTICE: [pool www] child 12 exited with code 0 after 5.1 seconds from start"])
+        self.assertNotIn("alpha-x-test-nginx-proxy", "".join(self.files(self.read())), "only the php-fpm container")
+        self.assertIn("logs --timestamps --tail 20000 --since 2026-12-09T10:00:00Z alpha-x-test-php-fpm",
+                      "\n".join(self.docker_calls()))
+        everything = self.files(self.read("2026-12-09T10:00:00Z", level="all"))["docker:alpha-x-test-php-fpm"]["lines"]
+        self.assertTrue(any("ready to handle connections" in line for line in everything))
+        self.assertNotIn("abcdef123456", "\n".join(self.files(self.read(level="all"))["docker:alpha-x-test-php-fpm"]["lines"]))
+        self.assertFalse(any("old" in line for line in everything), "before since")
+
+    def test_what_cannot_be_read_is_said_and_a_missing_session_or_a_bad_value_is_refused(self):
+        shutil.rmtree(self.app / ".generated/test/app")
+        (self.fakebin / "stack.ids").write_text("")
+        answer = self.read()
+        self.assertEqual(answer["files"], [])
+        self.assertIn("no log file", answer["note"])
+        self.assertIn("no php-fpm container", answer["note"])
+        for arguments, message in ((("x",), "since"), ((None, 0), "lines"), ((None, 2001), "lines"), ((None, None, "warn"), "level")):
+            with self.subTest(arguments=arguments):
+                self.assertIn(message, self.refused(400, self.read, *arguments)["error"])
+        self.refused(404, self.ts.session_shop_logs, "ts-00000000000f")
+        self.refused(400, self.ts.session_shop_logs, "alpha")
+        self.session("creating")
+        self.assertIn("still being created", self.refused(409, self.read, reason="session_not_ready")["error"])
+        self.session("failed", diagnostics={"step": "build"})
+        self.assertIn("GET /test-sessions/ts-0123456789ab/diagnostics", self.refused(409, self.read)["error"])
+        self.session("failed")
+        self.assertNotIn("diagnostics", self.refused(409, self.read)["error"])
+        self.session("destroying")
+        self.refused(409, self.read)
+        data = self.session()
+        data.pop("compose_project")
+        self.ts.write_json(self.ts.SESSIONS / "alpha/session.json", data)
+        self.assertIn("no stack", self.refused(409, self.read)["error"])
+
+    def test_the_helper_command_needs_manage_and_answers_json(self):
+        (self.logs / "prod.log").write_text(self.TRACE)
+
+        def answer_of(*arguments):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                try:
+                    self.ts.dispatch(self.ts.parser(internal=False).parse_args(["session-shop-logs", "--id=ts-0123456789ab", *arguments]))
+                except self.ts.Refusal as refusal:
+                    return refusal.answer
+            return json.loads(output.getvalue())
+        self.assertEqual(answer_of("--since=2026-12-09T10:00:00Z")["status"], 403)
+        answer = answer_of("--manage", "--since=2026-12-09T10:00:00Z", "--lines=2", "--level=error")
+        self.assertEqual(answer["files"][0]["lines"][-2:], ["#0 /var/www/html/index.php(10): run()", "#1 {main}"])
+        self.assertTrue(answer["files"][0]["truncated"])
+        self.assertEqual(answer_of("--manage", "--level=nope")["status"], 400)
+
+    def test_a_run_that_did_not_pass_keeps_the_errors_logged_while_it_ran(self):
+        shutil.rmtree(self.ts.SESSIONS / "alpha")  # the fixture's record: this test makes its own session
+        session, _ = self.ready_session()
+        app = self.ts.session_app(session)
+        logs = app / ".generated/test/app/var/logs"
+        logs.mkdir(parents=True)
+        stamp = lambda offset: time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + offset))
+        (logs / "prod.log").write_text(f"[{stamp(-3600)}] app.ERROR: before the run [] []\n")
+        os.utime(logs / "prod.log", (time.time() - 3600, time.time() - 3600))
+
+        def fake_make(log, directory, target, *arguments, **keywords):
+            if target == "e2e":  # what the shop logs while the run's tests go on
+                with open(logs / "prod.log", "a") as handle:
+                    handle.write(f"[{stamp(0)}] app.CRITICAL: during the run password=hunter2 [] []\nStack trace:\n#0 {{main}}\n"
+                                 f"[{stamp(0)}] app.INFO: just info [] []\n")
+            return 2 if target == "e2e" else 0
+        with patch.object(self.ts, "make", fake_make):
+            run, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
+            self.ts.run_worker(run["id"])
+        ended = self.ts.public_run(self.ts.find_run(run["id"]))
+        self.assertEqual(ended["status"], "error")
+        record = self.ts.find_run(run["id"])
+        self.assertEqual(record.get("artifacts", [{}])[0].get("name"), "shop-logs.txt",
+                         ((self.ts.run_dir(run["id"]) / "log").read_text()[-800:], record))
+        self.assertEqual(record["artifacts_total"], 1)
+        text = (self.ts.run_dir(run["id"]) / "artifacts/shop-logs.txt").read_text()
+        self.assertIn("app.CRITICAL: during the run password=***", text)
+        self.assertIn("#0 {main}", text)
+        for left_out in ("before the run", "just info", "hunter2"):
+            self.assertNotIn(left_out, text)
+        self.assertEqual(json.loads((self.ts.run_dir(run["id"]) / "artifacts.json").read_text())[0]["name"], "shop-logs.txt")
+        # Nothing logged while it ran: no artifact (and a shop log that cannot be read never fails the run).
+        (logs / "prod.log").write_text(f"[{stamp(-3600)}] app.ERROR: before the run [] []\n")
+        os.utime(logs / "prod.log", (time.time() - 3600, time.time() - 3600))  # its last write was that entry's
+        with patch.object(self.ts, "make", lambda log, directory, target, *a, **k: 2 if target == "e2e" else 0):
+            again, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
+            self.ts.run_worker(again["id"])
+        quiet = self.ts.public_run(self.ts.find_run(again["id"]))
+        self.assertEqual((quiet["status"], self.ts.find_run(again["id"]).get("artifacts")), ("error", None))
+        with patch.object(self.ts, "shop_logs_of", side_effect=OSError("disk gone")):
+            third, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
+            with patch.object(self.ts, "make", lambda log, directory, target, *a, **k: 2 if target == "e2e" else 0):
+                self.ts.run_worker(third["id"])
+        self.assertEqual(self.ts.public_run(self.ts.find_run(third["id"]))["status"], "error")
+        self.assertIn("shop logs of the run could not be kept", (self.ts.run_dir(third["id"]) / "log").read_text())
 
 
 if __name__ == "__main__":

@@ -6042,6 +6042,9 @@ class Page:
         if self.can('testenv', 'manage') and re.fullmatch(TESTENV_SESSION, str(session.get('id') or '')):
             rows.append(('Log', f'<a href="/testenv/sessions/{e(session["id"])}/log">the create, its steps and the '
                                 'after-load scripts\' output</a>'))
+            if session.get('status') == 'ready':
+                rows.append(('Shop logs', f'<a href="/testenv/sessions/{e(session["id"])}/shop-logs">the shop\'s errors and its '
+                                          'php-fpm container\'s output, since a time</a>'))
         return facts(rows)
 
     def testenv_expiry(self, session):
@@ -6757,6 +6760,35 @@ class Page:
                  f'{total} (credentials redacted). {" · ".join(links)}</p>'
                  '<div class="term"><ol>' + ''.join(f'<li>{e(line)}</li>' for line in lines) + '</ol></div>')
         return self.layout(f'{"Run" if run else "Session"} {identifier}: {kind}', body, section='testenv')
+
+    def testenv_shop_logs(self, identifier, found, error, since='', lines='', level='error'):
+        """A live session's shop logs (GET /test-sessions/{id}/shop-logs): a GET form (since, lines, level) over what the
+        shop's own log files and its php-fpm container wrote, one block per file."""
+        body = f'<p><a href="/testenv/sessions/{e(identifier)}">← Session {e(identifier)}</a></p>'
+        form = (f'<div class="toolbar"><form class="search" method="get" action="/testenv/sessions/{e(identifier)}/shop-logs">'
+                f'<input type="text" name="since" value="{e(since)}" placeholder="since: 2026-12-09T10:00:00Z or Unix seconds" '
+                'autocomplete="off">'
+                f'<input type="text" name="lines" value="{e(lines)}" placeholder="lines (200, at most 2000)" autocomplete="off">'
+                '<select name="level">' + ''.join(f'<option value="{name}"{" selected" if name == level else ""}>{name}</option>'
+                                                  for name in ('error', 'all')) + '</select><button>Show</button></form></div>')
+        if error or not isinstance(found, dict):
+            return self.layout('Shop logs', body + form + f'<div class="callout bad"><p>{e(error or "no answer")}</p></div>',
+                               section='testenv')
+        body += form + (f'<p class="note">Session <code>{e(identifier)}</code>: the newest lines of the shop\'s own logs and its '
+                        f'php-fpm container, {"errors only" if level == "error" else "everything"}'
+                        + (f', since <code>{e(found["since"])}</code>' if found.get('since') else '')
+                        + ' (times without a zone are UTC; credentials, cookies and session ids redacted).</p>')
+        if found.get('note'):
+            body += f'<div class="callout warn"><p>{e(found["note"])}</p></div>'
+        for item in found.get('files') or []:
+            if not isinstance(item, dict):
+                continue
+            body += (f'<h2><code>{e(item.get("name") or "?")}</code>'
+                     + (' <span class="muted">older lines were cut</span>' if item.get('truncated') else '') + '</h2>'
+                     + term('\n'.join(str(line) for line in item.get('lines') or []), '(nothing matches)'))
+        if not found.get('files'):
+            body += '<div class="empty">No log to read yet.</div>'
+        return self.layout(f'Session {identifier}: shop logs', body, section='testenv')
 
     def testenv_sessions_table(self, sessions):
         """A project's sessions, newest first: the live one and the ended ones still readable (24 h), each to its page."""
@@ -7690,6 +7722,20 @@ TESTENV_ROUTES = (
                                                               'redacted; a page of bytes as the log → {log, offset, '
                                                               'next_offset, size, eof}. The session\'s diagnostics field is '
                                                               'its summary.', (200, 400, 403, 404, 503)),
+    ('GET', '/test-sessions/{session}/shop-logs', 'manage', 'Why the shop answered a 500 during a run: the lines its own logs '
+                                                            '(var/logs of the session\'s shop copy, PrestaShop 1.6: log) and its '
+                                                            'php-fpm container (docker logs) wrote since a time, read from the '
+                                                            'ends of the files, credentials, cookies and session ids redacted, '
+                                                            'a line cut at 2000 characters: ?since= (an ISO 8601 time, or Unix '
+                                                            'seconds; times without a zone are UTC; default: all) &lines= (the '
+                                                            'newest per file, default 200, at most 2000) &level= (error, the '
+                                                            'default: Monolog ERROR and worse, PHP fatal, parse and uncaught '
+                                                            'errors, php-fpm pool warnings and exited children, each with its '
+                                                            'stack trace; or all) → {session, since, files: [{name, lines, '
+                                                            'truncated}], note?}. 409 unless the session is ready (an ended '
+                                                            'one\'s message says whether its diagnostics were kept). A run that '
+                                                            'did not pass keeps its own error lines as the artifact '
+                                                            'shop-logs.txt (read with "manage").', (200, 400, 403, 404, 409, 503)),
     ('POST', '/test-sessions/{session}/extend', 'manage', 'Extend a session: {minutes?} (default 120), never past 6 h from '
                                                           'its creation.', (200, 400, 404, 409, 413, 500, 503)),
     ('POST', '/test-sessions/{session}/reset-db', 'manage', 'Put the session\'s database back to what its create loaded and '
@@ -7887,6 +7933,7 @@ def test_session_helper(arguments, payload=None, timeout=TESTENV_TIMEOUT):
     return 200, data
 
 
+SHOP_LOGS_SINCE = re.compile(r'[0-9TZ :.,+-]{1,40}')  # checked again by bin/test-session
 RUN_PAGE_OPTIONS = {'status': re.compile(r'[A-Za-z,]{1,100}'), 'offset': re.compile(r'[0-9]{1,7}'),
                     'limit': re.compile(r'[0-9]{1,4}'), 'artifacts_offset': re.compile(r'[0-9]{1,7}'),
                     'artifacts_limit': re.compile(r'[0-9]{1,4}'), 'test_id': re.compile(r'[^\x00-\x1f]{1,800}'),
@@ -7939,6 +7986,16 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
             if not any(key == '--offset' for key, _ in given):
                 given.append(('--offset', '0'))
             return (*test_session_helper(['session-log', ('--id', session), *given, '--manage']), None)
+        if route == '/test-sessions/{session}/shop-logs':
+            given = []
+            for key, pattern, what in (('since', SHOP_LOGS_SINCE, 'an ISO 8601 time or Unix seconds'), ('lines', re.compile(r'\d{1,5}'), 'a number of lines'),
+                                       ('level', re.compile(r'error|all'), 'error or all')):
+                text = query.get(key, [''])[0]
+                if text and not pattern.fullmatch(text):
+                    return 400, {'error': f'{key}: {what}', 'status': 400}, None
+                if text:
+                    given.append((f'--{key}', text))
+            return (*test_session_helper(['session-shop-logs', ('--id', session), *given, '--manage']), None)
         if route == '/media-sets':
             wanted = query.get('project', [''])[0]
             if wanted and not NAME.fullmatch(wanted):
@@ -8598,8 +8655,22 @@ def testenv_openapi():
         if route == '/runs/{run}/log':
             parameters += [{'name': name, 'in': 'query', 'required': False, 'schema': {'type': 'integer', 'minimum': 0}}
                            for name in ('offset', 'limit')]
+        if route == '/test-sessions/{session}/shop-logs':
+            parameters += [{'name': 'since', 'in': 'query', 'required': False, 'description': 'an ISO 8601 time or Unix seconds '
+                            '(no zone: UTC); default: all of what was read', 'schema': {'type': 'string'}},
+                           {'name': 'lines', 'in': 'query', 'required': False, 'description': 'the newest lines per file',
+                            'schema': {'type': 'integer', 'minimum': 1, 'maximum': 2000, 'default': 200}},
+                           {'name': 'level', 'in': 'query', 'required': False,
+                            'schema': {'type': 'string', 'enum': ['error', 'all'], 'default': 'error'}}]
         if '{name}' in route:
             ok = {'application/octet-stream': {'schema': {'type': 'string', 'format': 'binary'}}}
+        elif route.endswith('/shop-logs'):
+            ok = {'application/json': {'schema': {'type': 'object', 'required': ['session', 'since', 'files'], 'properties': {
+                'session': {'type': 'string'}, 'since': {'type': ['string', 'null']},
+                'files': {'type': 'array', 'items': {'type': 'object', 'required': ['name', 'lines', 'truncated'], 'properties': {
+                    'name': {'type': 'string', 'description': 'var/logs/…, log/… of the shop copy, or docker:<container>'},
+                    'lines': {'type': 'array', 'items': {'type': 'string'}}, 'truncated': {'type': 'boolean'}}}},
+                'note': {'type': 'string', 'description': 'what could not be read'}}}}}
         elif route.endswith('/report.zip'):
             ok = {'application/zip': {'schema': {'type': 'string', 'format': 'binary'}}}
         elif route.endswith('/report'):
@@ -8918,13 +8989,17 @@ def handler(accounts):
         def api_artifact(self, kind, name, run, artifact, manage):
             """One artifact's bytes, streamed from bin/test-session: its first line says the size it opened (or the error),
             so the status is sent only once the file is open. A run that used storage states (roles) may carry their
-            cookies in its traces: its artifacts need "manage"."""
+            cookies in its traces: its artifacts need "manage", and so does shop-logs.txt (the shop's own log lines)."""
             code, data = test_session_helper(['run-show', ('--id', run), '--manage'])  # the roles decide below, here
             shown = (data.get('run') or {}) if code == 200 else {}
             if shown.get('roles') and not manage:  # before the artifact is looked for: no existence oracle for "view"
                 self.api_logged(kind, name, 403)
                 return self.json_reply(403, {'error': 'this run used storage states: its artifacts need the permission "manage" '
                                                       'of Test environments', 'status': 403})
+            if artifact == 'shop-logs.txt' and not manage:  # the shop's logs: "manage", as the session's shop-logs route
+                self.api_logged(kind, name, 403)
+                return self.json_reply(403, {'error': 'the shop logs of a run need the permission "manage" of Test environments',
+                                             'status': 403})
             listed = next((item for item in (shown.get('artifacts') or []) if item.get('name') == artifact), None)
             if listed is None:
                 code = code if code != 200 else 404
@@ -9591,6 +9666,20 @@ def handler(accounts):
             if match:
                 return self.api_stream('user', name, ['sudo', '-n', str(LIBRARY / 'bin/test-session'), 'session-report',
                                                       f'--id={match[1]}', '--format=zip', *manage], f'{match[1]}-report.zip')
+            match = re.fullmatch(r'/testenv/sessions/(' + TESTENV_SESSION + ')/shop-logs', path)
+            if match:
+                if not self.allowed(page, 'testenv', 'manage'):
+                    return
+                given = {key: query.get(key, [''])[0] for key in ('since', 'lines', 'level')}
+                for key, pattern in (('since', SHOP_LOGS_SINCE), ('lines', re.compile(r'\d{1,5}')),
+                                     ('level', re.compile(r'error|all'))):
+                    if given[key] and not pattern.fullmatch(given[key]):
+                        return self.reply(400, page.invalid(f'{key}: not a valid value.'))
+                code, data = test_session_helper(['session-shop-logs', ('--id', match[1]),
+                                                  *[(f'--{key}', text) for key, text in given.items() if text], '--manage'])
+                return self.reply(200 if code == 200 else code, page.testenv_shop_logs(
+                    match[1], data if code == 200 else None, data.get('error') if code != 200 else None,
+                    given['since'], given['lines'], given['level'] or 'error'))
             match = re.fullmatch(r'/testenv/sessions/(' + TESTENV_SESSION + ')/(log|diagnostics)', path)
             if match:
                 if not self.allowed(page, 'testenv', 'manage'):

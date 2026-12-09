@@ -955,6 +955,7 @@ WEB_COUNTERPARTS = {
     ('GET', '/test-sessions/{session}/report.zip'): ('link', '/testenv/sessions/{session}', '/testenv/sessions/{session}/report.zip'),
     ('GET', '/test-sessions/{session}/log'): ('page', '/testenv/sessions/{session}/log'),
     ('GET', '/test-sessions/{session}/diagnostics'): ('page', '/testenv/sessions/{session}/diagnostics'),
+    ('GET', '/test-sessions/{session}/shop-logs'): ('link', '/testenv/sessions/{session}', '/testenv/sessions/{session}/shop-logs'),
     ('POST', '/test-sessions/{session}/extend'): ('action', '/testenv/project/{project}', 'testenv-extend'),
     ('POST', '/test-sessions/{session}/reset-db'): ('action', '/testenv/project/{project}', 'testenv-reset-db'),
     ('DELETE', '/test-sessions/{session}'): ('action', '/testenv/project/{project}', 'testenv-destroy'),
@@ -2484,6 +2485,69 @@ class WebUiTest(Worker):
         self.assertIn("app.CRITICAL", answer["log"])
         status, _, answer = self.api_call("/api/v1/test-sessions/ts-0123456789ab", token)
         self.assertEqual(answer["session"]["diagnostics"]["step"], "test-prepare")
+
+    def test_a_ready_sessions_shop_logs_have_a_page_and_an_api_route_for_manage(self):
+        self.testenv_fixture()
+        (self.root / "tsbin/docker").write_text(
+            "#!/bin/sh\ncase \"$1\" in ps) echo c1;; inspect) printf '/alpha-x-test-php-fpm\\trunning\\t0\\tfalse\\t0\\t2026-12-09T09:00:00Z\\n';;\n"
+            "logs) echo '2026-12-09T10:05:00.000000000Z PHP Fatal error:  Uncaught <i>x</i>';; esac\n")
+        (self.root / "tsbin/docker").chmod(0o755)
+        directory = self.write_session(compose_project="alpha-x-test")
+        (directory / "repo/app/Makefile").parent.mkdir(parents=True)
+        (directory / "repo/app/Makefile").write_text("")
+        logs = directory / "repo/app/.generated/test/app/var/logs"
+        logs.mkdir(parents=True)
+        (logs / "prod-20261209.log").write_text(
+            "[2026-12-09 09:00:00] app.ERROR: old [] []\n[2026-12-09 10:01:00] app.CRITICAL: <b>boom</b> password=hunter2 [] []\n"
+            "Stack trace:\n#0 {main}\n[2026-12-09 10:02:00] app.INFO: fine [] []\n")
+        page = self.request("GET", "/testenv/sessions/ts-0123456789ab")[2]
+        self.assertIn('href="/testenv/sessions/ts-0123456789ab/shop-logs"', page)
+        status, _, body = self.request("GET", "/testenv/sessions/ts-0123456789ab/shop-logs?since=2026-12-09T10:00:00Z")
+        self.assertEqual(status, 200, body)
+        self.assertIn("app.CRITICAL: &lt;b&gt;boom&lt;/b&gt; password=***", body)
+        self.assertIn("<li>#0 {main}</li>", body)
+        self.assertIn("PHP Fatal error:  Uncaught &lt;i&gt;x&lt;/i&gt;", body)
+        for left_out in ("old [] []", "app.INFO", "hunter2"):
+            self.assertNotIn(left_out, body)
+        self.assertIn('name="since" value="2026-12-09T10:00:00Z"', body)
+        self.assertIn("app.INFO: fine", self.request("GET", "/testenv/sessions/ts-0123456789ab/shop-logs?level=all")[2])
+        self.assertEqual(self.request("GET", "/testenv/sessions/ts-0123456789ab/shop-logs?level=warn")[0], 400)
+        self.assertEqual(self.request("GET", "/testenv/sessions/ts-0123456789ab/shop-logs?lines=0")[0], 400)
+        watcher, _ = self.user_with("watcher", testenv="view")
+        self.assertEqual(self.request("GET", "/testenv/sessions/ts-0123456789ab/shop-logs", login=watcher)[0], 403)
+        self.assertNotIn("/shop-logs", self.request("GET", "/testenv/sessions/ts-0123456789ab", login=watcher)[2])
+        viewer, _ = self.new_token("viewer", ["group-watcher"])
+        self.assertEqual(self.api_call("/api/v1/test-sessions/ts-0123456789ab/shop-logs", viewer)[0], 403)
+        token, _ = self.new_token("agent", [self.agents_group(testenv="manage")])
+        status, _, answer = self.api_call("/api/v1/test-sessions/ts-0123456789ab/shop-logs?since=2026-12-09T10:00:00Z&lines=2", token)
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(sorted(answer), ["files", "session", "since"] if "note" not in answer else ["files", "note", "session", "since"])
+        files = {item["name"]: item for item in answer["files"]}
+        self.assertEqual(files["var/logs/prod-20261209.log"]["lines"][-1], "#0 {main}")
+        self.assertEqual(len(files["var/logs/prod-20261209.log"]["lines"]), 2)
+        self.assertTrue(files["var/logs/prod-20261209.log"]["truncated"])
+        self.assertEqual(self.api_call("/api/v1/test-sessions/ts-0123456789ab/shop-logs?level=x", token)[0], 400)
+        self.assertEqual(self.api_call("/api/v1/test-sessions/ts-0123456789ab/shop-logs?since=yesterday", token)[0], 400)
+        self.assertEqual(self.api_call("/api/v1/test-sessions/ts-0123456789ab/shop-logs?lines=2001", token)[0], 400)
+        self.assertEqual(self.api_call("/api/v1/test-sessions/ts-00000000000f/shop-logs", token)[0], 404)
+        # A run's own shop-logs.txt artifact is the shop's log lines too: "manage", like the route.
+        run = self.write_run("run-0123456789ab", artifacts=[{"name": "shop-logs.txt", "size": 9}, {"name": "001-trace.zip", "size": 3}])
+        (run / "artifacts").mkdir()
+        (run / "artifacts/shop-logs.txt").write_text("app.CRITICAL\n")
+        (run / "artifacts/001-trace.zip").write_text("zip")
+        self.assertEqual(self.api_call("/api/v1/runs/run-0123456789ab/artifacts/shop-logs.txt", viewer)[0], 403)
+        self.assertEqual(self.request("GET", "/testenv/runs/run-0123456789ab/artifacts/shop-logs.txt", login=watcher)[0], 403)
+        self.assertEqual(self.request("GET", "/testenv/runs/run-0123456789ab/artifacts/001-trace.zip", login=watcher)[0], 200)
+        self.assertEqual(self.request("GET", "/api/v1/runs/run-0123456789ab/artifacts/shop-logs.txt",
+                                      headers={"Authorization": f"Bearer {token}"})[2], "app.CRITICAL\n")
+        self.write_session(status="failed", diagnostics={"step": "build", "containers": []})
+        status, _, answer = self.api_call("/api/v1/test-sessions/ts-0123456789ab/shop-logs", token)
+        self.assertEqual(status, 409, answer)
+        self.assertIn("diagnostics of its failed create were kept", answer["error"])
+        self.assertNotIn("/shop-logs", self.request("GET", "/testenv/sessions/ts-0123456789ab")[2], "no link for an ended session")
+        spec = self.api_call("/api/v1/openapi.json", token)[2]
+        shown = spec["paths"]["/api/v1/test-sessions/{session}/shop-logs"]["get"]
+        self.assertEqual(sorted(item["name"] for item in shown["parameters"]), ["level", "lines", "session", "since"])
 
     def test_the_run_form_has_the_shared_frameworks_fields_and_the_run_page_its_answers(self):
         self.testenv_fixture()

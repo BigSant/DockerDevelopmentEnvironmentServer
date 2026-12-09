@@ -1489,7 +1489,8 @@ and `bin/test-session`, the same validation and audit lines), each action previe
 - **`/testenv`** – every project: its session (state, commits, data set, expiry, URL, memory counted) and its newest runs.
 - **`/testenv/sessions/<id>`** – one session by its id, live or ended (while its record is readable, 24 h): its facts (a
   failed create's diagnostics: the step, its containers' states, the shop logs read, and with "manage" their text at
-  `/testenv/sessions/<id>/diagnostics`), its runs, its *Log* ("manage") and its **unified report** (`/testenv/sessions/<id>/report`: the gate, the cases per outcome,
+  `/testenv/sessions/<id>/diagnostics`), its runs, its *Log* and, while it is ready, its *Shop logs* (both "manage";
+  `/testenv/sessions/<id>/shop-logs`: a form of `since`, `lines` and `level` over the shop's and php-fpm's log lines) and its **unified report** (`/testenv/sessions/<id>/report`: the gate, the cases per outcome,
   the failed and blocked ones by category – `defect`, `question`, `environment`, unannotated, each a filter –, its kinds,
   and its cases 200 a page, by default the ones that did not pass, with their annotations, file:line and error;
   *Download report.zip*, the HTML report).
@@ -2025,6 +2026,33 @@ characters, its parentheses balanced) is ANDed in, `grep_invert` ORed into the e
 `tests_commit` before every run, then the patch); `stage`/`live` from `$WORK/test-external/<project>/` (the trusted
 commit; its dependency install kept between runs; `env_ref` only a trusted ref). One run at a time per session: a
 session's next runs **wait in its queue** (below); one at a time per project for stage/live (`409 run_active`).
+- **Why the shop answered a 500: shop logs.** `GET /test-sessions/{id}/shop-logs?since=&lines=&level=` ("manage", as the
+  log) reads a *ready* session's own logs, live: the newest `var/logs/*.log` (PrestaShop 1.6: `log/*.log`) of its shop copy
+  (`<session clone>/.generated/test/app`, where setup puts ENV=test's shop copy; a project that moves it with its own test
+  `APP_SOURCE_DIRECTORY` is not followed; at most the 5 newest files, the last 2 MiB
+  of each) and the docker logs of its php-fpm container (`--since`, at most the last 20000 lines). On a remote test
+  target (`host` not local) the same files are read over ssh on that host and the container's output through its
+  `DOCKER_HOST=ssh://`; nothing is written, no lock is taken (a running run is never held up). `since` is an ISO 8601
+  time or Unix seconds (default: everything read; the shop's own timestamps carry no zone – setup's php.ini says
+  Europe/Paris, a shop may set its own – so each file's clock is worked out from its modification time against its last
+  entry, to the quarter hour, and `since` is always real UTC),
+  `lines` the newest per file (default 200, at most 2000), `level` `error` (default) or `all`. An entry is a line with
+  its own timestamp (Monolog `[YYYY-MM-DD HH:MM:SS]`, ISO 8601, php-fpm `[DD-Mon-YYYY HH:MM:SS]`, docker's, PrestaShop 1.6's
+  `*ERROR* YYYY/MM/DD - HH:MM:SS`) and the
+  lines after it that have none (a stack trace stays with it). `error` keeps Monolog `channel.ERROR|CRITICAL|ALERT|EMERGENCY:`,
+  PHP "Fatal error", "Parse error" and "Uncaught", and php-fpm `WARNING: [pool …`, `ERROR:`, `ALERT:` and `NOTICE: … child
+  … exited` (1.6: `*ERROR*`). Answer `{"session", "since", "files": [{"name", "lines", "truncated"}], "note"?}`: `name` is
+  `var/logs/<file>`, `log/<file>` or `docker:<container>`; `truncated`: older lines exist (more matched than `lines`, a
+  file cut to its end, or 1 MiB of lines); `note` says what could not be read (no log yet, no php-fpm container, host not
+  reachable). Every line is redacted as the diagnostics are (URLs' user:password, secret query strings, `Cookie` and
+  `Authorization`, `NAME=value` and JSON `"password":"…"` of a secret, `Bearer` tokens, `PHPSESSID` and other session ids,
+  token-shaped 40+ character values) and cut at 2000 characters. Directories and files are opened without following a
+  symlink (a link out of the copy is never read). 404: no such session; 409: not ready (creating; ended – the message says
+  when the diagnostics of a failed create were kept, `GET /test-sessions/{id}/diagnostics`); 400: bad `since`, `lines`
+  or `level`. A run on a session that ends `failed`, `error` or `timed_out` keeps the error lines logged between its start
+  and its end the same way as its first artifact, `shop-logs.txt` (up to 500 lines per source; none is written when
+  nothing was logged; best effort, it never changes the run's outcome); it is listed in the run's `artifacts` and linked on
+  its page like any artifact, but read only with "manage" (`GET /runs/{id}/artifacts/shop-logs.txt` is 403 below it).
 - **Everything of a run through the API** (what a runner reads; the pages show the same). `GET /runs/{id}` carries a
   page of its tests – every one is kept (`tests.json` beside the run, the passed ones too), failures first:
   `?status=failed,timedOut,interrupted,flaky,skipped,passed` (default the ones that did not pass, not `skipped`),
@@ -2249,6 +2277,7 @@ schemas):
 | `POST /test-sessions` | testenv: manage | `202 {"session": Session}` (status `creating`); `400`, `404`, `409`, `503` |
 | `GET /test-sessions/{id}` | testenv: view | `{"session": Session, "runs": [Run…]}` (each run with its `client_run_id`) |
 | `GET /test-sessions/{id}/log` | testenv: manage | `{"log", "offset", "next_offset", "size", "eof"}`: a page of the session's log as for a run (`?offset=&limit=`, whole lines, credentials redacted): the create's steps, `make test-prepare` with the data set, the media set and the after-load scripts' output, why it failed; an ended session's for 24 h. The UI: the session's *Log* (`/testenv/sessions/{id}/log`, the last page first) |
+| `GET /test-sessions/{id}/shop-logs[?since=&lines=&level=]` | testenv: manage | `{"session", "since", "files": [{"name", "lines", "truncated"}], "note"?}`: the lines of a ready session's shop logs (`var/logs`, `log`) and its php-fpm container since a time, `level=error` (default) or `all`, the newest `lines` (200, at most 2000) per file, redacted. The UI: the session's *Shop logs* (`/testenv/sessions/{id}/shop-logs`) |
 | `GET /test-sessions/{id}/diagnostics` | testenv: manage | `{"log", "offset", "next_offset", "size", "eof"}`: a page of a failed create's diagnostics (collected before its teardown: the step, the stack's containers and their logs' ends, the shop's `var/logs`; credentials redacted), as long as its record is readable. The UI: `/testenv/sessions/{id}/diagnostics` |
 | `POST /test-sessions/{id}/extend` | testenv: manage | `200 {"session": Session}`; body `{"minutes": 120}` |
 | `POST /test-sessions/{id}/reset-db` | testenv: manage | `202 {"session": Session}` (no body; `step: "reset-db"`, `db_reset_step`); see *Resetting a session's database* below. `409` (`run_active`, `session_not_ready`, `reset_in_progress`) |
@@ -2520,6 +2549,7 @@ H=(-H "Authorization: Bearer $OPS_TOKEN" -H "Content-Type: application/json")
 curl -s "${H[@]}" -d '{"project":"shop","db":"dataset:dev"}' https://ops-host/api/v1/test-sessions   # "host": "192.0.2.10"
 curl -s "${H[@]}" https://ops-host/api/v1/test-sessions/ts-…                                          # creating → ready
 curl -s "${H[@]}" https://ops-host/api/v1/test-sessions/ts-…/log                                      # why, if it failed
+curl -s "${H[@]}" "https://ops-host/api/v1/test-sessions/ts-…/shop-logs?since=2026-12-09T10:00:00Z"   # why a page answered 500
 curl -s "${H[@]}" -d '{"target":"test","project":"shop","session":"ts-…"}' https://ops-host/api/v1/runs
 curl -s "${H[@]}" https://ops-host/api/v1/runs/run-…                                                  # passed | failed
 curl -s "${H[@]}" -X DELETE https://ops-host/api/v1/test-sessions/ts-…
