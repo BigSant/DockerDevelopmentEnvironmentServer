@@ -3617,6 +3617,31 @@ class AutotestRunsTest(Base):
         self.ts.update_run(run["id"], status="failed")
         self.assertNotIn("live", self.show("run-show", f"--id={run['id']}", "--manage")["run"], "a finished run has its tests")
 
+    def test_clear_results_drops_stale_live_inbox_while_keeping_unified_report(self):
+        session = self.ready()
+        results = self.ts.SESSIONS / "alpha/repo/app/.generated/test/data/playwright"
+        inbox = results / "report/inbox/e2e"
+        inbox.mkdir(parents=True)
+        (results / "report/report.json").write_text('{"cases": {"old": {"outcome": "passed"}}}')
+        (inbox / "1.json").write_text(json.dumps({"title": "[CODE] STALE-1", "results": [{"status": "failed"}]}))
+        (inbox / "2.json").write_text(json.dumps({"title": "[CODE] STALE-2", "results": [{"status": "passed"}]}))
+        self.ts.clear_results(results)
+        self.assertFalse(inbox.exists(), "stale inbox/e2e files are cleared before a new run starts")
+        self.assertTrue((results / "report/report.json").is_file(), "the unified report stays for report=add")
+        # Even if a stale inbox file survived with mtime just 2 seconds before e2e_started_at, live_failures skips it.
+        inbox.mkdir(parents=True)
+        now_ts = time.time()
+        stale = inbox / "1.json"
+        stale.write_text(json.dumps({"title": "[CODE] STALE-3", "results": [{"status": "failed"}]}))
+        os.utime(stale, (now_ts - 2, now_ts - 2))
+        fresh = inbox / "2.json"
+        fresh.write_text(json.dumps({"title": "[CODE] FRESH-1", "results": [{"status": "passed"}]}))
+        os.utime(fresh, (now_ts + 1, now_ts + 1))
+        run = self.post(session)
+        self.ts.update_run(run["id"], status="running", started_at=int(now_ts), e2e_started_at=now_ts)
+        live = self.ts.live_failures(run["id"], self.ts.find_run(run["id"]))
+        self.assertEqual(live, {"tests": 1, "failures": []})
+
     def test_every_tests_timing_is_kept_summed_sorted_and_followed_across_runs(self):
         session = self.ready()
 
@@ -3687,6 +3712,7 @@ class AutotestRunsTest(Base):
         self.assertFalse((content / "framework-ref").exists(), "a run without tests_ref has none")
 
     def test_workers_auto_follows_the_old_runners_rule(self):
+        self.config("TEST_PHP_MEMORY_MB=2048\nTEST_PHP_CPUS=2\n")
         session = self.ready()
         meminfo = self.root / "proc/meminfo"
 
@@ -3713,10 +3739,75 @@ class AutotestRunsTest(Base):
         self.assertEqual(started()["workers"], 2, "the previous run was OOM-killed")
         self.assertEqual(started()["workers"], 3, "and back")
         meminfo.write_text("MemTotal: 16000000 kB\nMemAvailable: 5400000 kB\n")  # 5273 MB: 2, then the gate
-        self.config("TEST_SESSION_RESERVE_MB=4000\n")  # 1273 MB left: 2 workers (1536 MB) do not fit, 1 (1024 MB) does
+        self.config("TEST_PHP_MEMORY_MB=2048\nTEST_PHP_CPUS=2\nTEST_SESSION_RESERVE_MB=4000\n")  # 1273 MB left: 2 workers (1536 MB) do not fit, 1 (1024 MB) does
         squeezed = started()
         self.assertEqual(squeezed["workers"], 1, "still bounded by the memory gate")
         self.assertIn("the memory gate", squeezed["workers_auto"]["gate"])
+
+    def test_dynamic_playwright_cpus_host_profiles_php_cap_and_cache_mode(self):
+        # Default session writes CACHE_MODE=on and scales Playwright CPUs with workers.
+        default_env = self.ts.session_env(self.ts.host_settings("local"), self.root / "content")
+        self.assertIn("CACHE_MODE=on\n", default_env)
+        self.config("TEST_CACHE_MODE=off\n")
+        self.assertIn("CACHE_MODE=off\n", self.ts.session_env(self.ts.host_settings("local"), self.root / "content"))
+        # Per-host resource profiles override only the named host.
+        self.config("TEST_HOST_RESOURCES=remote.example:php_memory_mb=4096,database_memory_mb=2048,php_cpus=4,"
+                    "database_cpus=2,playwright_cpus_max=5,cache_mode=on\nTEST_CACHE_MODE=off\n")
+        local_limits = self.ts.host_settings("local")
+        remote_limits = self.ts.host_settings("remote.example")
+        self.assertEqual((local_limits["TEST_PHP_MEMORY_MB"], local_limits["TEST_PHP_CPUS"]), (512, 1))
+        self.assertEqual((remote_limits["TEST_PHP_MEMORY_MB"], remote_limits["TEST_DATABASE_MEMORY_MB"],
+                          remote_limits["TEST_PHP_CPUS"], remote_limits["TEST_DATABASE_CPUS"],
+                          remote_limits["TEST_RUN_CPUS_MAX"], remote_limits["TEST_CACHE_MODE"]),
+                         (4096, 2048, 4, 2, 5, "on"))
+        self.assertEqual(self.ts.run_cpus(remote_limits, 1), 2)
+        self.assertEqual(self.ts.run_cpus(remote_limits, 3), 4)
+        self.assertEqual(self.ts.run_cpus(remote_limits, 6), 5, "capped by playwright_cpus_max")
+        self.assertIsNotNone(self.ts.setting_problem("TEST_HOST_RESOURCES", "badhost:unknown_key=1"))
+        self.assertIsNotNone(self.ts.setting_problem("TEST_HOST_RESOURCES", "remote.example:php_cpus=0"))
+        self.assertIsNone(self.ts.setting_problem("TEST_HOST_RESOURCES", "remote.example:php_memory_mb=2048,php_cpus=3"))
+        # Default 512m / 1 CPU PHP caps auto_workers to 1 (estimated pm.max_children=2 -> max 1 worker) with explanation.
+        self.config("")
+        small = self.ready()
+        capped = self.post(small)
+        self.assertEqual(capped["workers"], 1)
+        self.assertIn("pm.max_children", capped["workers_auto"]["php_cap"])
+        self.assertEqual(capped["cpus"], 2)
+        self.ts.update_run(capped["id"], status="passed", finished_at=int(time.time()))
+        self.ts.finish_run(capped["id"])
+        # Explicit workers=3 on a 512m / 1 CPU session warns in note and passes cpus=4 to make e2e.
+        explicit = self.run_one(small, workers=3)
+        self.assertEqual((explicit["workers"], explicit["cpus"]), (3, 4))
+        self.assertIn("exceeds PHP capacity", explicit.get("note") or "")
+        e2e_args = [args for target, args in self.made if target == "e2e"][-1]
+        self.assertIn("cpus=4", e2e_args)
+        self.assertIn("memory=2048m", e2e_args)
+
+    def test_projects_without_alone_counterpart_emits_warning_and_shard_is_validated_and_passed(self):
+        session = self.ready()
+        # R9b: projects=["project"] without "project-alone" warns without failing.
+        warned = self.run_one(session, projects=["project"], workers=1)
+        self.assertTrue(warned["executed"])
+        self.assertIn("project-alone", warned.get("note") or "")
+        self.assertTrue(any("project-alone" in item for item in (warned.get("warnings") or [])))
+        # With its -alone counterpart: no warning.
+        clean = self.run_one(session, projects=["project", "project-alone"], workers=1)
+        self.assertIsNone(clean.get("warnings"))
+        self.assertNotIn("project-alone", clean.get("note") or "")
+        # R9b: projects=["candidate"] without "candidate-alone" warns too.
+        cand = self.run_one(session, projects=["candidate"], workers=1)
+        self.assertIn("candidate-alone", cand.get("note") or "")
+        # R12a: valid shard passed to make e2e and recorded on run.
+        sharded = self.run_one(session, shard="2/4", workers=1)
+        self.assertEqual(sharded["shard"], "2/4")
+        e2e_args = [args for target, args in self.made if target == "e2e"][-1]
+        self.assertIn("shard=2/4", e2e_args)
+        # R12a: invalid shards refused with 400.
+        for bad in ("0/4", "5/4", "1/0", "1/101", "abc", "1/2/3", 12):
+            with self.subTest(shard=bad):
+                self.refused(400, self.post, session, shard=bad)
+        # R12a: shard refused on non-e2e check kind.
+        self.refused(400, self.post, session, kind="phpstan", shard="1/2")
 
     def test_a_long_poll_answers_when_the_run_is_final(self):
         session = self.ready()
@@ -4039,6 +4130,98 @@ class ResetDbTest(Base):
         self.assertEqual((ended["status"], ended["step"]), ("failed", "reset-db"))
         self.assertEqual(ended["error"], "the database reset ended without a result")
 
+    def test_sentinel_poisoned_session_pauses_queue_until_reset_db_or_resume(self):
+        session = self.ready()
+        first, _ = self.ts.start_run({"target": "test", "session": session["id"], "workers": 1}, "t", True, {})
+        second, _ = self.ts.start_run({"target": "test", "session": session["id"], "workers": 1}, "t", True, {})
+        third, _ = self.ts.start_run({"target": "test", "session": session["id"], "workers": 1}, "t", True, {})
+        self.assertEqual(self.ts.find_run(second["id"])["waiting"], True)
+        self.assertEqual(self.ts.find_run(third["id"])["waiting"], True)
+
+        def sentinel_make(log, app, target, *arguments, **extra):
+            if target == "e2e":
+                self.ts.say(log, "ISOLATED RUN STOPPED: isolation sentinel check failed on cart")
+                return 1
+            return 0
+
+        self.detached.clear()
+        with patch.object(self.ts, "make", sentinel_make):
+            self.ts.run_worker(first["id"])
+
+        after = self.ts.public_session(self.ts.find_session(session["id"]))
+        self.assertTrue(after["poisoned"])
+        self.assertEqual(after["poisoned_by"], first["id"])
+        self.assertIsNotNone(after["poisoned_at"])
+        self.assertIn("ISOLATED RUN STOPPED", after["poisoned_reason"])
+        self.assertEqual(self.detached, [], "queued runs must NOT be dispatched while poisoned")
+        waiting_second = self.ts.find_run(second["id"])
+        self.assertEqual((waiting_second["status"], waiting_second.get("waiting")), ("queued", True))
+        self.assertIn("poisoned", waiting_second.get("queue_note") or "")
+        # Even reconcile leaves the queue paused while poisoned.
+        self.ts.start_queued(session["id"])
+        self.assertEqual(self.detached, [])
+        # reset-db clears poisoned on success and resumes dispatching the queue.
+        self.reset(session, worker=False)
+        self.detached.clear()
+        with patch.object(self.ts, "make", self.fake_make):
+            self.ts.reset_db_worker(session["id"])
+        healed = self.ts.public_session(self.ts.find_session(session["id"]))
+        self.assertFalse(healed["poisoned"])
+        self.assertIsNone(healed["poisoned_by"])
+        self.assertEqual(self.detached, [("run-worker", f"--id={second['id']}")], "reset-db resumed the queue")
+        # Also test explicit resume without reset-db.
+        self.ts.update_run(second["id"], status="passed", finished_at=int(time.time()))
+        self.ts.update_session("alpha", session["id"], active_run=None, poisoned=True, poisoned_at=int(time.time()),
+                               poisoned_by=second["id"], poisoned_reason="ISOLATED RUN STOPPED: db state")
+        self.ts.release_scope(self.ts.find_run(second["id"]))
+        self.detached.clear()
+        resumed = self.ts.resume_session(session["id"], "operator")
+        self.assertFalse(resumed["poisoned"])
+        self.assertEqual(self.detached, [("run-worker", f"--id={third['id']}")], "resume cleared poisoned and dispatched next run")
+
+    def test_pending_memory_session_queues_and_promotes_in_fifo_order_and_records_actor_audit(self):
+        shutil.copytree(self.project, self.ts.PROJECTS / "beta")
+        meminfo = self.root / "proc/meminfo"
+        meminfo.write_text("MemTotal: 16000000 kB\nMemAvailable: 3000000 kB\n")  # ~2929 MB: under 4448+2048
+        # Without wait_for_memory: 409 memory as before.
+        self.refused(409, self.ts.create, self.ts.parser(False).parse_args(
+            ["create", "--project=alpha", "--db=dataset:dev", "--by=token:alpha-bot"]), reason="memory")
+        # With --wait-for-memory: queued as pending_memory with actor & audit.
+        alpha_opts = self.ts.parser(False).parse_args(
+            ["create", "--project=alpha", "--db=dataset:dev", "--by=token:alpha-bot", "--wait-for-memory"])
+        alpha_s, created = self.ts.create(alpha_opts)
+        self.assertTrue(created)
+        self.assertEqual(alpha_s["status"], "pending_memory")
+        self.assertEqual(alpha_s["actor"], "token:alpha-bot")
+        self.assertEqual(alpha_s["audit"][0]["action"], "create")
+        self.assertEqual(alpha_s["audit"][0]["actor"], "token:alpha-bot")
+        self.assertEqual(self.detached, [], "no create-worker detached while pending_memory")
+        # Make beta created 1s later.
+        self.ts.update_session("alpha", alpha_s["id"], created_at=int(time.time()) - 10)
+        beta_opts = self.ts.parser(False).parse_args(
+            ["create", "--project=beta", "--db=dataset:dev", "--by=token:beta-bot", "--wait-for-memory"])
+        beta_s, _ = self.ts.create(beta_opts)
+        self.assertEqual(beta_s["status"], "pending_memory")
+        # Still low memory -> reconcile leaves both pending.
+        self.ts.reconcile()
+        self.assertEqual(self.ts.find_session(alpha_s["id"])["status"], "pending_memory")
+        self.assertEqual(self.ts.find_session(beta_s["id"])["status"], "pending_memory")
+        # Enough RAM for ONE creating session (4448 + 2048 = 6496 MB; 8000 MB fits 1, not 2).
+        meminfo.write_text("MemTotal: 16000000 kB\nMemAvailable: 8192000 kB\n")
+        done = self.ts.reconcile()["reconciled"]
+        self.assertIn(f"started pending {alpha_s['id']}", done)
+        alpha_after = self.ts.find_session(alpha_s["id"])
+        self.assertEqual(alpha_after["status"], "creating")
+        self.assertEqual(alpha_after["audit"][-1]["action"], "promote")
+        self.assertEqual(self.detached, [("create-worker", f"--id={alpha_s['id']}")])
+        self.assertEqual(self.ts.find_session(beta_s["id"])["status"], "pending_memory", "FIFO: second waits for more RAM")
+        # Destroying a pending_memory session ends it immediately and records audit actor.
+        destroyed = self.ts.destroy(beta_s["id"], "user:admin")
+        self.assertEqual(destroyed["status"], "destroyed")
+        self.assertEqual(destroyed["audit"][-1]["action"], "destroy")
+        self.assertEqual(destroyed["audit"][-1]["actor"], "user:admin")
+
+
 
 class ShopLogsTest(Base):
     """GET /test-sessions/{id}/shop-logs: the shop copy's var/logs and the php-fpm container's output of a ready session."""
@@ -4177,6 +4360,42 @@ class ShopLogsTest(Base):
             self.assertNotIn(secret, text)
         self.assertIn("password=***", text)
         self.assertEqual(text.count("***") >= 6, True)
+
+    def test_long_filenames_and_identifiers_are_preserved_while_real_tokens_are_redacted(self):
+        preserved = (
+            "in /var/www/html/modules/alpha/controllers/admin/AdminVeryLongOrderConfirmationControllerName.php line 57",
+            "template /var/www/html/themes/alpha/templates/checkout/very_long_checkout_confirmation_summary_block.tpl",
+            "twig /var/www/html/src/PrestaShopBundle/Resources/views/Admin/ConfigureVeryLongSettingsSectionPage.html.twig",
+            "bundle /var/www/html/modules/alpha/views/js/very_long_checkout_payment_validation_bundle.js",
+            "spec /e2e/tests/specs/very_long_front_office_checkout_regression_suite.ts",
+            "style /var/www/html/themes/alpha/assets/css/very_long_responsive_product_listing_stylesheet.css",
+            "config /var/www/html/config/services/very_long_service_container_configuration_file.yml",
+            "config /var/www/html/config/services/very_long_service_container_configuration_file.yaml",
+            "manifest /var/www/html/modules/alpha/config/very_long_module_translations_manifest_file.json",
+            "schema /var/www/html/modules/alpha/config/very_long_module_configuration_schema_file.xml",
+            "migration /var/www/html/modules/alpha/sql/migration_20260101_create_very_long_order_table.sql",
+            "Call to undefined method AdminVeryLongOrderConfirmationControllerName::renderConfirmationList()",
+            "PrestaShopExceptionVeryLongCheckoutValidationError thrown",
+            "unknown option very_long_snake_case_configuration_key_in_module",
+            "constant VERY_LONG_PRESTASHOP_MODULE_CONFIGURATION_CONSTANT",
+            "route very-long-kebab-case-checkout-confirmation-route",
+        )
+        for line in preserved:
+            with self.subTest(preserved=line):
+                self.assertEqual(self.ts.shop_log_line(line), line)
+        secrets_samples = (
+            ("sha1", "0123456789abcdef0123456789abcdef01234567"),
+            ("sha256", "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"),
+            ("api_key", "tok_live_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd"),
+            ("mixed_token", "aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zA3bC6dE9f"),
+            ("high_entropy_alpha", "pat_aBcDeFgHiJkLmNoPqRsTuVwXyZaBcDeFgHiJkL"),
+            ("jwt", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"),
+        )
+        for kind, secret in secrets_samples:
+            with self.subTest(redacted=kind):
+                out = self.ts.shop_log_line(f"failed with {secret} on request")
+                self.assertNotIn(secret, out)
+                self.assertIn("***", out)
 
     def test_a_link_out_of_the_shop_copy_is_never_read(self):
         outside = self.root / "outside"

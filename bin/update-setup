@@ -16,14 +16,16 @@ SETUP=$ROOT/setup
 
 check=0
 allow=0
+force=0
 ref=
 usage() {
     cat <<USAGE
-Usage: sudo $0 [--check] [--allow-downgrade] [vX.Y.Z]
+Usage: sudo $0 [--check] [--allow-downgrade] [--force] [vX.Y.Z]
   vX.Y.Z             the setup release to check out; by default the newest release of the current MAJOR version
   --check            fetch and show what would change; change no checkout
   --allow-downgrade  also to a release that is not a descendant of the checkout (back) or that lacks a capability a
                      live test session was built with
+  --force            mutate setup even while live test sessions are active
 A running pipeline step refuses the switch (exit 75). New test-session work is held and the switch waits for the test
 sessions' running makes, at most SETUP_SERVER_UPDATE_DRAIN_SECONDS (${SETUP_SERVER_UPDATE_DRAIN_SECONDS:-1800} s; then exit 75).
 USAGE
@@ -32,6 +34,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --check) check=1 ;;
         --allow-downgrade) allow=1 ;;
+        --force) force=1 ;;
         -h|--help) usage; exit 0 ;;
         v[0-9]*) [ -z "$ref" ] || { usage >&2; exit 64; }; ref=$1 ;;
         *) usage >&2; exit 64 ;;
@@ -159,7 +162,7 @@ capabilities_at() {
     { git_setup show "$1:docker/project.mk" 2>/dev/null || true; } \
         | sed -n 's/^SETUP_CAPABILITIES[[:space:]]*:\{0,1\}=[[:space:]]*//p' | head -n 1
 }
-# The setup commits the live test sessions (creating, ready) were built with (bin/test-session's session.json, "setup").
+# The setup commits the live test sessions (creating, ready, destroying) were built with (bin/test-session's session.json).
 work=$(test_work)
 session_setups() {
     python3 - "$work/test-sessions" <<'PYTHON'
@@ -169,30 +172,41 @@ for path in sorted(glob.glob(os.path.join(sys.argv[1], '*', 'session.json'))):
         with open(path) as handle:
             data = json.load(handle)
     except (OSError, ValueError):
-        print('? ' + os.path.basename(os.path.dirname(path)))
+        print('? - ' + os.path.basename(os.path.dirname(path)) + ' unknown')
         continue
-    commit = (data.get('setup') or {}).get('commit') if isinstance(data.get('setup'), dict) else None
-    if data.get('status') in ('creating', 'ready') and isinstance(commit, str) and re.fullmatch(r'[0-9a-f]{40}', commit):
-        print(f"{commit} {data.get('id')} {data.get('project')}")
+    status = data.get('status')
+    if status in ('creating', 'ready', 'destroying'):
+        commit = (data.get('setup') or {}).get('commit') if isinstance(data.get('setup'), dict) else None
+        commit = commit if isinstance(commit, str) and re.fullmatch(r'[0-9a-f]{40}', commit) else '-'
+        print(f"{commit} {data.get('id') or '-'} {data.get('project') or os.path.basename(os.path.dirname(path))} {status}")
 PYTHON
 }
+live_sessions=()
 wanted=" $(capabilities_at "$target") "
-while read -r commit session project; do
+while read -r commit session project status; do
     [ -n "$commit" ] || continue
     if [ "$commit" = "?" ]; then
-        echo "    note: the test session of $session could not be read: its setup is not compared"
+        echo "    note: the test session of $project could not be read: its setup is not compared"
         continue
     fi
-    lost=()
-    for capability in $(capabilities_at "$commit"); do
-        [[ "$wanted" == *" $capability "* ]] || lost+=("$capability")
-    done
-    [ ${#lost[@]} -eq 0 ] || problems+=("$ref lacks ${lost[*]}, which the live test session $session ($project) was built with")
+    live_sessions+=("$session ($project, $status)")
+    if [ "$commit" != "-" ]; then
+        lost=()
+        for capability in $(capabilities_at "$commit"); do
+            [[ "$wanted" == *" $capability "* ]] || lost+=("$capability")
+        done
+        [ ${#lost[@]} -eq 0 ] || problems+=("$ref lacks ${lost[*]}, which the live test session $session ($project) was built with")
+    fi
 done < <(session_setups)
 if [ ${#problems[@]} -gt 0 ]; then
     for problem in "${problems[@]}"; do echo "    downgrade: $problem"; done
     [ "$allow" = 1 ] || fail "Refused: setup to $ref is a downgrade (above); --allow-downgrade does it anyway, or choose a newer release"
     echo "    --allow-downgrade: going ahead"
+fi
+if [ ${#live_sessions[@]} -gt 0 ]; then
+    for item in "${live_sessions[@]}"; do echo "    active session: $item"; done
+    [ "$force" = 1 ] || fail "Refused: live test session(s) are active (${live_sessions[*]}): wait for them to end or pass --force"
+    echo "    --force: going ahead despite active test session(s)"
 fi
 busy=$(account_makes pipeline)
 if [ "$check" = 1 ]; then

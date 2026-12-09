@@ -372,7 +372,8 @@ ACTION_SECTIONS = {'pipeline': ('overview',), 'unit': ('overview',), 'remove-pro
                    'tool-access': ('access',), 'tool-bulk': ('access',), 'tool-password': ('access',),
                    'tool-person': ('access',), 'tool-ips': ('access',), 'tool-apply': ('access',),
                    'testenv-create': ('testenv',), 'testenv-run': ('testenv',), 'testenv-cancel': ('testenv',),
-                   'testenv-extend': ('testenv',), 'testenv-reset-db': ('testenv',), 'testenv-destroy': ('testenv',), 'testenv-settings': ('testenv',),
+                   'testenv-extend': ('testenv',), 'testenv-reset-db': ('testenv',), 'testenv-resume': ('testenv',),
+                   'testenv-destroy': ('testenv',), 'testenv-settings': ('testenv',),
                    'testenv-fetch': ('testenv', 'projects'), 'testenv-media': ('testenv',), 'testenv-snapshot': ('testenv',)}
 # Actions that change this host's settings: an administrator's only (the group administrators), whatever the sections.
 ADMIN_ACTIONS = ('testenv-settings',)
@@ -617,8 +618,17 @@ class Accounts:
                     log(f'{self.path}: {error}')
         return found
 
-    def save_token(self, name, new, groups, disabled):
-        """A new API token (its text, shown once) or a token's groups and state (None)."""
+    def token_projects(self, name):
+        """Allowed project set for a stored API token, or None when unscoped (all projects)."""
+        with self.lock:
+            entry = (self.data.get('tokens') or {}).get(name)
+            if not entry or entry.get('disabled'):
+                return None
+            projects = [item for item in (entry.get('projects') or []) if isinstance(item, str) and NAME.fullmatch(item)]
+            return set(projects) if projects else None
+
+    def save_token(self, name, new, groups, disabled, projects=None):
+        """A new API token (its text, shown once) or a token's groups, optional project scope and state (None)."""
         with self.lock:
             tokens = json.loads(json.dumps(self.data['tokens']))
             if new and name in tokens:
@@ -630,7 +640,8 @@ class Accounts:
                 raise Invalid(f'There is no group {unknown[0]}.')
             text = None
             entry = tokens.setdefault(name, {'created': int(time.time())})
-            entry.update(groups=sorted(groups), disabled=disabled)
+            scoped = sorted({item for item in (projects or []) if isinstance(item, str) and NAME.fullmatch(item)})
+            entry.update(groups=sorted(groups), disabled=disabled, projects=scoped)
             if new:
                 text = 'ops_' + secrets.token_urlsafe(32)
                 entry['digest'] = self.digest(text)
@@ -1479,10 +1490,15 @@ def plan_update(form, status):
         server_ref = server_ref or 'origin/master'  # the newest Server OPS: the repository has no release tags
     if not server_ref and not setup_ref:
         raise Invalid('Give at least one ref (Server OPS or setup).')
-    arguments = (['--server-ref', server_ref] if server_ref else []) + (['--setup-ref', setup_ref] if setup_ref else [])
+    allow = flag(form, 'allow_downgrade')
+    force = flag(form, 'force')
+    arguments = ((['--allow-downgrade'] if allow else []) + (['--force'] if force else []) +
+                 (['--server-ref', server_ref] if server_ref else []) + (['--setup-ref', setup_ref] if setup_ref else []))
     base = ['sudo', '-n', '-H', '-u', where['admin'], f"{where['checkout']}/bin/update"]
+    danger = ('setup may move back, lose capabilities or mutate while live test sessions are active.'
+              if (allow or force) and setup_ref else None)
     # A move of setup first waits for the test sessions' running makes (at most 30 min), then the health check runs.
-    return Plan('update', 'Update', base + ['--check'] + arguments, base + arguments, timeout=5400)
+    return Plan('update', 'Update', base + ['--check'] + arguments, base + arguments, timeout=5400, danger=danger)
 
 
 def plan_update_setup(form, status):
@@ -1490,13 +1506,15 @@ def plan_update_setup(form, status):
     the release tag given."""
     tag = value(form, 'setup_tag', re.compile(r'v[0-9]+\.[0-9]+\.[0-9]+'), 'setup tag')
     # bin/update-setup refuses a release that moves setup back or lacks a capability a live test session was built with
-    # (its --check too, so the preview has no Run); the explicit --allow-downgrade is this box.
+    # (its --check too, so the preview has no Run); the explicit --allow-downgrade / --force are these boxes.
     allow = flag(form, 'allow_downgrade')
+    force = flag(form, 'force')
     return Plan('update-setup', f'Update setup {"to " + tag if tag else "to the newest"}',
                 # It first waits for the test sessions' running makes, at most 30 min (bin/update-setup).
-                *command('update-setup', (['--allow-downgrade'] if allow else []) + ([tag] if tag else [])), timeout=2400,
-                danger='setup may move back to an older release or lose capabilities live test sessions use: they may '
-                       'fail until setup is moved forward again.' if allow else None)
+                *command('update-setup', (['--allow-downgrade'] if allow else []) + (['--force'] if force else []) +
+                         ([tag] if tag else [])), timeout=2400,
+                danger='setup may move back to an older release, lose capabilities or mutate while live test sessions '
+                       'are active.' if (allow or force) else None)
 
 
 def plan_pipeline(form, status):
@@ -1580,6 +1598,40 @@ def testenv_project_back(project):
     return f'/testenv/project/{quote(project)}'
 
 
+def env_project_tokens():
+    """Optional API tokens from API_PROJECT_TOKENS env var: semicolon/newline-separated 'token:label[:proj1,proj2]'
+    entries. Empty project list means unscoped (all projects). Returns list of {secret, name, projects}."""
+    raw = os.environ.get('API_PROJECT_TOKENS', '')
+    found = []
+    for chunk in re.split(r'[;\n]+', raw):
+        item = chunk.strip()
+        if not item or ':' not in item:
+            continue
+        parts = item.split(':', 2)
+        secret, label = parts[0].strip(), parts[1].strip()
+        if len(secret) < 8 or not USER_NAME.fullmatch(label):
+            continue
+        projects = None
+        if len(parts) == 3 and parts[2].strip():
+            names = [p.strip() for p in parts[2].split(',') if p.strip()]
+            if not names or any(not NAME.fullmatch(p) for p in names):
+                continue
+            projects = set(names)
+        found.append({'secret': secret, 'name': label, 'projects': projects})
+    return found
+
+
+def match_env_token(secret):
+    """Constant-time lookup of a Bearer token in API_PROJECT_TOKENS; returns matching entry dict or None."""
+    if not secret or len(secret) > 256:
+        return None
+    matched = None
+    for entry in env_project_tokens():
+        if hmac.compare_digest(entry['secret'], secret):
+            matched = entry
+    return matched
+
+
 def plan_testenv_create(form, status):
     project = value(form, 'project', NAME, 'Project', required=True)
     database = value(form, 'db', TESTENV_DB, 'Database')
@@ -1594,6 +1646,8 @@ def plan_testenv_create(form, status):
     ttl = value(form, 'ttl', re.compile(r'[0-9]{1,4}'), 'TTL (minutes)')
     if ttl:
         body['ttl_minutes'] = int(ttl)
+    if flag(form, 'wait_for_memory'):
+        body['wait_for_memory'] = True
     return TestenvPlan('testenv-create', f'Create a test session of {project}', 'POST', '/test-sessions', {}, body,
                        testenv_project_back(project))
 
@@ -1625,6 +1679,14 @@ def plan_testenv_run(form, status):
     if workers:
         # empty: the project's AUTOTEST_WORKERS_DEFAULT (env/common.env), else 1 (a session with the framework: auto)
         body['workers'] = workers if workers == 'auto' else int(workers)
+    shard = value(form, 'shard', re.compile(r'([1-9][0-9]{0,2})/([1-9][0-9]{0,2})'), 'Shard (i/N, e.g. 1/4)')
+    if shard:
+        if kind != 'e2e':
+            raise Invalid('Shard: goes with kind e2e only.')
+        idx, total = (int(part) for part in shard.split('/'))
+        if not (1 <= idx <= total <= 100):
+            raise Invalid('Shard: i/N with 1 <= i <= N <= 100 (e.g. 1/4).')
+        body['shard'] = shard
     projects = form.get('projects', '').replace(',', ' ').split()
     if projects:
         if len(projects) > 10 or len(set(projects)) != len(projects) or \
@@ -1722,7 +1784,16 @@ def plan_testenv_reset_db(form, status):
     return TestenvPlan('testenv-reset-db', f'Reset the database of the session {session}', 'POST',
                        '/test-sessions/{session}/reset-db', {'{session}': session}, {}, testenv_project_back(project),
                        'The database is loaded again from what the session was created with and the after-import steps run '
-                       'again (minutes); no run may be running, queued runs start after it. If it fails the session ends.')
+                       'again (minutes); no run may be running, queued runs start after it (clearing any poisoned queue pause). '
+                       'If it fails the session ends.')
+
+
+def plan_testenv_resume(form, status):
+    session = value(form, 'session', re.compile(TESTENV_SESSION), 'Session', required=True)
+    project = value(form, 'project', NAME, 'Project', required=True)
+    return TestenvPlan('testenv-resume', f'Resume the paused queue of session {session}', 'POST',
+                       '/test-sessions/{session}/resume', {'{session}': session}, {}, testenv_project_back(project),
+                       'Clears the poisoned state without resetting the database and resumes dispatching queued runs.')
 
 
 def plan_testenv_destroy(form, status):
@@ -1782,7 +1853,7 @@ ACTIONS = {'add-project': plan_add_project, 'remove-project': plan_remove_projec
            'tool-person': plan_tool_person, 'tool-ips': plan_tool_ips, 'tool-apply': plan_tool_apply,
            'testenv-create': plan_testenv_create, 'testenv-run': plan_testenv_run,
            'testenv-cancel': plan_testenv_cancel, 'testenv-extend': plan_testenv_extend,
-           'testenv-reset-db': plan_testenv_reset_db,
+           'testenv-reset-db': plan_testenv_reset_db, 'testenv-resume': plan_testenv_resume,
            'testenv-destroy': plan_testenv_destroy, 'testenv-settings': plan_testenv_settings,
            'testenv-fetch': plan_testenv_fetch, 'testenv-media': plan_testenv_media, 'testenv-snapshot': plan_testenv_snapshot}
 
@@ -5300,13 +5371,19 @@ class Page:
             'update-setup', 'setup to a release tag', text('setup_tag', 'setup tag', 'v2.15.0') +
             '<label class="check"><input type="checkbox" name="allow_downgrade" value="yes"> allow a downgrade: a release '
             'that is not a descendant of the checkout, or one without a capability a live test session was built with '
-            '(--allow-downgrade)</label>',
+            '(--allow-downgrade)</label>'
+            '<label class="check"><input type="checkbox" name="force" value="yes"> force mutation while live test '
+            'sessions are active (--force)</label>',
             note='Release tags only (vX.Y.Z); a new MAJOR too. A new MAJOR (e.g. v6.0.0) is never taken by itself: '
-                 'move the projects\' pipelines and deploy scripts with it (setup\'s RELEASES). Going back is refused (the '
-                 'preview says why) unless the box is ticked.', command='bin/update-setup [--allow-downgrade] vX.Y.Z')
+                 'move the projects\' pipelines and deploy scripts with it (setup\'s RELEASES). Going back or mutating '
+                 'with active sessions is refused unless ticked.', command='bin/update-setup [--allow-downgrade] [--force] vX.Y.Z')
         if where['checkout']:
             body += self.form('update', 'Server OPS and setup together',
-                              text('server_ref', 'Server OPS ref', 'origin/master') + text('setup_ref', 'setup ref', 'v2.14.1'),
+                              text('server_ref', 'Server OPS ref', 'origin/master') + text('setup_ref', 'setup ref', 'v2.14.1') +
+                              '<label class="check"><input type="checkbox" name="allow_downgrade" value="yes"> allow a '
+                              'setup downgrade (--allow-downgrade)</label>'
+                              '<label class="check"><input type="checkbox" name="force" value="yes"> force setup mutation '
+                              'while live test sessions are active (--force)</label>',
                               note='A tag, an origin branch or a commit; with a health check and rollback.', command='bin/update')
         body += '</div></details>'
         return self.layout('Update', body, section='update')
@@ -5723,7 +5800,9 @@ class Page:
         groups = accounts['groups']
         token = (accounts.get('tokens') or {}).get(name, {}) if name else {}
         manage = self.can('users', 'manage')
+        scoped = ', '.join(token.get('projects') or [])
         facts_rows = [('Groups', e(self.group_titles(groups, token.get('groups', [])))),
+                      ('Projects', e(scoped) if scoped else '<span class="muted">all projects (unscoped)</span>'),
                       ('Reads', e(self.permission_summary(self.token_permissions(groups, token)))),
                       ('State', badge('disabled', 'bad') if token.get('disabled') else badge('active', 'ok')),
                       ('Created', e(local_time(token['created'])) if token.get('created') else '—'),
@@ -5736,6 +5815,9 @@ class Page:
                    '<label><span>Name (who uses it, e.g. an agent)</span><input type="text" name="name" autocomplete="off" required '
                    'pattern="[A-Za-z0-9._\\-]{1,32}"></label>') +
                   '<div class="block-label">Groups (what it may read)</div>' + self.token_groups(groups, set(token.get('groups', []))) +
+                  f'<label><span>Projects (optional, space/comma-separated; empty = all)</span>'
+                  f'<input type="text" name="projects" value="{e(" ".join(token.get("projects") or []))}" '
+                  f'placeholder="alpha beta" autocomplete="off" spellcheck="false"></label>' +
                   (f'<label class="check"><input type="checkbox" name="disabled" value="1"{" checked" if token.get("disabled") else ""}>'
                    '<span>Disabled (its requests are refused)</span></label>' if name else ''))
         body = self.saved(query) + (facts(facts_rows) if name else '')
@@ -5759,7 +5841,8 @@ class Page:
         token = (accounts.get('tokens') or {}).get(name, {})
         body = (f'<div class="callout warn"><p>Copy the token now: it is shown only this once. '
                 f'{"The old one no longer works. " if regenerated else ""}Lost – regenerate it.</p></div>'
-                + facts([('Name', e(name)), ('Groups', e(self.group_titles(accounts['groups'], token.get('groups', []))))]) +
+                + facts([('Name', e(name)), ('Groups', e(self.group_titles(accounts['groups'], token.get('groups', [])))),
+                         ('Projects', e(', '.join(token.get('projects') or [])) or 'all projects (unscoped)')]) +
                 '<h2>Token</h2>' f'<pre class="cmd">{e(text)}</pre>'
                 '<h2>Use</h2>' f'<pre class="cmd">export OPS_TOKEN={e(text)}\n'
                 f'curl -s -H "Authorization: Bearer $OPS_TOKEN" https://ops.local{API_PREFIX}\n'
@@ -5884,8 +5967,8 @@ class Page:
     @staticmethod
     def testenv_kind(status):
         return {'ready': 'ok', 'passed': 'ok', 'done': 'ok', 'creating': 'run', 'queued': 'run', 'running': 'run',
-                'cancelling': 'run', 'destroying': 'run', 'failed': 'bad', 'error': 'bad', 'timed_out': 'bad',
-                'cancelled': 'warn'}.get(status or '', 'muted')
+                'cancelling': 'run', 'destroying': 'run', 'pending_memory': 'warn', 'failed': 'bad', 'error': 'bad',
+                'timed_out': 'bad', 'cancelled': 'warn'}.get(status or '', 'muted')
 
     @staticmethod
     def testenv_time(text):
@@ -5904,14 +5987,16 @@ class Page:
 
     def testenv_selection(self, run):
         shown = [f'{int(run["workers"])} worker{"s" if int(run["workers"]) > 1 else ""}'
-                 + (f' · {int(run["memory_mb"])} MB' if isinstance(run.get('memory_mb'), int) else '')] \
+                 + (f' · {int(run["memory_mb"])} MB' if isinstance(run.get('memory_mb'), int) else '')
+                 + (f' · {int(run["cpus"])} CPUs' if isinstance(run.get('cpus'), int) else '')] \
             if isinstance(run.get('workers'), int) else ['workers auto'] if run.get('workers') == 'auto' else []
         if run.get('queued'):
             shown.append(f'queued: position {int(run.get("position") or 0)}')
         if run.get('test_kind') and run['test_kind'] != 'e2e':
             shown.append(f'kind: <code>{e(run["test_kind"])}</code>')
         for key, label in (('grep', 'grep'), ('grep_invert', 'skip'), ('files', 'files'), ('projects', 'projects'),
-                           ('tests_ref', 'tests_ref'), ('rerun_failed', 'rerun of'), ('rerun_not_run', 'not run of')):
+                           ('shard', 'shard'), ('tests_ref', 'tests_ref'), ('rerun_failed', 'rerun of'),
+                           ('rerun_not_run', 'not run of')):
             given = run.get(key)
             if given:
                 shown.append(f'{label}: <code>{e(" ".join(given) if isinstance(given, list) else given)}</code>')
@@ -5954,8 +6039,9 @@ class Page:
             return '<div class="empty">No session.</div>'
         kind = self.testenv_kind(session.get('status'))
         memory = session.get('memory_mb')
-        rows = [('State', badge(session.get('status') or '?', kind) +
-                 (f' <span class="muted">step {e(session["step"])}</span>' if session.get('step') else '')),
+        rows = [('State', badge('waiting for memory' if session.get('status') == 'pending_memory' else (session.get('status') or '?'), kind) +
+                 (' ' + badge('poisoned', 'bad') if session.get('poisoned') else '') +
+                 (f' <span class="muted">step {e(session["step"])}</span>' if session.get('step') and session.get('status') != 'pending_memory' else '')),
                 ('Session', (f'<a href="/testenv/sessions/{e(session["id"])}"><code>{e(session["id"])}</code></a>'
                              if re.fullmatch(TESTENV_SESSION, str(session.get('id') or '')) else
                              f'<code>{e(session.get("id"))}</code>')),
@@ -5978,7 +6064,10 @@ class Page:
                 ('Expires', self.testenv_expiry(session)),
                 ('URL', e(session.get('url') or '—') + (f' <span class="muted">{e(session.get("reachable"))}</span>'
                                                          if session.get('url') else '')),
-                ('Memory', f'{int(memory)} MB counted, Playwright {int(session.get("playwright_memory_mb") or 0)} MB'
+                ('Memory', (f'{int(memory)} MB counted, Playwright {int(session.get("playwright_memory_mb") or 0)} MB'
+                            + (f', PHP {int(session["php_memory_mb"])} MB / {session["php_cpus"]:g} CPU'
+                               if isinstance(session.get('php_memory_mb'), int) and isinstance(session.get('php_cpus'), (int, float)) else '')
+                            + (f' · CACHE_MODE={e(session["cache_mode"])}' if session.get('cache_mode') else ''))
                            if isinstance(memory, int) else '<span class="muted">not recorded (an older session)</span>'),
                 ('By', e(session.get('created_by') or '—') + (f' <span class="muted">client_run_id '
                                                                f'<code>{e(session["client_run_id"])}</code></span>'
@@ -6006,6 +6095,17 @@ class Page:
             rows.append(('Left out', '<span class="muted">of the shop code:</span> '
                                      + ', '.join(f'{e(str(reason)[:100])} {e(count)}' for reason, count in sorted(dropped.items())[:20])))
         rows.append(('Outbound', self.testenv_egress(session.get('egress'), session.get('egress_source'))))
+        if session.get('status') == 'pending_memory' and session.get('pending_memory_reason'):
+            rows.append(('Memory queue', f'{badge("waiting for memory", "warn")} <span class="warn">'
+                                         f'{e(session["pending_memory_reason"])}</span> '
+                                         '<span class="muted">(starts automatically when RAM frees up)</span>'))
+        if session.get('poisoned'):
+            by_run = session.get('poisoned_by')
+            run_link = (f'<a href="/testenv/runs/{e(by_run)}"><code>{e(by_run)}</code></a>'
+                        if isinstance(by_run, str) and re.fullmatch(TESTENV_RUN, by_run) else e(by_run or 'unknown run'))
+            rows.append(('Poisoned', f'{badge("queue paused", "bad")} by {run_link}'
+                         + (f' at {self.testenv_time(session.get("poisoned_at"))}' if session.get('poisoned_at') else '')
+                         + (f'<br><span class="bad">{e(session["poisoned_reason"])}</span>' if session.get('poisoned_reason') else '')))
         if session.get('step') == 'reset-db':
             rows.append(('Database reset', f'<span class="warn">running</span> <span class="muted">'
                                            f'{e(session.get("db_reset_step") or "starting")}</span>'))
@@ -6154,7 +6254,7 @@ class Page:
 
     @staticmethod
     def testenv_live(session):
-        return bool(session) and session.get('status') in ('creating', 'ready', 'destroying')
+        return bool(session) and session.get('status') in ('pending_memory', 'creating', 'ready', 'destroying')
 
     def testenv_page(self, projects, sessions, runs, error):
         body = ''
@@ -6184,10 +6284,31 @@ class Page:
                      f'<p><a class="btn" href="{e(testenv_project_back(name))}">All runs and actions →</a></p>')
         return self.layout('Test environments', body, section='testenv')
 
+    def testenv_poisoned_banner(self, session):
+        """Warning callout for a sentinel-poisoned ready session, with Reset DB & resume queue and Resume queue actions."""
+        if not isinstance(session, dict) or session.get('status') != 'ready' or not session.get('poisoned'):
+            return ''
+        sid, project = str(session.get('id') or ''), str(session.get('project') or '')
+        if not re.fullmatch(TESTENV_SESSION, sid) or not NAME.fullmatch(project):
+            return ''
+        by_run = session.get('poisoned_by')
+        run_link = (f'<a href="/testenv/runs/{e(by_run)}"><code>{e(by_run)}</code></a>'
+                    if isinstance(by_run, str) and re.fullmatch(TESTENV_RUN, by_run) else e(by_run or 'a previous run'))
+        reason = f' ({e(session["poisoned_reason"])})' if session.get('poisoned_reason') else ''
+        actions = ''
+        if self.may('testenv-reset-db'):
+            actions += self.button('testenv-reset-db', {'project': project, 'session': sid}, 'Reset DB & resume queue', kind='go')
+        if self.may('testenv-resume'):
+            actions += self.button('testenv-resume', {'project': project, 'session': sid}, 'Resume queue')
+        return (f'<div class="callout bad"><p>{badge("poisoned", "bad")} Queue dispatch is paused because {run_link} '
+                f'stopped on an isolation sentinel check{reason}. Queued runs will not burn until the database is reset '
+                f'or the queue is resumed.</p>' + (f'<div class="controls">{actions}</div>' if actions else '') + '</div>')
+
     def testenv_project(self, name, session, runs, more, page_number, error):
         body = f'<p><a href="/testenv">← Test environments</a> · <a href="/project/{e(name)}">project {e(name)}</a></p>'
         if error:
             body += f'<div class="callout bad"><p>{e(error)}</p></div>'
+        body += self.testenv_poisoned_banner(session)
         body += self.testenv_origin(name, testenv_project_back(name))
         body += self.testenv_media(name)
         body += '<h2>Session</h2>' + self.testenv_session_facts(session)
@@ -6210,7 +6331,9 @@ class Page:
                                                         'backup:stage, backup:prod or dataset:dev; empty = the project\'s TEST_DB_DEFAULT') +
                                self.text_field('env_ref', 'Environment ref (optional)', 'the deploy branch') +
                                self.text_field('shop_ref', 'Shop ref (optional)', 'the code repository\'s current branch') +
-                               self.text_field('ttl', 'TTL in minutes (optional)', '120'),
+                               self.text_field('ttl', 'TTL in minutes (optional)', '120') +
+                               '<label class="check"><input type="checkbox" name="wait_for_memory" value="yes"> wait for '
+                               'memory if full (queue as pending_memory instead of 409)</label>',
                                note='The host side is always a trusted commit; an untrusted environment ref gives only its '
                                     'specs. The first build of a project takes minutes.',
                                command='POST /api/v1/test-sessions')
@@ -6240,6 +6363,7 @@ class Page:
                            f'<label><span>Target</span><select name="target">{targets}</select></label>' +
                            f'<label><span>Kind (test)</span><select name="kind">{kinds}</select></label>' +
                            self.text_field('workers', 'Workers (1–8 or auto; empty: the project\'s default)', 'default') +
+                           self.text_field('shard', 'Shard (optional, i/N)', '1/4') +
                            self.text_field('grep', 'Only tests matching (grep, optional)', '@smoke|cart') +
                            self.text_field('grep_invert', 'Skip tests matching (grep_invert, optional)', '@slow') +
                            '<label><span>Spec files (optional, one per line, FILE[:LINE])</span><textarea name="files" '
@@ -6298,7 +6422,7 @@ class Page:
         if pager:
             body += '<p>' + ' '.join(pager) + f' <span class="muted">page {page_number + 1}</span></p>'
         return self.layout(f'Tests: {name}', body, refresh=10 if session and session.get('status') in
-                           ('creating', 'destroying') else None, section='testenv')
+                           ('pending_memory', 'creating', 'destroying') else None, section='testenv')
 
     def testenv_run_page(self, run, log, error):
         if error or not isinstance(run, dict):
@@ -6338,6 +6462,8 @@ class Page:
                 parts.append(f'one less: {e(less)}')
             if chosen.get('available_mb') is not None:
                 parts.append(f'{e(chosen["available_mb"])} MB available')
+            if chosen.get('php_cap'):
+                parts.append(f'{e(chosen["php_cap"])}')
             if chosen.get('gate'):
                 parts.append(f'{e(chosen["gate"])}')
             rows.append(('Workers auto', ' · '.join(parts)))
@@ -6820,13 +6946,14 @@ class Page:
         identifier, project = session['id'], str(session.get('project') or '')
         body = (f'<p><a href="{e(testenv_project_back(project)) if NAME.fullmatch(project) else "/testenv"}">← Tests: '
                 f'{e(project or "?")}</a></p>')
+        body += self.testenv_poisoned_banner(session)
         body += self.testenv_session_facts(session)
         body += (f'<p><a class="btn" href="/testenv/sessions/{e(identifier)}/report">Unified report</a> '
                  f'<a class="btn" href="/testenv/sessions/{e(identifier)}/report.zip">Download report.zip</a> '
                  '<span class="muted">the report of this session\'s runs; an ended session\'s is kept as long as its '
                  'record (24 h)</span></p>')
         body += '<h2>Runs</h2>' + self.testenv_runs_table(runs)
-        return self.layout(f'Session {identifier}', body, refresh=10 if session.get('status') in ('creating', 'destroying')
+        return self.layout(f'Session {identifier}', body, refresh=10 if session.get('status') in ('pending_memory', 'creating', 'destroying')
                            else None, section='testenv')
 
     REPORT_PAGE = 200
@@ -7744,10 +7871,15 @@ TESTENV_ROUTES = (
                                                             'rebuild or new containers; no body. 202, step reset-db: poll the '
                                                             'session (db_reset_step, then db_resets and db_reset_at) and its '
                                                             'log. 409 while a run runs, when the session is not ready or '
-                                                            'already resetting. Queued runs wait and start after it. A failure '
+                                                            'already resetting. Queued runs wait and start after it (clearing '
+                                                            'any poisoned queue pause). A failure '
                                                             'after the database was touched ends the session (failed, step '
                                                             'reset-db, error); one before it leaves the session ready with '
                                                             'db_reset_error.', (202, 400, 404, 409, 500, 503)),
+    ('POST', '/test-sessions/{session}/resume', 'manage', 'Clear a poisoned session\'s paused state without resetting its '
+                                                          'database and resume dispatching queued runs; no body. 200 {session}. '
+                                                          '409 when the session is not ready or is resetting its database.',
+     (200, 400, 404, 409, 500, 503)),
     ('DELETE', '/test-sessions/{session}', 'manage', 'Destroy a session (its run is cancelled, its queue too): 202, status '
                                                      'destroying.',
      (202, 400, 404, 500, 503)),
@@ -7957,7 +8089,7 @@ def testenv_intent(method, route, places, body):
     """The audit line of a change before it is made (what is asked; never a patch or a storage state)."""
     body = body if isinstance(body, dict) else {}
     keys = ('project', 'db', 'set', 'env_ref', 'shop_ref', 'target', 'environment', 'session', 'client_run_id', 'path',
-            'minutes', 'kind', 'rerun_failed', 'rerun_not_run', 'tests_ref', 'report', 'tag', 'ref', 'branch')
+            'minutes', 'kind', 'shard', 'rerun_failed', 'rerun_not_run', 'tests_ref', 'report', 'tag', 'ref', 'branch')
     # A page path without its query string (it may carry a token); nothing else free-form is logged.
     shown = ' '.join(f'{key}={(str(body[key]).split("?")[0] if key == "path" else str(body[key]))[:100]}' for key in keys
                      if isinstance(body.get(key), (str, int)) and not isinstance(body.get(key), bool))
@@ -8027,13 +8159,16 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
                                      timeout=TESTENV_TIMEOUT + (int(wait) if wait else 0)), None)
     if route == '/runs/{run}/cancel':
         status, data = test_session_helper(['cancel', ('--id', run), ('--by', caller)])
-        return status, data, f'cancel id={run} result={data["run"].get("status", "-") if isinstance(data.get("run"), dict) else "-"} status={status}'
+        return status, data, f'cancel id={run} result={data["run"].get("status", "-") if isinstance(data.get("run"), dict) else "-"} status={status} actor={caller}'
     if route == '/test-sessions/{session}' and method == 'DELETE':
         status, data = test_session_helper(['destroy', ('--id', session), ('--by', caller)])
-        return (202 if status == 200 else status), data, f'destroy id={session} status={status}'
+        return (202 if status == 200 else status), data, f'destroy id={session} status={status} actor={caller}'
     if route == '/test-sessions/{session}/reset-db':
         status, data = test_session_helper(['reset-db', ('--id', session), ('--by', caller)])
-        return (202 if status == 200 else status), data, f'reset-db id={session} status={status}'
+        return (202 if status == 200 else status), data, f'reset-db id={session} status={status} actor={caller}'
+    if route == '/test-sessions/{session}/resume':
+        status, data = test_session_helper(['resume', ('--id', session), ('--by', caller)])
+        return status, data, f'resume id={session} status={status} actor={caller}'
     if not isinstance(body, dict):
         return 400, {'error': 'the body must be a JSON object (Content-Type: application/json)', 'status': 400}, None
     if route == '/test-sessions':
@@ -8048,13 +8183,18 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
             if not isinstance(body['ttl_minutes'], int) or isinstance(body['ttl_minutes'], bool):
                 return 400, {'error': 'ttl_minutes: an integer', 'status': 400}, None
             arguments.append(('--ttl', str(body['ttl_minutes'])))
+        if body.get('wait_for_memory') is not None:
+            if not isinstance(body['wait_for_memory'], bool):
+                return 400, {'error': 'wait_for_memory: true or false', 'status': 400}, None
+            if body['wait_for_memory']:
+                arguments.append('--wait-for-memory')
         status, data = test_session_helper(arguments)
         # A refusal names the existing session as a string (409 session_exists, 503 cleanup_pending), an answer as an
         # object: reading the one as the other crashed the handler, which a reverse proxy answered with 502.
         made = data['session'].get('id') if isinstance(data.get('session'), dict) else None
         # 202: made now; 200 with "created": false: the session this client_run_id made already.
         return (202 if status == 200 and data.get('created', True) else status), data, \
-            f'create project={body.get("project")} db={body.get("db")} id={made or "-"} status={status}'
+            f'create project={body.get("project")} db={body.get("db")} id={made or "-"} status={status} actor={caller}'
     if route == '/media-sets/refresh':
         project, dataset = body.get('project'), body.get('set', 'dev')
         if not isinstance(project, str) or not NAME.fullmatch(project):
@@ -8064,13 +8204,13 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
         status, data = test_session_helper(['media-refresh', ('--project', project), ('--name', dataset), ('--by', caller),
                                             '--manage'])
         return (202 if status == 200 else status), data, \
-            f'media-refresh project={project} set={dataset} started={data.get("started", "-")} status={status}'
+            f'media-refresh project={project} set={dataset} started={data.get("started", "-")} status={status} actor={caller}'
     if route == '/test-sessions/{session}/extend':
         minutes = body.get('minutes', 120)
         if not isinstance(minutes, int) or isinstance(minutes, bool):
             return 400, {'error': 'minutes: an integer', 'status': 400}, None
-        status, data = test_session_helper(['extend', ('--id', session), ('--minutes', str(minutes))])
-        return status, data, f'extend id={session} minutes={minutes} status={status}'
+        status, data = test_session_helper(['extend', ('--id', session), ('--minutes', str(minutes)), ('--by', caller)])
+        return status, data, f'extend id={session} minutes={minutes} status={status} actor={caller}'
     if route == '/runs/cancel':
         for key in ('project', 'client_run_id'):
             if not isinstance(body.get(key), str) or not 0 < len(body[key]) <= 200 or '\0' in body[key]:
@@ -8078,7 +8218,8 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
         status, data = test_session_helper(['cancel-key', ('--project', body['project']),
                                             ('--client-run-id', body['client_run_id']), ('--by', caller)])
         return status, data, (f'cancel-key project={body["project"]} client_run_id={body["client_run_id"]} '
-                              f'run={data["run"].get("id", "-") if isinstance(data.get("run"), dict) else "-"} status={status}')
+                              f'run={data["run"].get("id", "-") if isinstance(data.get("run"), dict) else "-"} '
+                              f'status={status} actor={caller}')
     if route in ('/runs', '/snapshots', '/test-sessions/{session}/snapshot'):
         request = dict(body)
         if route == '/test-sessions/{session}/snapshot':
@@ -8094,7 +8235,7 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
         shown = data['run'] if isinstance(data.get('run'), dict) else {}  # a refusal names a run as a string
         audit = (f'{command} project={shown.get("project") or request.get("project")} target={request.get("target")} '
                  f'id={shown.get("id", "-")} session={shown.get("session", "-")} patch_sha256={shown.get("patch_sha256", "-")} '
-                 f'client_run_id={shown.get("client_run_id", "-")} new={data.get("created", "-")} status={status}')
+                 f'client_run_id={shown.get("client_run_id", "-")} new={data.get("created", "-")} status={status} actor={caller}')
         if status == 200 and command == 'run':
             status = 202 if data.get('created') else 200
         return status, data, audit
@@ -8275,13 +8416,16 @@ def admin_request(method, route, places, query, body, caller, client):
                 return 400, {'error': 'give tag (a release, bin/update-setup) or ref (bin/update --setup-ref), not both',
                              'status': 400}, None
             allow = body.get('allow_downgrade', False)
-            if not isinstance(allow, bool) or (allow and ref is not None):
-                return 400, {'error': 'allow_downgrade: true or false, with tag (bin/update-setup)', 'status': 400}, None
+            if not isinstance(allow, bool):
+                return 400, {'error': 'allow_downgrade: true or false', 'status': 400}, None
+            force = body.get('force', False)
+            if not isinstance(force, bool):
+                return 400, {'error': 'force: true or false', 'status': 400}, None
             if ref is None:
-                return setup_update_tag(tag, check_only, caller, client, allow)
+                return setup_update_tag(tag, check_only, caller, client, allow, force)
             if not isinstance(ref, str):
                 raise Invalid('ref: a branch of origin (origin/master), a tag or a commit id')
-            plan = admin_update_plan('setup_ref', ref, 'setup ref')
+            plan = admin_update_plan('setup_ref', ref, 'setup ref', allow=allow, force=force)
             what, poll = f'setup-update ref={ref}', '/setup/update/{job}'
         elif route == '/server/update':
             ref = body.get('ref', 'origin/master')
@@ -8349,20 +8493,26 @@ class Unavailable(Exception):
     """The server cannot do an action now (its setup is incomplete): 503."""
 
 
-def admin_update_plan(key, ref, label):
+def admin_update_plan(key, ref, label, allow=False, force=False):
     """bin/update with --server-ref or --setup-ref, the Update page's plan."""
     if not installation()['checkout']:
         raise Unavailable('the admin clone is unknown (install.env has no CHECKOUT/ADMIN): run sudo bin/install-ui from it')
     if not ref:
         raise Invalid(f'{label}: a branch of origin (origin/master), a tag or a commit id')
-    return plan_update({key: ref}, None)
+    form = {key: ref}
+    if allow:
+        form['allow_downgrade'] = 'yes'
+    if force:
+        form['force'] = 'yes'
+    return plan_update(form, None)
 
 
-def setup_update_tag(tag, check_only, caller, client, allow=False):
-    """POST /setup/update {tag?, allow_downgrade?}: bin/update-setup as a job, as the Update page's form runs it."""
+def setup_update_tag(tag, check_only, caller, client, allow=False, force=False):
+    """POST /setup/update {tag?, allow_downgrade?, force?}: bin/update-setup as a job, as the Update page's form runs it."""
     if tag is not None and (not isinstance(tag, str) or not SETUP_TAG.fullmatch(tag)):
         return 400, {'error': 'tag: a setup release tag vX.Y.Z (or none: the newest of its MAJOR version)', 'status': 400}, None
-    plan = plan_update_setup({**({'setup_tag': tag} if tag else {}), **({'allow_downgrade': 'yes'} if allow else {})}, None)
+    plan = plan_update_setup({**({'setup_tag': tag} if tag else {}), **({'allow_downgrade': 'yes'} if allow else {}),
+                              **({'force': 'yes'} if force else {})}, None)
     if check_only:
         code, answer, _ = admin_job(plan, caller, client, check_only=True)
         return code, answer, f'setup-update tag={tag or "newest"} check status={code}'
@@ -8419,7 +8569,7 @@ TESTENV_SCHEMAS = {
                                               'content_too_large', 'client_run_id_conflict', 'tombstones_full',
                                               'host_unconfigured', 'project_unconfigured', 'no_test_target',
                                               'storage_state_unsupported', 'egress_invalid', 'fetch_failed', 'job_running',
-                                              'refused', 'session_ending'],
+                                              'refused', 'session_ending', 'project_scope'],
                    'description': 'a 409/503 the client can act on'},
         'capacity': {'type': 'boolean', 'description': 'true: no room now (memory, disk, run_active, deploy_locked); retry '
                                                        'later. Absent otherwise: retrying the same request does not help.'},
@@ -8427,8 +8577,9 @@ TESTENV_SCHEMAS = {
         'available_mb': {'type': 'integer'}}},
     'Session': {'type': 'object', 'required': ['id', 'project', 'status'], 'properties': {
         'id': {'type': 'string', 'pattern': f'^{TESTENV_SESSION}$'}, 'project': {'type': 'string'},
-        'status': {'type': 'string', 'enum': ['creating', 'ready', 'failed', 'destroying', 'destroyed', 'expired'],
-                   'description': 'expired: reconcile tore it down at expires_at; destroyed: DELETE; failed: creating '
+        'status': {'type': 'string', 'enum': ['pending_memory', 'creating', 'ready', 'failed', 'destroying', 'destroyed', 'expired'],
+                   'description': 'pending_memory: waiting for host RAM to free up (promoted by reconcile); '
+                                  'expired: reconcile tore it down at expires_at; destroyed: DELETE; failed: creating '
                                   'stopped at step (error says why), a new POST replaces it'},
         'db': {'type': 'string', 'description': 'as given: dataset:<name> or backup:<env>'},
         'db_backup': {'type': ['object', 'null'], 'description': 'backup:<env>: the DB backup used (file, env, created_at, bytes)'},
@@ -8442,6 +8593,9 @@ TESTENV_SCHEMAS = {
         'max_expires_at': {'type': 'string', 'format': 'date-time'}, 'active_run': {'type': ['string', 'null']},
         'client_run_id': {'type': ['string', 'null']},
         'host': {'type': 'string', 'description': 'where it runs: local (this host) or the project\'s remote test host'},
+        'php_memory_mb': {'type': ['integer', 'null'], 'description': 'PHP container memory limit (MB) applied to this session'},
+        'php_cpus': {'type': ['number', 'null'], 'description': 'PHP container CPU limit applied to this session'},
+        'cache_mode': {'type': ['string', 'null'], 'enum': ['on', 'off', None], 'description': 'CACHE_MODE written to env/test.env'},
         'host_problem': {'type': ['string', 'null'], 'description': 'set while its remote test host cannot be reached'},
         'egress': {'type': ['array', 'null'], 'items': {'type': 'string'},
                    'description': 'outbound host:port its browser reaches through AUTOTEST_EGRESS_PROXY (null: none)'},
@@ -8462,6 +8616,14 @@ TESTENV_SCHEMAS = {
         'db_reset_by': {'type': ['string', 'null']},
         'db_reset_error': {'type': ['string', 'null'], 'description': 'a reset that failed before it changed anything: '
                                                                      'the session stays ready'},
+        'poisoned': {'type': 'boolean', 'description': 'true when a run stopped on an isolation sentinel check: queue dispatch is paused'},
+        'poisoned_at': {'type': ['string', 'null'], 'format': 'date-time'},
+        'poisoned_by': {'type': ['string', 'null'], 'description': 'the run id that triggered the isolation sentinel failure'},
+        'poisoned_reason': {'type': ['string', 'null'], 'description': 'the isolation sentinel failure reason'},
+        'wait_for_memory': {'type': ['boolean', 'null']},
+        'pending_memory_reason': {'type': ['string', 'null'], 'description': 'why the session is waiting in pending_memory'},
+        'actor': {'type': ['string', 'null'], 'description': 'the caller who created the session'},
+        'audit': {'type': ['array', 'null'], 'items': {'type': 'object'}, 'description': 'recent audit entries for this session'},
         'auto_extended_at': {'type': ['string', 'null'], 'format': 'date-time'},
         'busy_max_expires_at': {'type': ['string', 'null'], 'format': 'date-time',
                                 'description': 'its absolute limit (TEST_SESSION_BUSY_MAX_MINUTES from its creation; '
@@ -8506,6 +8668,8 @@ TESTENV_SCHEMAS = {
         'test_kind': {'type': 'string', 'description': 'e2e or the check kind (make test kind=<kind>)'},
         'selection': {'type': ['object', 'null'], 'description': 'a check kind\'s area, module, asana, changed, suite, case'},
         'projects': {'type': 'array', 'items': {'type': 'string'}, 'description': 'Playwright projects'},
+        'shard': {'type': 'string', 'pattern': '^[1-9][0-9]{0,2}/[1-9][0-9]{0,2}$', 'description': 'Playwright shard (i/N)'},
+        'warnings': {'type': 'array', 'items': {'type': 'string'}, 'description': 'non-fatal selection warnings'},
         'report': {'type': 'string', 'enum': ['add', 'new'], 'description': 'how it wrote the session\'s unified report'},
         'rerun_failed': {'type': 'string', 'description': 'the run whose failed tests it runs again'},
         'rerun_not_run': {'type': 'string', 'description': 'the stopped run whose tests that never started it runs'},
@@ -8525,6 +8689,9 @@ TESTENV_SCHEMAS = {
         'autotest_retried': {'type': 'boolean', 'description': 'make e2e was refused (containers changed since make '
                                                                'autotest-prepare): prepared once more and run again'},
         'memory_mb': {'type': 'integer', 'description': 'its Playwright container\'s memory limit'},
+        'cpus': {'type': 'integer', 'description': 'its Playwright container\'s CPU limit (scaled with workers)'},
+        'actor': {'type': ['string', 'null'], 'description': 'the caller who created the run'},
+        'audit': {'type': ['array', 'null'], 'items': {'type': 'object'}, 'description': 'recent audit entries for this run'},
         'egress': {'type': 'object', 'description': 'what its session\'s egress proxy allowed and refused during it'},
         'live': {'type': ['object', 'null'], 'description': 'while a session\'s e2e run goes on: {tests (finished so far), '
                                                             'failures [{id, title, file, line, project, status, attempts, '
@@ -8567,6 +8734,8 @@ TESTENV_SCHEMAS = {
         **{name: {'type': 'string', 'description': 'a check kind\'s selection (setup refuses one the kind does not take)'}
            for name in ('area', 'module', 'asana', 'changed', 'suite', 'case')},
         'projects': {'type': 'array', 'items': {'type': 'string'}, 'maxItems': 10},
+        'shard': {'type': 'string', 'pattern': '^[1-9][0-9]{0,2}/[1-9][0-9]{0,2}$',
+                  'description': 'Playwright shard (i/N with 1 <= i <= N <= 100)'},
         'report': {'type': 'string', 'enum': ['add', 'new']},
         'rerun_failed': {'type': 'string', 'pattern': '^run-[0-9a-f]{12}$'},
         'rerun_not_run': {'type': 'string', 'pattern': '^run-[0-9a-f]{12}$',
@@ -8578,8 +8747,10 @@ TESTENV_SCHEMAS = {
         'db': {'type': 'string', 'description': 'dataset:<name> or backup:<env>; default the project\'s TEST_DB_DEFAULT'},
         'env_ref': {'type': 'string', 'description': 'a branch, tag or commit of the environment repository'},
         'shop_ref': {'type': 'string', 'description': 'a branch, tag or commit of the code'},
-        'ttl_minutes': {'type': 'integer', 'minimum': 1}, 'client_run_id': {'type': 'string', 'pattern': '^[A-Za-z0-9._:-]{1,100}$'}}},
+        'ttl_minutes': {'type': 'integer', 'minimum': 1}, 'client_run_id': {'type': 'string', 'pattern': '^[A-Za-z0-9._:-]{1,100}$'},
+        'wait_for_memory': {'type': 'boolean', 'description': 'queue the session in pending_memory instead of returning 409 memory when RAM is full'}}},
     'ResetDbRequest': {'type': 'object', 'properties': {}, 'description': 'no body is needed'},
+    'ResumeRequest': {'type': 'object', 'properties': {}, 'description': 'no body is needed'},
     'ExtendRequest': {'type': 'object', 'properties': {'minutes': {'type': 'integer', 'minimum': 1, 'default': 120}}},
     'SnapshotRequest': {'type': 'object', 'required': ['path'], 'properties': {
         'path': {'type': 'string', 'description': 'a path of the site, one leading /'}, 'role': {'const': 'guest'}}},
@@ -8612,16 +8783,18 @@ TESTENV_SCHEMAS = {
 # what the web UI's parity test (tests/test_ui.py) holds each form against.
 TESTENV_REQUESTS = {'/test-sessions': 'SessionRequest', '/test-sessions/{session}/extend': 'ExtendRequest',
                     '/test-sessions/{session}/reset-db': 'ResetDbRequest',
+                    '/test-sessions/{session}/resume': 'ResumeRequest',
                     '/test-sessions/{session}/snapshot': 'SnapshotRequest', '/snapshots': 'SiteSnapshotRequest',
                     '/media-sets/refresh': 'MediaRefreshRequest', '/runs': 'RunRequest', '/runs/cancel': 'CancelKeyRequest'}
 # The request bodies of the server's own actions (admin_request).
 ADMIN_BODIES = {
     '/setup/update': {'type': 'object', 'properties': {
         'tag': {'type': 'string', 'pattern': '^v[0-9]+\\.[0-9]+\\.[0-9]+$', 'description': 'a setup release (bin/update-setup)'},
-        'allow_downgrade': {'type': 'boolean', 'description': 'with tag (or none): also a release that is not a descendant of '
-                                                              'the checkout or lacks a capability a live test session was '
-                                                              'built with (bin/update-setup --allow-downgrade); refused '
-                                                              'without it (409 refused)'},
+        'allow_downgrade': {'type': 'boolean', 'description': 'also a release/ref that is not a descendant of '
+                                                              'the checkout, is an older version, or lacks a capability a '
+                                                              'live test session was built with (--allow-downgrade); '
+                                                              'refused without it (409 refused)'},
+        'force': {'type': 'boolean', 'description': 'allow mutating setup while live test sessions are active (--force)'},
         'ref': {'type': 'string', 'description': 'a branch of origin (origin/master), a tag or a commit id (bin/update --setup-ref)'},
         'check': {'type': 'boolean', 'description': 'only the --check'}}},
     '/server/update': {'type': 'object', 'properties': {
@@ -8726,7 +8899,8 @@ def testenv_openapi():
             schema = {'$ref': f'#/components/schemas/{TESTENV_REQUESTS[route]}'} if route in TESTENV_REQUESTS else {'type': 'object'}
             schema = ADMIN_BODIES.get(route, schema)
             operation['requestBody'] = {'required': route not in ('/test-sessions/{session}/extend',
-                                                                  '/test-sessions/{session}/reset-db', '/setup/update',
+                                                                  '/test-sessions/{session}/reset-db',
+                                                                  '/test-sessions/{session}/resume', '/setup/update',
                                                                   '/server/update'),
                                         'content': {'application/json': {'schema': schema}}}
         paths.setdefault(API_PREFIX + route, {})[method.lower()] = operation
@@ -8869,9 +9043,13 @@ def handler(accounts):
             if self.limited(api):
                 return False
             if api and header.startswith('Bearer '):
-                name = accounts.token_name(header[7:].strip())
+                secret = header[7:].strip()
+                name = accounts.token_name(secret)
                 if name:
                     return 'token', name
+                matched = match_env_token(secret)
+                if matched:
+                    return 'env_token', matched['name']
                 self.failed()
                 return None
             given_user, given_password = '', ''
@@ -8906,6 +9084,40 @@ def handler(accounts):
                 return None
             return found
 
+        def caller_permissions(self, kind, name):
+            if kind == 'env_token':
+                return {'testenv': 'manage', 'overview': 'view', 'projects': 'view'}
+            return accounts.permissions(name, 'tokens' if kind == 'token' else 'users')
+
+        def caller_project_scope(self, kind, name):
+            if kind == 'env_token':
+                for entry in env_project_tokens():
+                    if entry['name'] == name:
+                        return entry['projects']
+                return None
+            if kind == 'token':
+                return accounts.token_projects(name)
+            return None
+
+        @staticmethod
+        def target_project_of(route, places, body):
+            """Target project name for a mutating testenv/project route, or None if not determinable."""
+            if places.get('{project}'):
+                return places['{project}']
+            if isinstance(body, dict) and isinstance(body.get('project'), str) and body['project']:
+                return body['project']
+            sid = places.get('{session}') or (body.get('session') if isinstance(body, dict) else None)
+            if isinstance(sid, str) and re.fullmatch(TESTENV_SESSION, sid):
+                code, info = test_session_helper(['show', ('--id', sid)])
+                if code == 200 and isinstance(info.get('session'), dict):
+                    return info['session'].get('project')
+            rid = places.get('{run}')
+            if isinstance(rid, str) and re.fullmatch(TESTENV_RUN, rid):
+                code, info = test_session_helper(['run-show', ('--id', rid)])
+                if code == 200 and isinstance(info.get('run'), dict):
+                    return info['run'].get('project')
+            return None
+
         def api_get(self, path, query):
             route, _, _ = testenv_route(self.command if self.command != 'HEAD' else 'GET', path)
             if route is not None:
@@ -8914,7 +9126,7 @@ def handler(accounts):
             if not found:
                 return
             kind, name = found
-            code, data = api_answer(path, query, kind, name, accounts.permissions(name, 'tokens' if kind == 'token' else 'users'))
+            code, data = api_answer(path, query, kind, name, self.caller_permissions(kind, name))
             self.api_logged(kind, name, code)
             self.json_reply(code, data)
 
@@ -8929,7 +9141,7 @@ def handler(accounts):
             if not found:
                 return
             kind, name = found
-            permissions = accounts.permissions(name, 'tokens' if kind == 'token' else 'users')
+            permissions = self.caller_permissions(kind, name)
             section = ROUTE_SECTIONS.get(route, 'testenv')
             if PERMISSION_LEVELS.index(permissions.get(section, '')) < PERMISSION_LEVELS.index(level):
                 self.api_logged(kind, name, 403)
@@ -8950,6 +9162,19 @@ def handler(accounts):
                 except (ValueError, RecursionError):
                     self.api_logged(kind, name, 400)
                     return self.json_reply(400, {'error': 'the body is not JSON (or nested too deeply)', 'status': 400})
+                scope = self.caller_project_scope(kind, name)
+                if scope is not None:
+                    if route in ('/setup/update', '/server/update'):
+                        self.api_logged(kind, name, 403)
+                        return self.json_reply(403, {'error': f'token {name} is project-scoped ({", ".join(sorted(scope))}) '
+                                                              'and cannot run host-wide updates', 'status': 403,
+                                                     'reason': 'project_scope'})
+                    target_project = self.target_project_of(route, places, body)
+                    if target_project and target_project not in scope:
+                        self.api_logged(kind, name, 403)
+                        return self.json_reply(403, {'error': f'token {name} is scoped to {", ".join(sorted(scope))}, '
+                                                              f'not {target_project}', 'status': 403,
+                                                     'reason': 'project_scope'})
             if route == '/runs/{run}/artifacts/{name}':
                 manage = PERMISSION_LEVELS.index(permissions.get('testenv', '')) >= PERMISSION_LEVELS.index('manage')
                 return self.api_artifact(kind, name, places['{run}'], places['{name}'], manage)
@@ -8958,7 +9183,7 @@ def handler(accounts):
                 argv = ['sudo', '-n', str(LIBRARY / 'bin/test-session'), 'session-report', f'--id={places["{session}"]}',
                         '--format=zip', *(['--manage'] if manage else [])]
                 return self.api_stream(kind, name, argv, f'{places["{session}"]}-report.zip')
-            caller = f'{kind}:{name}'
+            caller = f'{"token" if kind in ("token", "env_token") else kind}:{name}'
             audit_kind = ('setup' if route.startswith('/setup/') else 'server' if route.startswith('/server/') else 'project') \
                 if route in ROUTE_SECTIONS else 'testenv'
             if method != 'GET':
@@ -9514,9 +9739,13 @@ def handler(accounts):
             if any(not GROUP_ID.fullmatch(group) for group in groups):
                 raise Invalid('Invalid group.')
             disabled = form.get('disabled') == '1'
+            raw_projects = [item for item in re.split(r'[\s,]+', form.get('projects', '').strip()) if item]
+            if any(not NAME.fullmatch(item) for item in raw_projects):
+                raise Invalid('Projects: valid project names separated by spaces or commas.')
             what = (f'token {token}: {"created" if new else "saved"} groups={",".join(sorted(groups)) or "-"} '
-                    f'disabled={"yes" if disabled else "no"}')
-            text = self.change(name, what, lambda: accounts.save_token(token, new, groups, disabled))
+                    f'disabled={"yes" if disabled else "no"}'
+                    + (f' projects={",".join(sorted(set(raw_projects)))}' if raw_projects else ''))
+            text = self.change(name, what, lambda: accounts.save_token(token, new, groups, disabled, raw_projects))
             if text:
                 return self.reply(200, page.token_shown(token, text, accounts.snapshot()))
             self.redirect(f'/tokens/{quote(token)}?saved=1')

@@ -144,10 +144,12 @@ CHECK_KIND = re.compile(r'[a-z][a-z0-9-]{0,39}')
 SELECTORS = ('area', 'module', 'asana', 'changed', 'suite', 'case')  # make test kind=<kind>'s selection arguments
 SELECTOR_VALUE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._#:@/^~-]{0,199}')
 PLAYWRIGHT_PROJECT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,39}')
+SHARD = re.compile(r'([1-9][0-9]{0,2})/([1-9][0-9]{0,2})')
 REPORT_MODES = ('add', 'new')
 REPORT_DIRECTORY = 'report'  # the unified run report (tf report), below .generated/test/data/playwright; kept across runs
 FRAMEWORK_CONTENT = ('modules', 'core', 'theme', 'mocks')  # a tests_ref's spec directories (data only)
 CONTAINERS_CHANGED = 'containers changed since make autotest-prepare'
+ISOLATION_SENTINEL = 'ISOLATED RUN STOPPED'  # isolation sentinel failure: session is poisoned, pause queue until reset-db/resume
 # workers "auto", the rule of the test hosts' old runner: 3, 4 for the shared suites (project candidate only) or project
 # specs of the front office only; one less when MemAvailable is under AUTO_LOW_MB, or when the session's previous run
 # was OOM-killed or left the host under AUTO_DROP_MB; then as many as the memory gate allows (at least 1).
@@ -158,6 +160,7 @@ CODE_ID = re.compile(r'\[CODE\] ([A-Za-z0-9][A-Za-z0-9._:-]{0,99})')  # a test's
 PATTERN_LIMIT = 1000
 DEFAULTS = {'TEST_SESSION_RESERVE_MB': 2048, 'TEST_SESSION_DISK_MB': 5120, 'TEST_SESSION_TTL_MINUTES': 120,
             'TEST_SESSION_MAX_MINUTES': 360, 'TEST_RUN_TIMEOUT_MINUTES': 60, 'TEST_RUN_MEMORY_MB': 1024, 'TEST_RUN_CPUS': 2,
+            'TEST_RUN_CPUS_MAX': 8,
             'TEST_RUN_DISK_MB': 1024, 'TEST_RUN_ARTIFACTS_MB': 200, 'TEST_RUNS_TOTAL_MB': 2048, 'TEST_RUN_KEEP_DAYS': 7,
             'TEST_STORAGE_STATE_MAX_AGE': 900, 'TEST_SNAPSHOT_TIMEOUT': 240, 'TEST_SPECS_FILES': 5000, 'TEST_SPECS_MB': 50,
             'TEST_CONTENT_FILES': 400000, 'TEST_CONTENT_MB': 4096, 'TEST_DISK_FLOOR_MB': 4096, 'TEST_LOG_MB': 20,
@@ -272,7 +275,14 @@ SETTING_TEXTS = {
     'TEST_RUN_MEMORY_MB': 'Memory (MB) of a run\'s Playwright container; a session takes the value at its create.',
     'TEST_RUN_WORKER_MEMORY_MB': 'Memory (MB) each Playwright worker beyond the first adds to a run\'s container '
                                  '(a run of N workers gets TEST_RUN_MEMORY_MB + (N-1) × this, checked when it starts).',
-    'TEST_RUN_CPUS': 'CPUs of a run\'s Playwright container.',
+    'TEST_RUN_CPUS': 'Base CPUs of a run\'s Playwright container (scaled to workers + 1 up to TEST_RUN_CPUS_MAX).',
+    'TEST_RUN_CPUS_MAX': 'Maximum CPUs a multi-worker Playwright container may scale to (1–64; default 8).',
+    'TEST_CACHE_MODE': 'on (default): enables PHP OPcache/Smarty caching (CACHE_MODE=on) in test sessions; off disables it.',
+    'TEST_HOST_RESOURCES': 'Per-host resource profile overrides (semicolon/space-separated host:key=val,key=val; keys: '
+                           'php_memory_mb, database_memory_mb, webserver_memory_mb, proxy_memory_mb, cron_memory_mb, '
+                           'mailpit_memory_mb, mock_memory_mb, php_cpus, database_cpus, webserver_cpus, proxy_cpus, '
+                           'cron_cpus, mailpit_cpus, mock_cpus, playwright_memory_mb, playwright_worker_memory_mb, '
+                           'playwright_cpus, playwright_cpus_max, cache_mode).',
     'TEST_PHP_CPUS': 'CPUs of a session\'s php-fpm container (1–64); a session takes the value at its create.',
     'TEST_DATABASE_CPUS': 'CPUs of a session\'s database container (1–64); a session takes the value at its create.',
     'TEST_WEBSERVER_CPUS': 'CPUs of a session\'s web server container (0.05–64); a session takes the value at its create.',
@@ -313,9 +323,86 @@ PROJECT_SETTINGS = {'TEST_URL': 'The address a project environment\'s stage/live
 SETTING_KEY = re.compile(r'TEST_[A-Z0-9_]{1,80}')
 
 
+HOST_RESOURCE_KEYS = {
+    'php_memory_mb': 'TEST_PHP_MEMORY_MB',
+    'database_memory_mb': 'TEST_DATABASE_MEMORY_MB',
+    'webserver_memory_mb': 'TEST_WEBSERVER_MEMORY_MB',
+    'proxy_memory_mb': 'TEST_PROXY_MEMORY_MB',
+    'cron_memory_mb': 'TEST_CRON_MEMORY_MB',
+    'mailpit_memory_mb': 'TEST_MAILPIT_MEMORY_MB',
+    'mock_memory_mb': 'TEST_MOCK_MEMORY_MB',
+    'php_cpus': 'TEST_PHP_CPUS',
+    'database_cpus': 'TEST_DATABASE_CPUS',
+    'webserver_cpus': 'TEST_WEBSERVER_CPUS',
+    'proxy_cpus': 'TEST_PROXY_CPUS',
+    'cron_cpus': 'TEST_CRON_CPUS',
+    'mailpit_cpus': 'TEST_MAILPIT_CPUS',
+    'mock_cpus': 'TEST_MOCK_CPUS',
+    'playwright_memory_mb': 'TEST_RUN_MEMORY_MB',
+    'playwright_worker_memory_mb': 'TEST_RUN_WORKER_MEMORY_MB',
+    'playwright_cpus': 'TEST_RUN_CPUS',
+    'playwright_cpus_max': 'TEST_RUN_CPUS_MAX',
+    'cache_mode': 'TEST_CACHE_MODE',
+}
+
+
+def parse_host_resources(text):
+    """Parse TEST_HOST_RESOURCES into {host: {TEST_KEY: typed_value}}; ValueError on any invalid entry."""
+    profiles = {}
+    for chunk in re.split(r'[;\s]+', (text or '').strip()):
+        if not chunk:
+            continue
+        if ':' not in chunk:
+            raise ValueError(f'{chunk[:80]!r}: expected host:key=value,key=value')
+        host, _, body = chunk.partition(':')
+        host = host.lower()
+        if not re.fullmatch(r'[a-z0-9.:-]{1,253}', host) or not body:
+            raise ValueError(f'{chunk[:80]!r}: invalid host name or empty overrides')
+        target = profiles.setdefault(host, {})
+        for pair in body.split(','):
+            if '=' not in pair:
+                raise ValueError(f'{pair[:80]!r}: expected key=value')
+            key, _, raw = pair.partition('=')
+            setting_key = HOST_RESOURCE_KEYS.get(key)
+            if not setting_key:
+                raise ValueError(f'{key!r}: unknown host resource key')
+            problem = setting_problem(setting_key, raw)
+            if problem:
+                raise ValueError(f'{host}:{key}={raw}: {problem}')
+            if setting_key == 'TEST_CACHE_MODE':
+                target[setting_key] = raw
+            elif setting_key in SESSION_CPU_SETTINGS and setting_key not in WHOLE_CPU_SETTINGS:
+                target[setting_key] = float(raw)
+            else:
+                target[setting_key] = int(raw)
+    return profiles
+
+
+def host_settings(host=None, base=None):
+    """Effective settings for a session host ('local' or remote hostname): global settings() plus TEST_CACHE_MODE and
+    any matching per-host overrides from TEST_HOST_RESOURCES."""
+    values = dict(base if base is not None else settings())
+    text = config_text()
+    mode = env_value_of(text, 'TEST_CACHE_MODE')
+    values['TEST_CACHE_MODE'] = mode if mode in ('on', 'off') else 'on'
+    raw = env_value_of(text, 'TEST_HOST_RESOURCES')
+    if raw:
+        with contextlib.suppress(ValueError):
+            profiles = parse_host_resources(raw)
+            name = (host or 'local').lower()
+            if name in profiles:
+                values.update(profiles[name])
+    return values
+
+
+def cache_mode(limits):
+    """CACHE_MODE written to env/test.env: 'on' by default (OPcache/Smarty enabled), 'off' when configured off."""
+    return 'off' if limits.get('TEST_CACHE_MODE') == 'off' else 'on'
+
+
 def setting_problem(key, text):
     """None when text is a valid value of key, else what is wrong."""
-    if key in WHOLE_CPU_SETTINGS:
+    if key in WHOLE_CPU_SETTINGS or key in ('TEST_RUN_CPUS', 'TEST_RUN_CPUS_MAX'):
         return None if re.fullmatch(r'[0-9]{1,2}', text) and 1 <= int(text) <= 64 else 'a whole number of CPUs (1–64)'
     if key in SESSION_CPU_SETTINGS:
         return None if re.fullmatch(r'[0-9]{1,2}(?:\.[0-9]{1,2})?', text) and 0.05 <= float(text) <= 64 else \
@@ -325,6 +412,14 @@ def setting_problem(key, text):
         return None if re.fullmatch(r'[0-9]{1,5}', text) and low <= int(text) <= high else f'whole MB ({low}–{high})'
     if key in DEFAULTS:
         return None if re.fullmatch(r'[0-9]{1,9}', text) else 'a whole number (0–999999999)'
+    if key == 'TEST_CACHE_MODE':
+        return None if text in ('on', 'off') else 'on or off'
+    if key == 'TEST_HOST_RESOURCES':
+        try:
+            parse_host_resources(text)
+        except ValueError as error:
+            return str(error)
+        return None
     if key == 'TEST_HOST_ROLE':
         return None if text == 'dedicated' else 'dedicated (or empty)'
     if key == 'TEST_TARGET_DEFAULT':
@@ -379,9 +474,11 @@ def settings_view():
     rows = []
     for key, description in SETTING_TEXTS.items():
         given = env_value_of(text, key)
-        default = DEFAULTS.get(key)
+        default = 'on' if key == 'TEST_CACHE_MODE' else DEFAULTS.get(key)
+        effective = (limits[key] if key in DEFAULTS else
+                     (given if given in ('on', 'off') else 'on') if key == 'TEST_CACHE_MODE' else (given or None))
         rows.append({'key': key, 'value': given, 'default': default,
-                     'effective': limits[key] if key in DEFAULTS else (given or None), 'description': description,
+                     'effective': effective, 'description': description,
                      'problem': setting_problem(key, given) if given else None})
     for key, (project, environment, kind) in project_setting_keys().items():
         given = env_value_of(text, key)
@@ -540,6 +637,13 @@ def run_workers(request, root, commit, auto=False):
 def run_memory_mb(limits, workers):
     """A run's Playwright memory limit: TEST_RUN_MEMORY_MB, and TEST_RUN_WORKER_MEMORY_MB for each further worker."""
     return limits['TEST_RUN_MEMORY_MB'] + (workers - 1) * limits['TEST_RUN_WORKER_MEMORY_MB']
+
+
+def run_cpus(limits, workers):
+    """A run's Playwright CPU limit: scaled with workers (workers + 1), at least TEST_RUN_CPUS, capped by TEST_RUN_CPUS_MAX."""
+    base = max(1, int(limits['TEST_RUN_CPUS']))
+    cap = max(base, int(limits.get('TEST_RUN_CPUS_MAX', DEFAULTS['TEST_RUN_CPUS_MAX'])))
+    return min(cap, max(base, int(workers) + 1))
 
 
 def session_memory(limits):
@@ -1165,10 +1269,11 @@ def sync_down(log, app, fetch):
 
 def remote_clear(app, relative):
     """Empty a directory below .generated on the remote test target (a run's results), as clear_results does here: the
-    unified run report (report/) stays."""
+    unified run report (report/) stays, except stale live inbox files (inbox/e2e)."""
     target = shlex.quote(remote_of(Path(app) / relative))
+    inboxes = ' '.join(f'{target}/{name}/inbox/e2e' for name in LIVE_INBOXES)
     return ssh_answer(f'mkdir -p -- {target} && find {target} -mindepth 1 -maxdepth 1 ! -name {REPORT_DIRECTORY} '
-                      '-exec rm -rf -- {} +')[0] == 0
+                      f'-exec rm -rf -- {{}} + && rm -rf -- {inboxes}')[0] == 0
 
 
 def remote_make_script(app, target, values):
@@ -2242,15 +2347,34 @@ def archive_session(project):
     return not os.path.lexists(directory)
 
 
+def audit_entry(action, actor, **extra):
+    """One structured audit entry recorded on a session or run."""
+    return {'at': iso(now()), 'action': action, 'actor': actor or '-', **{k: v for k, v in extra.items() if v is not None}}
+
+
+def append_audit(existing, action, actor, **extra):
+    """Append an audit entry, keeping the newest 50."""
+    entries = list(existing) if isinstance(existing, list) else []
+    entries.append(audit_entry(action, actor, **extra))
+    return entries[-50:]
+
+
 def public_session(data):
     shown = {key: data.get(key) for key in ('id', 'project', 'status', 'db', 'db_backup', 'env_ref', 'env_commit', 'env_branch',
                                             'tests_commit', 'tests_source', 'shop_ref', 'shop_ref_used', 'shop_commit',
                                             'shop_source',
-                                            'shop_dropped', 'step', 'error', 'created_by', 'active_run', 'domain',
-                                            'client_run_id', 'memory_mb', 'playwright_memory_mb', 'host_problem',
+                                            'shop_dropped', 'step', 'error', 'created_by', 'destroyed_by', 'active_run', 'domain',
+                                            'client_run_id', 'memory_mb', 'playwright_memory_mb', 'php_memory_mb', 'php_cpus',
+                                            'cache_mode', 'host_problem',
                                             'egress', 'egress_source', 'fetch_note', 'media', 'setup', 'setup_rebuilt',
                                             'framework', 'diagnostics', 'cleanup', 'ttl_minutes', 'auto_extensions', 'db_resets',
-                                            'db_reset_step', 'db_reset_by', 'db_reset_error')}
+                                            'db_reset_step', 'db_reset_by', 'db_reset_error', 'poisoned_by', 'poisoned_reason',
+                                            'wait_for_memory', 'pending_memory_reason', 'needed_mb', 'audit')}
+    shown['actor'] = data.get('actor') or data.get('created_by')
+    shown['poisoned'] = bool(data.get('poisoned'))
+    shown['poisoned_at'] = iso(data.get('poisoned_at'))
+    if isinstance(shown.get('poisoned_reason'), str):
+        shown['poisoned_reason'] = redact(shown['poisoned_reason'])
     shown['db_reset_at'] = iso(data.get('db_reset_at'))
     shown['db_reset_started_at'] = iso(data.get('db_reset_started_at'))
     shown['autotest_prepared_at'] = iso(data.get('autotest_prepared_at'))
@@ -2404,6 +2528,7 @@ def create(options):
         return public_session(known), False
     docker_directory(root)
     remote = test_target(root)
+    limits = host_settings(remote.get('host') or 'local')
     if remote:
         remote_separation(remote)
     else:
@@ -2433,31 +2558,50 @@ def create(options):
             return public_session(known), False
         if deploy_running(root):
             raise Refusal(409, f'a deploy of {options.project} is running; try again when it has finished', 'deploy_locked')
+        pending_memory = None
         with on_host(remote):  # the gates measure the host the session runs on
-            session_gates(limits, sum(1 for item in sessions() if item.get('status') == 'creating'
-                                      and (item.get('remote') or {}).get('host') == remote.get('host')))
+            creating_same = sum(1 for item in sessions() if item.get('status') == 'creating'
+                                and (item.get('remote') or {}).get('host') == remote.get('host'))
+            try:
+                session_gates(limits, creating_same)
+            except Refusal as refusal:
+                if refusal.answer.get('reason') == 'memory' and getattr(options, 'wait_for_memory', False):
+                    disk_gate(limits['TEST_SESSION_DISK_MB'])
+                    pending_memory = refusal.answer
+                else:
+                    raise
         directory = session_dir(options.project)
         if not archive_session(options.project):
             raise Refusal(503, f'the previous session of {options.project} is still being removed', 'cleanup_pending')
         directory.mkdir(parents=True, mode=0o750)
         moment = now()
-        data = {'id': 'ts-' + secrets.token_hex(6), 'project': options.project, 'status': 'creating', 'db': options.db,
+        status = 'pending_memory' if pending_memory else 'creating'
+        data = {'id': 'ts-' + secrets.token_hex(6), 'project': options.project, 'status': status, 'db': options.db,
                 'db_backup': backup,
                 'env_ref': options.env_ref or branch, 'env_commit': commit, 'env_branch': branch,
                 # Known now when env_ref is trusted (the specs are that commit's); else once creating has fetched them.
                 'tests_commit': commit if (trusted_ref or not options.env_ref) else None,
                 'shop_ref': options.shop_ref, 'created_at': moment, 'expires_at': moment + ttl * 60, 'ttl_minutes': ttl,
-                'created_by': options.by, 'step': 'queued', 'client_run_id': client, 'format': SESSION_FORMAT,
+                'created_by': options.by, 'actor': options.by,
+                'step': 'waiting for memory' if pending_memory else 'queued',
+                'client_run_id': client, 'format': SESSION_FORMAT,
+                'wait_for_memory': bool(getattr(options, 'wait_for_memory', False)) or None,
+                'pending_memory_reason': pending_memory['error'] if pending_memory else None,
+                'needed_mb': pending_memory.get('needed_mb') if pending_memory else None,
                 'memory_mb': session_memory_mb(limits), 'playwright_memory_mb': limits['TEST_RUN_MEMORY_MB'],
+                'php_memory_mb': session_memory(limits)['PHP'], 'php_cpus': float(session_cpus(limits)['PHP']),
+                'cache_mode': cache_mode(limits),
                 # Where it runs, fixed at its creation (a later change of the test target moves the next session).
                 'host': remote.get('host') or 'local', 'remote': remote or None,
                 # Its outbound allowlist, fixed at its creation from its trusted commit (empty: fully closed).
                 'egress': egress['entries'] or None, 'egress_deny': egress['deny'] or None,
                 'egress_source': {key: egress[key] for key in ('path', 'commit', 'listed', 'denied', 'enabled')},
-                'fetch_note': '; '.join(fetch_notes) or None, 'setup': setup_version()}
+                'fetch_note': '; '.join(fetch_notes) or None, 'setup': setup_version(),
+                'audit': [audit_entry('create', options.by, status=status)]}
         write_json(directory / 'session.json', data)
-        data['worker'] = identity(detach('create-worker', f'--id={data["id"]}'))
-        write_json(directory / 'session.json', data)
+        if not pending_memory:
+            data['worker'] = identity(detach('create-worker', f'--id={data["id"]}'))
+            write_json(directory / 'session.json', data)
     return public_session(data), True
 
 
@@ -2524,7 +2668,7 @@ def content_settings(content, data=None):
 
 def session_env(limits, content, data=None):
     """env/test.env of a session: no host route or published port, no cron schedule, its container limits, session mode."""
-    lines = ['TEST_TLS=self-signed', 'TEST_HOST_ROUTE=off', 'CRON_SCHEDULE=off',
+    lines = ['TEST_TLS=self-signed', 'TEST_HOST_ROUTE=off', 'CRON_SCHEDULE=off', f'CACHE_MODE={cache_mode(limits)}',
              *[f'{name}_MEMORY={size}m' for name, size in session_memory(limits).items() if name != 'DOCTRINE'],
              *[f'{name}_CPUS={cpus}' for name, cpus in session_cpus(limits).items() if name != 'DOCTRINE'],
              f'PLAYWRIGHT_MEMORY={limits["TEST_RUN_MEMORY_MB"]}m', f'PLAYWRIGHT_CPUS={limits["TEST_RUN_CPUS"]}']
@@ -2692,7 +2836,7 @@ def create_worker(identifier):
             held = update_hold()
     RECORDER['record'] = session_recorder(project, identifier)
     HOST.update(data.get('remote') or {})  # its whole life on the host it was created for
-    limits = settings()
+    limits = host_settings(data.get('host'))
     root = build_root(project)
     tree, content = directory / 'repo', directory / 'content'
     found = DATASET.fullmatch(data['db'])
@@ -2900,12 +3044,31 @@ CONTINUATION = re.compile(r'(?:\s|#\d|Stack trace:|PHP Stack trace:|PHP\s+\d+\.|
 # pool warnings and errors and a child that exited.
 ERROR_ENTRY = re.compile(r'\b[\w-]+\.(?:ERROR|CRITICAL|ALERT|EMERGENCY):|^\*ERROR\*|\b(?:Fatal error|Parse error|Catchable fatal error)\b|'
                          r'\bUncaught\b|\bWARNING: \[pool |\bNOTICE: .*\bchild\b.*\bexited\b|(?:^|\]\s)(?:ERROR|ALERT): ')
+CODE_EXTENSION = re.compile(r'\.(?:php|tpl|twig|js|mjs|cjs|ts|tsx|jsx|css|scss|less|yml|yaml|json|xml|sql|html|htm|'
+                            r'inc|phtml)(?![A-Za-z0-9])', re.I)
+IDENTIFIER_CAMEL = re.compile(r'^(?:[A-Za-z][a-z]+|[A-Z]{2,}(?=[A-Z][a-z]))'
+                              r'(?:[A-Z][a-z]+|[A-Z]{2,}(?=[A-Z][a-z]|$)|_[A-Za-z][a-z]+)+$')
+IDENTIFIER_WORDS = re.compile(r'^(?:[a-z]{2,}(?:[_-][a-z]{2,})+|[A-Z]{2,}(?:_[A-Z]{2,})+)$')
+
+
+def redact_long_token(match):
+    """Redact >=40-char secret-shaped tokens without clobbering code/template filenames or pure-alphabetic
+    CamelCase / snake_case / kebab-case identifiers."""
+    value = match.group(0)
+    if CODE_EXTENSION.match(match.string, match.end()):
+        return value
+    if IDENTIFIER_CAMEL.fullmatch(value) or IDENTIFIER_WORDS.fullmatch(value):
+        return value
+    return '***'
+
+
 SHOP_LOG_SECRETS = (
     (re.compile(r'(?i)("[^"\s]*(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|authorization|cookie|'
                 r'session)[^"\s]*"\s*:\s*)("(?:[^"\\]|\\.)*"|[^,}\s]+)'), r'\1"***"'),
     (re.compile(r'(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}'), r'\1 ***'),
     (re.compile(r'(?i)\b(PHPSESSID|[a-z0-9_]*session[_-]?id|sid|PrestaShop-[0-9a-f]{8,})(\s*[=:]\s*)[^\s;,&"\']+'), r'\1\2***'),
-    (re.compile(r'\b[A-Za-z0-9_-]{40,}\b'), '***'),  # a long token-shaped value
+    (re.compile(r'\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b'), '***'),  # JWT
+    (re.compile(r'\b[A-Za-z0-9_-]{40,}\b'), redact_long_token),  # a long token-shaped value
 )
 
 
@@ -3422,12 +3585,17 @@ def destroy(identifier, by, reason='destroyed', wait=False):
     cancel_queue(identifier, f'its session {identifier} was ended', by)  # the runs waiting for it never start
     if data['status'] in ('destroyed', 'expired', 'failed'):
         return public_session(data)
+    if data['status'] == 'pending_memory':
+        ended = update_session(data['project'], identifier, ('pending_memory',), status=reason, step=None,
+                               ended_at=now(), destroyed_by=by, end_reason=reason, pending_memory_reason=None,
+                               audit=append_audit(data.get('audit'), 'destroy', by, reason=reason)) or data
+        return public_session(ended)
     if data['status'] == 'destroying' and alive(data.get('worker')) and not wait:
         return public_session(data)
     creating = data['status'] == 'creating' or resetting(data)  # the worker of a create or of a database reset
     data = update_session(data['project'], identifier, ('creating', 'ready', 'destroying'), status='destroying',
                           step='destroy', destroyed_by=by, end_reason=data.get('end_reason') if data['status'] == 'destroying'
-                          else reason) or data
+                          else reason, audit=append_audit(data.get('audit'), 'destroy', by, reason=reason)) or data
     if creating:
         stop_worker(data.get('worker'))
     # Its command too (a clone, make), here and now: the background teardown must not race a make that still runs.
@@ -3467,16 +3635,17 @@ def destroy_worker(identifier):
                                cleanup=TEARDOWN_PROBLEM.get('text') or 'the teardown is not complete; reconcile tries again')
 
 
-def extend(identifier, minutes):
+def extend(identifier, minutes, by='-'):
     limits = settings()
     data = find_session(identifier)
-    if data['status'] not in ('creating', 'ready'):
+    if data['status'] not in ('creating', 'ready', 'pending_memory'):
         raise Refusal(409, f'session {identifier} is {data["status"]}', 'session_ended')
     if not 1 <= minutes <= limits['TEST_SESSION_MAX_MINUTES']:
         raise Refusal(400, f'minutes: 1–{limits["TEST_SESSION_MAX_MINUTES"]}')
     ceiling = data['created_at'] + limits['TEST_SESSION_MAX_MINUTES'] * 60
     expires = max(data['expires_at'], min(ceiling, max(data['expires_at'], now()) + minutes * 60))
-    changed = update_session(data['project'], identifier, ('creating', 'ready'), expires_at=expires)
+    changed = update_session(data['project'], identifier, ('creating', 'ready', 'pending_memory'), expires_at=expires,
+                             audit=append_audit(data.get('audit'), 'extend', by, minutes=minutes))
     if not changed:
         raise Refusal(409, f'session {identifier} has ended', 'session_ended')
     return public_session(changed)
@@ -3518,7 +3687,7 @@ def reset_db(identifier, by):
         if resetting(current):
             raise Refusal(409, f'session {identifier} is already resetting its database', 'reset_in_progress')
         current.update(step=RESET_STEP, db_reset_step=None, db_reset_by=by, db_reset_started_at=now(), db_reset_error=None,
-                       worker=None)
+                       worker=None, audit=append_audit(current.get('audit'), 'reset-db', by))
         write_json(session_dir(project) / 'session.json', current)
     # A run may have taken the slot between the look above and the claim; start_queued checks the claim under the runs'
     # lock, so after the claim no more can: this look is final.
@@ -3618,7 +3787,8 @@ def reset_db_worker(identifier):
         if unsteady_stack:
             raise RuntimeError(f'the session\'s stack is not steady: {unsteady_stack} - see the session log')
         if not update_session(project, identifier, ('ready',), step=None, db_reset_step=None, db_reset_at=now(),
-                              db_resets=int(data.get('db_resets') or 0) + 1, db_reset_error=None, worker=None, command=None):
+                              db_resets=int(data.get('db_resets') or 0) + 1, db_reset_error=None, worker=None, command=None,
+                              poisoned=False, poisoned_at=None, poisoned_by=None, poisoned_reason=None):
             return  # destroyed meanwhile: its destroy cleans up
         say(log, 'database reset done')
     except Cancelled:
@@ -3649,6 +3819,22 @@ def reset_db_worker(identifier):
     with contextlib.suppress(Refusal, OSError, RuntimeError, subprocess.SubprocessError):
         idle_again(identifier, settings())
         start_queued(identifier)
+
+
+def resume_session(identifier, by):
+    """Clear a poisoned session's paused state (POST /test-sessions/{id}/resume) and resume dispatching queued runs."""
+    data = find_session(identifier)
+    project = data['project']
+    if data['status'] != 'ready':
+        raise Refusal(409, f'session {identifier} is {data["status"]}', 'session_not_ready')
+    if resetting(data):
+        raise Refusal(409, f'session {identifier} is resetting its database', 'reset_in_progress')
+    update_session(project, identifier, ('ready',), poisoned=False, poisoned_at=None, poisoned_by=None, poisoned_reason=None,
+                   audit=append_audit(data.get('audit'), 'resume', by))
+    say(session_dir(project) / 'log', f'queue resumed by {by}')
+    with contextlib.suppress(Refusal, OSError, RuntimeError, subprocess.SubprocessError):
+        start_queued(identifier)
+    return public_session(find_session(identifier))
 
 
 # --- Runs ------------------------------------------------------------------------------------------
@@ -3829,7 +4015,7 @@ def autotest_fields(request, session):
         chosen[name] = value
     if kind != 'e2e':
         for key in ('grep', 'grep_invert', 'files', 'patch', 'projects', 'rerun_failed', 'rerun_not_run', 'tests_ref',
-                    'storage_states', 'workers'):
+                    'storage_states', 'workers', 'shard'):
             if request.get(key) is not None:
                 raise Refusal(400, f'{key} goes with kind e2e; a check kind is narrowed by '
                                    f'{", ".join(SELECTORS)}')
@@ -3880,6 +4066,29 @@ def check_files(files):
     return files
 
 
+def check_shard(value):
+    """Validate optional Playwright shard string i/N with 1 <= i <= N <= 100."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise Refusal(400, 'shard: i/N with 1 <= i <= N <= 100 (e.g. 1/4)')
+    match = SHARD.fullmatch(value)
+    if not match or not (1 <= int(match[1]) <= int(match[2]) <= 100):
+        raise Refusal(400, 'shard: i/N with 1 <= i <= N <= 100 (e.g. 1/4)')
+    return value
+
+
+def alone_warning(projects):
+    """Warn when Playwright projects include 'project' or 'candidate' without its '-alone' counterpart."""
+    if not isinstance(projects, list) or not projects:
+        return None
+    missing = [f'{name}-alone' for name in ('project', 'candidate') if name in projects and f'{name}-alone' not in projects]
+    if not missing:
+        return None
+    joined = ', '.join(missing)
+    return f'projects omits {joined}: serial tests in {joined} will not run'
+
+
 def read_storage_states(request, environment):
     """{role: the file's text} of the request's storage_states (Vault's handoff files), each checked as root: a regular
     file (opened without following a symlink), at most STATE_LIMIT bytes, written within TEST_STORAGE_STATE_MAX_AGE
@@ -3926,7 +4135,7 @@ def run_dir(identifier):
 # What "view" sees of a run that used storage states: its outcome in numbers, never text a page could have put there.
 VIEW_ONLY = ('id', 'kind', 'status', 'target', 'project', 'environment', 'session', 'client_run_id', 'summary', 'roles',
              'created_at', 'started_at', 'finished_at', 'executed', 'env_commit', 'tests_commit', 'workers', 'test_kind',
-             'position', 'report')
+             'position', 'report', 'shard')
 
 
 def public_run(data, full=True, positions=None):
@@ -3936,11 +4145,12 @@ def public_run(data, full=True, positions=None):
                                             'env_ref', 'env_commit', 'tests_commit', 'shop_commit', 'grep', 'grep_invert',
                                             'files', 'deploy_check', 'stage_write_safe', 'patch_sha256', 'patch_files', 'oom',
                                             'client_run_id', 'step', 'error', 'errors', 'summary', 'tests', 'artifacts',
-                                            'created_by', 'roles', 'path', 'snapshot', 'workers', 'memory_mb', 'egress',
-                                            'tests_counts', 'artifacts_total', 'resources', 'note', 'test_kind',
-                                            'selection', 'projects', 'report', 'rerun_failed', 'rerun_not_run', 'tests_ref',
+                                            'created_by', 'roles', 'path', 'snapshot', 'workers', 'memory_mb', 'cpus', 'egress',
+                                            'tests_counts', 'artifacts_total', 'resources', 'note', 'warnings', 'test_kind',
+                                            'selection', 'projects', 'report', 'shard', 'rerun_failed', 'rerun_not_run', 'tests_ref',
                                             'tests_source', 'specs_commit', 'workers_auto', 'queue_note',
-                                            'memory_available_min_mb', 'autotest_retried', 'not_run', 'end_reason')}
+                                            'memory_available_min_mb', 'autotest_retried', 'not_run', 'end_reason', 'audit')}
+    shown['actor'] = data.get('actor') or data.get('created_by')
     shown['host'] = data.get('host') or 'local'
     if data.get('waiting') and data.get('status') == 'queued' and data.get('session'):
         shown['position'] = (positions if positions is not None else queue_positions(data['session'])).get(data['id'])
@@ -4200,7 +4410,8 @@ def live_failures(identifier, data):
     if session.get('remote'):
         return None
     results = session_results(session)
-    started = data.get('started_at') or data.get('created_at') or 0
+    started = data.get('e2e_started_at') or data.get('started_at') or data.get('created_at') or 0
+    cutoff = started if data.get('e2e_started_at') else started - 1
     if results is None:
         return None
     directory = run_dir(identifier)
@@ -4220,7 +4431,7 @@ def live_failures(identifier, data):
                 for name in names[:LIVE_READ]:
                     try:
                         descriptor, _ = open_regular(inbox, name)
-                        if os.fstat(descriptor).st_mtime < started - 5:  # an earlier run's record
+                        if os.fstat(descriptor).st_mtime < cutoff:  # an earlier run's record
                             os.close(descriptor)
                             seen.add(f'{parts[0]}/{name}')
                             continue
@@ -4579,10 +4790,59 @@ def previous_run(session_id, exclude=None):
         if found else None
 
 
-def auto_workers(data, session):
+DEFAULT_PHP_MEMORY_LIMIT_MB = 256  # conservative per-worker PHP memory estimate when env/common.env sets none
+
+
+def parse_php_memory_mb(raw):
+    """Parse a PHP memory_limit string (e.g. 256M, 512m, 1G, 262144K) into whole MB, or None."""
+    if not raw:
+        return None
+    match = re.fullmatch(r'\s*(\d{1,7})\s*([kmgKMG]?)\s*', str(raw))
+    if not match:
+        return None
+    value, unit = int(match[1]), match[2].upper()
+    if value <= 0:
+        return None
+    if unit == 'G':
+        return value * 1024
+    if unit == 'K':
+        return max(1, value // 1024)
+    return value
+
+
+def session_php_profile(session, limits):
+    """PHP-FPM capacity of a session: PHP_CPUS, PHP_MEMORY, PHP_MEMORY_LIMIT and estimated pm.max_children
+    (requiring pm.max_children >= workers * 2 and workers <= PHP_CPUS * 2)."""
+    php_memory_mb = int(session.get('php_memory_mb') or session_memory(limits)['PHP'])
+    php_cpus = float(session.get('php_cpus') or session_cpus(limits)['PHP'])
+    php_limit_mb = None
+    explicit_children = None
+    with contextlib.suppress(Refusal, OSError):
+        app = session_app(session)
+        for rel in ('env/test.env', 'env/common.env'):
+            if php_limit_mb is None:
+                php_limit_mb = parse_php_memory_mb(env_value(app / rel, 'PHP_MEMORY_LIMIT'))
+            if explicit_children is None:
+                raw_children = env_value(app / rel, 'PHP_FPM_MAX_CHILDREN') or env_value(app / rel, 'PHP_PM_MAX_CHILDREN')
+                if raw_children and raw_children.isdigit() and int(raw_children) > 0:
+                    explicit_children = int(raw_children)
+    php_limit_mb = php_limit_mb or DEFAULT_PHP_MEMORY_LIMIT_MB
+    estimated_max_children = explicit_children or max(1, php_memory_mb // php_limit_mb)
+    return {
+        'php_cpus': php_cpus,
+        'php_memory_mb': php_memory_mb,
+        'php_memory_limit_mb': php_limit_mb,
+        'estimated_max_children': estimated_max_children,
+        'max_workers_by_pm': max(1, estimated_max_children // 2),
+        'max_workers_by_cpu': max(1, int(php_cpus * 2)),
+    }
+
+
+def auto_workers(data, session, limits=None):
     """(workers, why) of workers "auto": AUTO_WORKERS, AUTO_WORKERS_WIDE for the shared suites (project candidate only)
     or front-office project specs only; one less when MemAvailable of the session's host is under AUTO_LOW_MB or the
-    session's previous run was OOM-killed or left the host under AUTO_DROP_MB (the old runner's memory guard)."""
+    session's previous run was OOM-killed or left the host under AUTO_DROP_MB; capped by the session's PHP_CPUS and
+    estimated pm.max_children (ensuring pm.max_children >= workers * 2)."""
     projects, files = data.get('projects') or [], data.get('files') or []
     wide = None
     if projects and set(projects) == {'candidate'}:
@@ -4603,16 +4863,30 @@ def auto_workers(data, session):
         less.append(f'the previous run {previous["id"]} left {where} {int(previous["memory_available_min_mb"])} MB '
                     f'(under {AUTO_DROP_MB} MB)')
     chosen = max(1, base - (1 if less else 0))
+    profile = session_php_profile(session, limits or host_settings(session.get('host')))
+    php_limit = min(profile['max_workers_by_pm'], profile['max_workers_by_cpu'])
+    php_cap = None
+    if chosen > php_limit:
+        reasons = []
+        if chosen > profile['max_workers_by_pm']:
+            reasons.append(f'estimated pm.max_children {profile["estimated_max_children"]} '
+                           f'({profile["php_memory_mb"]} MB / {profile["php_memory_limit_mb"]} MB) needs >= workers * 2 '
+                           f'(max {profile["max_workers_by_pm"]})')
+        if chosen > profile['max_workers_by_cpu']:
+            reasons.append(f'PHP_CPUS={profile["php_cpus"]:g} (max {profile["max_workers_by_cpu"]})')
+        php_cap = f'capped {chosen} -> {php_limit}: ' + '; '.join(reasons)
+        chosen = php_limit
     return chosen, {'base': base, 'base_for': wide or 'project specs', 'less': less or None, 'available_mb': available,
-                    'chosen': chosen}
+                    'php_cpus': profile['php_cpus'], 'php_memory_mb': profile['php_memory_mb'],
+                    'estimated_max_children': profile['estimated_max_children'], 'php_cap': php_cap, 'chosen': chosen}
 
 
 def run_sizing(data, session, limits):
-    """(workers, memory MB, how "auto" chose or None) of a session's run about to start, its gates checked on the
-    session's host: "auto" takes as many of its workers as the memory gate allows (at least 1)."""
+    """(workers, memory MB, cpus, how "auto" chose or None, php note or None) of a session's run about to start, its
+    gates checked on the session's host: "auto" takes as many of its workers as the memory gate allows (at least 1)."""
     workers = data.get('workers')
     if workers == 'auto':
-        chosen, why = auto_workers(data, session)
+        chosen, why = auto_workers(data, session, limits)
         for count in range(chosen, 0, -1):
             try:
                 run_gates(limits, run_memory_mb(limits, count), count)
@@ -4623,10 +4897,17 @@ def run_sizing(data, session, limits):
             if count < chosen:
                 why['gate'] = f'{count} of {chosen}: the memory gate (TEST_SESSION_RESERVE_MB)'
             why['workers'] = count
-            return count, run_memory_mb(limits, count), why
+            return count, run_memory_mb(limits, count), run_cpus(limits, count), why, None
     workers = int(workers or 1)
     run_gates(limits, run_memory_mb(limits, workers), workers)
-    return workers, run_memory_mb(limits, workers), None
+    php_note = None
+    if workers > 1:
+        profile = session_php_profile(session, limits)
+        if workers > profile['max_workers_by_pm'] or workers > profile['max_workers_by_cpu']:
+            php_note = (f'workers={workers} exceeds PHP capacity (PHP_CPUS={profile["php_cpus"]:g}, '
+                        f'estimated pm.max_children={profile["estimated_max_children"]} for '
+                        f'{profile["php_memory_mb"]} MB / {profile["php_memory_limit_mb"]} MB, needs >= {workers * 2})')
+    return workers, run_memory_mb(limits, workers), run_cpus(limits, workers), None, php_note
 
 
 # --- A setup update's hold -----------------------------------------------------------------------
@@ -4701,12 +4982,19 @@ def start_queued(session_id, new=None):
         if head.get('queue_note') != note:
             update_run(head['id'], ('queued',), queue_note=note)
         return None
+    if session.get('poisoned'):
+        # Isolation sentinel failure: pause dispatch so queued runs are not burned until reset-db or resume.
+        note = (f'session is poisoned (by {session.get("poisoned_by") or "a previous run"}): '
+                'queue paused until reset-db or resume')
+        if head.get('queue_note') != note:
+            update_run(head['id'], ('queued',), queue_note=note)
+        return None
     held = update_hold()
     if held:
         if head.get('queue_note') != held:
             update_run(head['id'], ('queued',), queue_note=held)
         return None
-    limits = settings()
+    limits = host_settings(session.get('host'))
     cap = busy_cap(session, limits)
     if cap:
         each, _ = run_estimate(session_runs(session_id)[2], limits)
@@ -4720,7 +5008,7 @@ def start_queued(session_id, new=None):
             return None
     try:
         with on_host(session.get('remote')):
-            workers, memory, why = run_sizing(head, session, limits)
+            workers, memory, cpus, why, php_note = run_sizing(head, session, limits)
     except Refusal as refusal:
         if head['id'] == new:
             raise
@@ -4733,8 +5021,8 @@ def start_queued(session_id, new=None):
         try:  # again, after the gates (they take a while): the session may have ended meanwhile
             latest = find_session(session_id)
             ended = latest.get('status') != 'ready'
-            if not ended and resetting(latest):
-                return None  # a reset claimed the session after the look above (reset_db checks the slot after its claim)
+            if not ended and (resetting(latest) or latest.get('poisoned')):
+                return None  # a reset or poison claimed the session after the look above
         except Refusal:
             ended = True
         if not ended:
@@ -4742,7 +5030,9 @@ def start_queued(session_id, new=None):
             data = read_json(path) or {}
             for key in ('waiting', 'preparing', 'queue_note'):
                 data.pop(key, None)
-            data.update(workers=workers, memory_mb=memory, workers_auto=why, step='queued', dequeued_at=now())
+            data.update(workers=workers, memory_mb=memory, cpus=cpus, workers_auto=why, step='queued', dequeued_at=now())
+            if php_note:
+                data['note'] = f'{data["note"]}; {php_note}' if data.get('note') else php_note
             write_json(path, data)
             write_json(RUNS / 'active' / session_id, {'run': head['id']})
     if ended:
@@ -4765,7 +5055,8 @@ def cancel_waiting(identifier, why, by=None, final='cancelled', end_reason=None)
             return False
         for key in ('waiting', 'preparing'):
             data.pop(key, None)
-        data.update(status=final, error=why, cancelled_by=by, finished_at=now(), executed=False, step=None)
+        data.update(status=final, error=why, cancelled_by=by, finished_at=now(), executed=False, step=None,
+                    audit=append_audit(data.get('audit'), 'cancel', by or '-', reason=why))
         if end_reason:
             data['end_reason'] = end_reason  # session_ended, session_ending: not executed because its session ended
         write_json(path, data)
@@ -4797,11 +5088,13 @@ def start_run(request, by, manage, states, kind='run'):
     limits = settings()
     if kind == 'snapshot':
         states = {}  # a snapshot is a guest's: no storage state is read or kept for it
-    data = {'kind': kind, 'target': target, 'project': root.name, 'created_by': by, 'created_at': now(),
-            'status': 'queued', 'step': 'prepare', 'client_run_id': client, 'roles': sorted(states) or None}
+    data = {'kind': kind, 'target': target, 'project': root.name, 'created_by': by, 'actor': by, 'created_at': now(),
+            'status': 'queued', 'step': 'prepare', 'client_run_id': client, 'roles': sorted(states) or None,
+            'audit': [audit_entry(kind, by)]}
     if kind == 'run':
         grep, invert = selection(target, request, manage)
         data.update(grep=grep, grep_invert=invert, files=check_files(request.get('files')) or None,
+                    shard=check_shard(request.get('shard')),
                     deploy_check=request.get('deploy_check') is True or None,
                     stage_write_safe=(target == 'stage' and request.get('stage_write_safe') is True) or None)
     else:
@@ -4859,6 +5152,12 @@ def start_run(request, by, manage, states, kind='run'):
                 data['files'] = fields['rerun_files']
             data.update({key: value for key, value in fields.items() if key not in ('rerun_grep', 'rerun_files',
                                                                                     'rerun_limit')})
+            warn = alone_warning(data.get('projects'))
+            if warn:
+                data['warnings'] = [*(data.get('warnings') or []), warn]
+                data['note'] = f'{data["note"]}; {warn}' if data.get('note') else warn
+                if not data.get('queue_note'):
+                    data['queue_note'] = warn
             data['specs_commit'] = session.get('tests_commit')
     else:
         if request.get('session'):
@@ -5050,11 +5349,16 @@ def check_report(requested, results):
 
 def clear_results(path):
     """A session's results directory emptied for a run, except the unified run report (report/: kept across runs, the
-    session's one report that report=add adds to)."""
+    session's one report that report=add adds to); stale live inbox files (inbox/e2e) are removed so live_tests matches
+    the active run."""
     real_directory_below(path.parent, path.name)
     for entry in os.listdir(path):
         if entry != REPORT_DIRECTORY:
             remove_tree(path / entry)
+    for name in LIVE_INBOXES:
+        inbox = path / name / 'inbox' / 'e2e'
+        if inbox.exists() and not inbox.is_symlink():
+            remove_tree(inbox)
 
 
 def log_size(log):
@@ -5190,6 +5494,28 @@ def last_words(log, offset):
     return None
 
 
+def sentinel_reason(log, offset, outcome):
+    """When a run stopped because of an isolation sentinel failure (ISOLATED RUN STOPPED in its log or errors), return
+    a concise redacted reason; else None."""
+    sources = []
+    if isinstance(outcome.get('error'), str):
+        sources.append(outcome['error'])
+    for item in outcome.get('errors') or ():
+        if isinstance(item, str):
+            sources.append(item)
+    sources.append(log_since(log, offset))
+    for text in sources:
+        if ISOLATION_SENTINEL not in text:
+            continue
+        for line in text.splitlines():
+            clean = TERMINAL_CODES.sub('', line).strip()
+            clean = re.sub(r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ', '', clean)
+            if ISOLATION_SENTINEL in clean:
+                return redact(clean)[:500]
+        return f'{ISOLATION_SENTINEL} (isolation sentinel check failed)'
+    return None
+
+
 def check_outcome(code, results, directory, data, log, offset, started, limits):
     """The outcome of make test kind=<kind>: its cases of the session's unified report written since the run started
     (the kind's; the report keeps the latest result per case), its exit code (0 passed, 1 failed, else it could not run:
@@ -5237,6 +5563,7 @@ def run_worker(identifier):
         if data['target'] == 'test':
             session = usable_session(data['session'], data['project'], end_old=False)
             HOST.update(session.get('remote') or {})  # the session's host: its make, Docker and results are there
+            limits = host_settings(session.get('host'))
             app = session_app(session)
             results = app / '.generated/test/data/playwright'
             clear_results(results)
@@ -5296,6 +5623,8 @@ def run_worker(identifier):
         # setup's session-autotest-v1: Playwright's projects, the session's unified report, a tests_ref's spec directories.
         if data.get('projects'):
             arguments.append('projects=' + ' '.join(data['projects']))
+        if data.get('shard'):
+            arguments.append(f'shard={data["shard"]}')
         if data.get('report'):
             arguments.append(f'report={run_report(data["report"], results)}')
         if framework_place:
@@ -5309,6 +5638,7 @@ def run_worker(identifier):
         # proxy and its allowlist when the project has one (the framework's AUTOTEST_EGRESS_PROXY / _ALLOW).
         workers = int(data.get('workers') or 1)
         arguments.append(f'memory={int(data.get("memory_mb") or run_memory_mb(limits, workers))}m')
+        arguments.append(f'cpus={int(data.get("cpus") or run_cpus(limits, workers))}')
         settings_for_run = [f'AUTOTEST_WORKERS={workers}']
         if data['target'] == 'test' and session.get('egress'):
             settings_for_run += [f'AUTOTEST_EGRESS_PROXY={EGRESS_URL}', 'AUTOTEST_EGRESS_ALLOW=' + ','.join(session['egress'])]
@@ -5317,6 +5647,7 @@ def run_worker(identifier):
         prefix = f'{session_name(session)}-test-' if data['target'] == 'test' and session.get('base_name') else None
 
         def e2e():
+            update_run(identifier, ('running',), e2e_started_at=time.time())
             with oom_watch(identifier, directory) as watched, resource_watch(identifier, prefix) as sampled:
                 result = make(log, app, 'e2e', *arguments, timeout=limits['TEST_RUN_TIMEOUT_MINUTES'] * 60, run=identifier,
                               quota=(results, limits['TEST_RUN_DISK_MB'] * 1024 * 1024),
@@ -5367,6 +5698,14 @@ def run_worker(identifier):
                 outcome['error'] = f"{outcome.get('error') or 'error'} ({proxy})"
         if data['target'] == 'test' and outcome.get('status') in ('failed', 'error', 'timed_out'):
             attach_shop_logs(session, identifier, outcome, int(data.get('started_at') or now()), log)
+        if data['target'] == 'test' and (code != 0 or outcome.get('status') in ('failed', 'error')):
+            poison = sentinel_reason(log, offset, outcome)
+            if poison:
+                update_session(session['project'], session['id'], ('ready',), poisoned=True, poisoned_at=now(),
+                               poisoned_by=identifier, poisoned_reason=poison)
+                say(log, f'session {session["id"]} marked poisoned ({poison}): queue paused until reset-db or resume')
+                say(session_dir(session['project']) / 'log',
+                    f'session marked poisoned by {identifier}: {poison}; queue paused')
         update_run(identifier, ('running',), step=None, finished_at=now(), worker=None, **outcome)
     except Cancelled:
         pass
@@ -5940,8 +6279,10 @@ def cancel_run_here(identifier, why, by=None, final='cancelled'):
     session's queue is simply taken out of it."""
     if cancel_waiting(identifier, why, by, final):
         return read_json(run_dir(identifier) / 'run.json')
+    existing = read_json(run_dir(identifier) / 'run.json') or {}
     data = update_run(identifier, ('queued', 'running'), status='cancelling', error=why, cancelled_by=by,
-                      cancel_asked_at=now(), final_status=final)
+                      cancel_asked_at=now(), final_status=final,
+                      audit=append_audit(existing.get('audit'), 'cancel', by or '-', reason=why))
     if not data:
         data = read_json(run_dir(identifier) / 'run.json') or {}
         if data.get('status') != 'cancelling':
@@ -6471,6 +6812,7 @@ def reconcile():
             done += reconcile_session(data, limits, floor)
         except (Refusal, RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
             done.append(f'{data["id"]}: {error}')
+    done += reconcile_pending_sessions(floor)
     done += reconcile_history()
     live = set()
     for item in sessions():
@@ -6589,7 +6931,7 @@ def reconcile_session_here(data, limits, floor):
         else:
             teardown(data, session_dir(project) / 'log')
         return [f'destroyed {identifier} ({over})']
-    if data['status'] in ('creating', 'ready') and moment >= data.get('expires_at', 0):
+    if data['status'] in ('creating', 'ready', 'pending_memory') and moment >= data.get('expires_at', 0):
         destroy(identifier, 'reconcile', 'expired', wait=True)
         return ended + [f'expired {identifier}']
     if ended:
@@ -6616,6 +6958,53 @@ def reconcile_session_here(data, limits, floor):
                 archive_session(project)
                 return [f'archived {identifier}']
     return []
+
+
+def reconcile_pending_sessions(floor):
+    """Promote oldest pending_memory sessions (FIFO per host) once sufficient memory is available."""
+    done, blocked_hosts = [], set()
+    pending = sorted((item for item in sessions() if item.get('status') == 'pending_memory'),
+                     key=lambda item: (int(item.get('created_at') or 0), item.get('id') or ''))
+    for data in pending:
+        host = (data.get('host') or 'local').lower()
+        if host in blocked_hosts:
+            continue
+        if floor and not data.get('remote'):
+            continue
+        try:
+            root = build_root(data['project'])
+            if deploy_running(root):
+                continue
+            host_limits = host_settings(host)
+            with on_host(data.get('remote')):
+                creating_same = sum(1 for item in sessions() if item.get('status') == 'creating'
+                                    and (item.get('host') or 'local').lower() == host)
+                try:
+                    session_gates(host_limits, creating_same)
+                except Refusal as refusal:
+                    if refusal.answer.get('reason') == 'memory':
+                        update_session(data['project'], data['id'], ('pending_memory',),
+                                       pending_memory_reason=refusal.answer['error'],
+                                       needed_mb=refusal.answer.get('needed_mb'))
+                        blocked_hosts.add(host)
+                    continue
+            with locked(SESSIONS / '.lock'):
+                path = session_dir(data['project']) / 'session.json'
+                current = read_json(path) or {}
+                if current.get('id') != data['id'] or current.get('status') != 'pending_memory':
+                    continue
+                moment = now()
+                ttl = int(current.get('ttl_minutes') or host_limits['TEST_SESSION_TTL_MINUTES'])
+                current.update(status='creating', step='queued', pending_memory_reason=None, needed_mb=None,
+                               expires_at=moment + ttl * 60,
+                               audit=append_audit(current.get('audit'), 'promote', 'reconcile'))
+                write_json(path, current)
+                current['worker'] = identity(detach('create-worker', f'--id={data["id"]}'))
+                write_json(path, current)
+            done.append(f'started pending {data["id"]}')
+        except (Refusal, RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
+            done.append(f'pending {data["id"]}: {error}')
+    return done
 
 
 def reconcile_history():
@@ -7000,7 +7389,7 @@ def session_media(project, dataset, content, place, log):
 
 
 # --- Entry -----------------------------------------------------------------------------------------
-PUBLIC = ('create', 'list', 'show', 'extend', 'destroy', 'reset-db', 'run', 'run-show', 'runs', 'artifact', 'snapshot', 'cancel',
+PUBLIC = ('create', 'list', 'show', 'extend', 'destroy', 'reset-db', 'resume', 'run', 'run-show', 'runs', 'artifact', 'snapshot', 'cancel',
           'cancel-key', 'reconcile', 'run-log', 'session-log', 'session-shop-logs', 'settings', 'settings-set', 'check-host', 'egress', 'origin',
           'fetch', 'media', 'media-refresh', 'session-report', 'test-history')
 INTERNAL = ('create-worker', 'destroy-worker', 'reset-db-worker', 'run-worker', 'media-worker')
@@ -7035,6 +7424,7 @@ def parser(internal):
     found.add_argument('--lines', type=int)
     found.add_argument('--by', default='-')
     found.add_argument('--manage', action='store_true', help='the caller has "Test environments: manage"')
+    found.add_argument('--wait-for-memory', action='store_true', help='queue session as pending_memory when memory is full')
     if internal:
         found.add_argument('--checked', action='store_true', help=argparse.SUPPRESS)  # stdin: {request, states} root read
     return found
@@ -7093,6 +7483,8 @@ def normalized(options):
             given.append(f'--{key.replace("_", "-")}={value}')
     if options.manage:
         given.append('--manage')
+    if getattr(options, 'wait_for_memory', False):
+        given.append('--wait-for-memory')
     return given
 
 
@@ -7159,11 +7551,13 @@ def dispatch(options):
         session = find_session(options.id)
         return answer({'session': public_session(session), 'runs': runs(session['id'], full=options.manage)})
     if command == 'extend':
-        return answer({'session': extend(options.id, options.minutes or 0)})
+        return answer({'session': extend(options.id, options.minutes or 0, options.by)})
     if command == 'destroy':
         return answer({'session': destroy(options.id, options.by)})
     if command == 'reset-db':
         return answer({'session': reset_db(options.id, options.by)})
+    if command == 'resume':
+        return answer({'session': resume_session(options.id, options.by)})
     if command in ('run', 'snapshot'):
         if getattr(options, 'checked', False):
             payload = read_request(sys.stdin.buffer, HANDOVER_LIMIT)

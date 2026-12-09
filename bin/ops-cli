@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""Thin zero-dependency CLI for the Server OPS test-environment API.
+
+Reads OPS_URL and OPS_TOKEN from CLI flags (--url / --token), environment variables
+(OPS_URL, OPS_TOKEN), or ~/.config/setup-server/ops.env (or config.json).
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+API_PREFIX = '/api/v1'
+TERMINAL = ('passed', 'failed', 'error', 'cancelled', 'done', 'timed_out')
+WAIT_CHUNK_MAX = 300
+
+
+def load_config(config_path=None):
+    """Load OPS_URL and OPS_TOKEN from ~/.config/setup-server/{ops.env,config.json} (or explicit path)."""
+    found = {}
+    base = Path(config_path) if config_path else Path(os.environ.get('OPS_CONFIG', '')) if os.environ.get('OPS_CONFIG') else None
+    candidates = [base] if base else [
+        Path.home() / '.config/setup-server/ops.env',
+        Path.home() / '.config/setup-server/config.json',
+        Path.home() / '.config/setup-server/ops-token',
+    ]
+    for path in candidates:
+        if not path or not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding='utf-8')
+        except OSError:
+            continue
+        if path.name == 'ops-token':
+            raw_token = text.strip()
+            if raw_token and '\n' not in raw_token:
+                found.setdefault('token', raw_token)
+            continue
+        if path.suffix == '.json':
+            try:
+                data = json.loads(text)
+            except ValueError:
+                continue
+            if isinstance(data, dict):
+                if isinstance(data.get('url'), str) and data['url'].strip():
+                    found.setdefault('url', data['url'].strip())
+                if isinstance(data.get('token'), str) and data['token'].strip():
+                    found.setdefault('token', data['token'].strip())
+            continue
+        for line in text.splitlines():
+            match = re.fullmatch(r'\s*(?:export\s+)?(OPS_URL|OPS_TOKEN)\s*=\s*(.+?)\s*', line)
+            if not match:
+                continue
+            key = 'url' if match[1] == 'OPS_URL' else 'token'
+            val = match[2].strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                val = val[1:-1]
+            if val:
+                found.setdefault(key, val)
+    return found
+
+
+def resolve_connection(options):
+    """Resolve (base_url, token) from flags > environment > config files."""
+    cfg = load_config(getattr(options, 'config', None))
+    url = (getattr(options, 'url', None) or os.environ.get('OPS_URL') or cfg.get('url') or '').strip().rstrip('/')
+    token = (getattr(options, 'token', None) or os.environ.get('OPS_TOKEN') or cfg.get('token') or '').strip()
+    if not url:
+        raise RuntimeError('OPS_URL is not set (use --url, OPS_URL env var, or ~/.config/setup-server/ops.env)')
+    if not token:
+        raise RuntimeError('OPS_TOKEN is not set (use --token, OPS_TOKEN env var, or ~/.config/setup-server/ops.env)')
+    return url, token
+
+
+class ApiError(RuntimeError):
+    def __init__(self, status, message, payload=None):
+        super().__init__(message)
+        self.status = status
+        self.payload = payload
+
+
+def api_request(base_url, token, method, path, body=None, query=None, timeout=120):
+    """Perform one JSON HTTP request to the Server OPS API."""
+    full = base_url + API_PREFIX + path
+    if query:
+        params = [(k, str(v)) for k, v in query.items() if v is not None]
+        if params:
+            full += '?' + urllib.parse.urlencode(params)
+    headers = {'Authorization': f'Bearer {token}', 'Accept': 'application/json'}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode('utf-8')
+        headers['Content-Type'] = 'application/json'
+    req = urllib.request.Request(full, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode('utf-8', errors='replace')
+            return resp.status, json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode('utf-8', errors='replace')
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            payload = {'error': raw.strip() or f'HTTP {err.code}', 'status': err.code}
+        msg = payload.get('error') if isinstance(payload, dict) else str(err)
+        raise ApiError(err.code, f'HTTP {err.code}: {msg}', payload) from None
+    except urllib.error.URLError as err:
+        raise RuntimeError(f'connection error: {err.reason}') from None
+
+
+def dump_json(data):
+    print(json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False))
+
+
+def cmd_sessions(url, token, options):
+    _, data = api_request(url, token, 'GET', '/test-sessions')
+    items = data.get('sessions') or []
+    if options.project:
+        items = [item for item in items if item.get('project') == options.project]
+    if options.json:
+        dump_json({'sessions': items})
+        return 0
+    if not items:
+        print('No test sessions.')
+        return 0
+    for item in items:
+        flags = []
+        if item.get('poisoned'):
+            flags.append('POISONED')
+        if item.get('active_run'):
+            flags.append(f'run={item["active_run"]}')
+        if item.get('step'):
+            flags.append(f'step={item["step"]}')
+        extra = f'  [{" ".join(flags)}]' if flags else ''
+        print(f'{item.get("id", "-"):16}  {item.get("project", "-"):20}  {item.get("status", "-"):14}  '
+              f'host={item.get("host") or "local"}{extra}')
+    return 0
+
+
+def cmd_status(url, token, options):
+    _, data = api_request(url, token, 'GET', f'/test-sessions/{urllib.parse.quote(options.sid)}')
+    if options.json:
+        dump_json(data)
+        return 0
+    session = data.get('session') or {}
+    runs = data.get('runs') or []
+    print(f'Session: {session.get("id")}  project={session.get("project")}  status={session.get("status")}  '
+          f'host={session.get("host") or "local"}')
+    if session.get('step'):
+        print(f'Step:    {session["step"]}')
+    if session.get('poisoned'):
+        print(f'POISONED by {session.get("poisoned_by") or "?"} at {session.get("poisoned_at") or "?"}: '
+              f'{session.get("poisoned_reason") or ""}')
+    if session.get('pending_memory_reason'):
+        print(f'Waiting: {session["pending_memory_reason"]}')
+    if session.get('error'):
+        print(f'Error:   {session["error"]}')
+    if session.get('expires_at'):
+        print(f'Expires: {session["expires_at"]}')
+    if runs:
+        print('Runs:')
+        for run in runs[:10]:
+            summary = run.get('summary') or {}
+            counts = (f'passed={summary.get("passed", 0)} failed={summary.get("failed", 0)} '
+                      f'skipped={summary.get("skipped", 0)}') if summary else ''
+            print(f'  {run.get("id", "-"):16}  {run.get("status", "-"):10}  {counts}')
+    return 0
+
+
+def wait_for_run(url, token, rid, total_timeout=3600, chunk=WAIT_CHUNK_MAX, as_json=False):
+    """Long-poll GET /runs/{rid}?wait=<chunk> until terminal status or local timeout (no sleep loops)."""
+    deadline = time.monotonic() + max(1, int(total_timeout))
+    last = {}
+    while True:
+        remaining = int(deadline - time.monotonic())
+        if remaining <= 0:
+            if as_json:
+                dump_json(last)
+            else:
+                print(f'Timed out waiting for {rid} (last status: {(last.get("run") or {}).get("status", "?")})',
+                      file=sys.stderr)
+            return 2
+        wait_s = max(1, min(int(chunk), remaining, 600))
+        _, last = api_request(url, token, 'GET', f'/runs/{urllib.parse.quote(rid)}',
+                              query={'wait': wait_s}, timeout=wait_s + 30)
+        run = last.get('run') or {}
+        status = run.get('status')
+        if status in TERMINAL:
+            if as_json:
+                dump_json(last)
+            else:
+                summary = run.get('summary') or {}
+                detail = (f'passed={summary.get("passed", 0)} failed={summary.get("failed", 0)} '
+                          f'flaky={summary.get("flaky", 0)} skipped={summary.get("skipped", 0)}') if summary else ''
+                print(f'{rid}: {status}' + (f' ({detail})' if detail else ''))
+                if run.get('error'):
+                    print(f'Error: {run["error"]}')
+                if run.get('note'):
+                    print(f'Note:  {run["note"]}')
+            return 0 if status in ('passed', 'done') else 1
+        if not as_json:
+            prog = run.get('progress') or {}
+            done_n, total_n = prog.get('done'), prog.get('total')
+            prog_text = f' {done_n}/{total_n}' if total_n else ''
+            print(f'{rid}: {status}{prog_text}...', file=sys.stderr)
+
+
+def cmd_run(url, token, options):
+    body = {'target': options.target, 'session': options.sid}
+    if options.project:
+        body['project'] = options.project
+    if options.grep:
+        body['grep'] = options.grep
+    if options.grep_invert:
+        body['grep_invert'] = options.grep_invert
+    if options.files:
+        body['files'] = options.files
+    if options.projects:
+        body['projects'] = options.projects
+    if options.workers is not None:
+        body['workers'] = 'auto' if options.workers == 'auto' else int(options.workers)
+    if options.shard:
+        body['shard'] = options.shard
+    if options.kind:
+        body['kind'] = options.kind
+    if options.report:
+        body['report'] = options.report
+    if options.tests_ref:
+        body['tests_ref'] = options.tests_ref
+    if options.rerun_failed:
+        body['rerun_failed'] = options.rerun_failed
+    if options.rerun_not_run:
+        body['rerun_not_run'] = options.rerun_not_run
+    if options.deploy_check:
+        body['deploy_check'] = True
+    if options.client_run_id:
+        body['client_run_id'] = options.client_run_id
+    _, data = api_request(url, token, 'POST', '/runs', body=body)
+    run = data.get('run') or {}
+    rid = run.get('id')
+    if options.wait and rid:
+        return wait_for_run(url, token, rid, total_timeout=options.timeout, as_json=options.json)
+    if options.json:
+        dump_json(data)
+        return 0
+    print(f'{rid}  status={run.get("status")}  session={run.get("session") or "-"}')
+    if run.get('note'):
+        print(f'Note: {run["note"]}')
+    return 0
+
+
+def cmd_wait(url, token, options):
+    rid = options.rid or options.sid
+    return wait_for_run(url, token, rid, total_timeout=options.timeout, chunk=options.chunk, as_json=options.json)
+
+
+def cmd_logs(url, token, options):
+    if options.session_log or not options.rid:
+        path = f'/test-sessions/{urllib.parse.quote(options.sid)}/log'
+    else:
+        path = f'/runs/{urllib.parse.quote(options.rid)}/log'
+    offset = options.offset
+    pages = []
+    while True:
+        _, data = api_request(url, token, 'GET', path, query={'offset': offset, 'limit': options.limit})
+        if options.json and not options.all:
+            dump_json(data)
+            return 0
+        pages.append(data.get('log') or '')
+        if not options.all or data.get('eof') or data.get('next_offset', offset) <= offset:
+            break
+        offset = data['next_offset']
+    if options.json:
+        dump_json({'log': ''.join(pages), 'offset': options.offset, 'eof': True})
+    else:
+        sys.stdout.write(''.join(pages))
+    return 0
+
+
+def cmd_failures(url, token, options):
+    rid = options.rid or options.sid
+    _, data = api_request(url, token, 'GET', f'/runs/{urllib.parse.quote(rid)}',
+                          query={'status': 'failed,timedOut,interrupted', 'limit': 500})
+    run = data.get('run') or {}
+    if run.get('status') not in TERMINAL and isinstance(run.get('live'), dict):
+        items = run['live'].get('failures') or []
+    else:
+        items = [item for item in (run.get('tests') or []) if item.get('status') in ('failed', 'timedOut', 'interrupted')]
+    if options.json:
+        dump_json({'run': rid, 'status': run.get('status'), 'failures': items})
+        return 0
+    if not items:
+        print(f'{rid} ({run.get("status")}): no failures.')
+        return 0
+    for item in items:
+        code = f'[{item["id"]}] ' if item.get('id') else ''
+        where = f'{item.get("file") or ""}' + (f':{item["line"]}' if item.get('line') else '')
+        print(f'- {code}{item.get("title") or "?"} ({item.get("status")}) {where}')
+        if item.get('error'):
+            first_line = str(item['error']).splitlines()[0][:200]
+            print(f'  {first_line}')
+    return 0
+
+
+def cmd_reset_db(url, token, options):
+    _, data = api_request(url, token, 'POST', f'/test-sessions/{urllib.parse.quote(options.sid)}/reset-db', body={})
+    if options.json:
+        dump_json(data)
+        return 0
+    session = data.get('session') or {}
+    print(f'{session.get("id") or options.sid}: reset-db started (step={session.get("step")})')
+    return 0
+
+
+def cmd_resume(url, token, options):
+    _, data = api_request(url, token, 'POST', f'/test-sessions/{urllib.parse.quote(options.sid)}/resume', body={})
+    if options.json:
+        dump_json(data)
+        return 0
+    session = data.get('session') or {}
+    print(f'{session.get("id") or options.sid}: queue resumed (poisoned={session.get("poisoned")})')
+    return 0
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog='ops-cli', description='Thin CLI for the Server OPS test-environment API.')
+    p.add_argument('--url', help='OPS base URL (default: $OPS_URL or ~/.config/setup-server/ops.env)')
+    p.add_argument('--token', help='OPS Bearer token (default: $OPS_TOKEN or ~/.config/setup-server/ops.env)')
+    p.add_argument('--config', help='Path to ops.env or config.json')
+    p.add_argument('--json', action='store_true', help='Print raw JSON output')
+    sub = p.add_subparsers(dest='command', required=True)
+
+    s = sub.add_parser('sessions', help='List test sessions')
+    s.add_argument('--project', help='Filter by project name')
+    s.set_defaults(func=cmd_sessions)
+
+    st = sub.add_parser('status', help='Show one test session and its runs')
+    st.add_argument('sid', help='Session id (ts-...)')
+    st.set_defaults(func=cmd_status)
+
+    r = sub.add_parser('run', help='Start a test run in a session')
+    r.add_argument('sid', help='Session id (ts-...)')
+    r.add_argument('--project', help='Project name (optional; inferred from session)')
+    r.add_argument('--target', default='test', choices=('test', 'stage', 'live'))
+    r.add_argument('--grep', help='Playwright grep pattern')
+    r.add_argument('--grep-invert', help='Playwright grep-invert pattern')
+    r.add_argument('--files', nargs='+', help='Spec file paths')
+    r.add_argument('--projects', nargs='+', help='Playwright project names')
+    r.add_argument('--workers', help='1-8 or auto')
+    r.add_argument('--shard', help='Playwright shard i/N (e.g. 1/4)')
+    r.add_argument('--kind', help='e2e or a check kind')
+    r.add_argument('--report', choices=('add', 'new'))
+    r.add_argument('--tests-ref', help='Test framework ref')
+    r.add_argument('--rerun-failed', help='Run id to rerun failed tests from')
+    r.add_argument('--rerun-not-run', help='Run id to run not-run tests from')
+    r.add_argument('--deploy-check', action='store_true')
+    r.add_argument('--client-run-id', help='Idempotency key')
+    r.add_argument('--wait', action='store_true', help='Long-poll until the run finishes')
+    r.add_argument('--timeout', type=int, default=3600, help='Total wait timeout in seconds (with --wait)')
+    r.set_defaults(func=cmd_run)
+
+    w = sub.add_parser('wait', help='Long-poll a run until it finishes (uses ?wait=, no sleep loops)')
+    w.add_argument('sid', help='Session id (or run id if given alone)')
+    w.add_argument('rid', nargs='?', help='Run id (run-...)')
+    w.add_argument('--timeout', type=int, default=3600, help='Total wait timeout in seconds')
+    w.add_argument('--chunk', type=int, default=WAIT_CHUNK_MAX, help='Per-request ?wait= seconds (max 600)')
+    w.set_defaults(func=cmd_wait)
+
+    lg = sub.add_parser('logs', help='Fetch run log (or session log with --session)')
+    lg.add_argument('sid', help='Session id')
+    lg.add_argument('rid', nargs='?', help='Run id (omit or pass --session for session log)')
+    lg.add_argument('--session', dest='session_log', action='store_true', help='Read session log instead of run log')
+    lg.add_argument('--offset', type=int, default=0)
+    lg.add_argument('--limit', type=int, default=65536)
+    lg.add_argument('--all', action='store_true', help='Page through the entire log')
+    lg.set_defaults(func=cmd_logs)
+
+    fl = sub.add_parser('failures', help='List failed tests of a run (live or final)')
+    fl.add_argument('sid', help='Session id (or run id if given alone)')
+    fl.add_argument('rid', nargs='?', help='Run id (run-...)')
+    fl.set_defaults(func=cmd_failures)
+
+    rd = sub.add_parser('reset-db', help='Reset a session database (clears poisoned state and resumes queue)')
+    rd.add_argument('sid', help='Session id (ts-...)')
+    rd.set_defaults(func=cmd_reset_db)
+
+    rs = sub.add_parser('resume', help='Clear poisoned pause and resume queue without DB reset')
+    rs.add_argument('sid', help='Session id (ts-...)')
+    rs.set_defaults(func=cmd_resume)
+    return p
+
+
+def main(argv=None):
+    options = build_parser().parse_args(argv)
+    try:
+        url, token = resolve_connection(options)
+        return options.func(url, token, options)
+    except ApiError as err:
+        if options.json and err.payload is not None:
+            dump_json(err.payload)
+        else:
+            print(f'ops-cli: {err}', file=sys.stderr)
+        return 1
+    except RuntimeError as err:
+        print(f'ops-cli: {err}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

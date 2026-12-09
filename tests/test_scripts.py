@@ -1387,7 +1387,12 @@ class UpdateSetupTest(ScriptTest):
         self.assertIn("v3.2.0 lacks session-autotest-v1, which the live test session ts-000000000005 (alpha) was built with",
                       lost.stdout)
         self.assertNotIn("beta", lost.stdout, "an ended session needs nothing")
-        self.assertEqual(self.update("--allow-downgrade", "v3.2.0").returncode, 0)
+        # Live session blocks even with --allow-downgrade until --force is passed.
+        active = self.update("--allow-downgrade", "v3.2.0")
+        self.assertEqual(active.returncode, 65, active.stdout + active.stderr)
+        self.assertIn("ts-000000000005 (alpha, ready)", active.stdout + active.stderr)
+        self.assertIn("--force", active.stderr)
+        self.assertEqual(self.update("--allow-downgrade", "--force", "v3.2.0").returncode, 0)
         (sessions / "alpha/session.json").write_text(json.dumps({"id": "ts-000000000005", "status": "expired"}))
         self.assertEqual(self.update("v3.2.0").returncode, 0, "nothing")
 
@@ -1973,11 +1978,48 @@ class UpdateTest(ScriptTest):
         self.assertIn("runner setup-server-runner: still active, same PID 4242", result.stdout)
         self.assertIn("Updated", result.stdout)
         self.runner_untouched()
-        # Only one side can be given; the other checkout stays where it is.
-        only_setup = self.update("--setup-ref", "v1.0.0")
+        # Only one side can be given; downgrading setup requires --allow-downgrade.
+        refused = self.update("--setup-ref", "v1.0.0")
+        self.assertEqual(refused.returncode, 65, refused.stdout + refused.stderr)
+        self.assertIn("--allow-downgrade", refused.stderr)
+        self.assertEqual(self.head(self.setup), "v1.1.0")
+        only_setup = self.update("--allow-downgrade", "--setup-ref", "v1.0.0")
         self.assertEqual(only_setup.returncode, 0, only_setup.stdout + only_setup.stderr)
         self.assertIn("1 commit back", only_setup.stdout)
         self.assertEqual((self.head(self.server), self.head(self.setup)), ("v0.2.0", "v1.0.0"))
+
+    def test_setup_ref_refuses_active_sessions_and_capability_downgrade_unless_forced(self):
+        # Add v1.2.0 (with capability) and v1.3.0 (lacking it).
+        self.commit("setup", "v1.2.0", {"VERSION": "1.2.0\n", "docker/project.mk": "SETUP_CAPABILITIES := cap-a cap-b\n"}, "v1.2.0")
+        built = self.git("-C", str(self.root / "setup-work"), "rev-parse", "HEAD")
+        self.commit("setup", "v1.3.0", {"VERSION": "1.3.0\n", "docker/project.mk": "SETUP_CAPABILITIES := cap-a\n"}, "v1.3.0")
+        self.assertEqual(self.update("--setup-ref", "v1.2.0").returncode, 0)
+        # Create a live test session (ready) and an ended one (expired).
+        sessions = self.root / "srv/test-sessions"
+        (sessions / "alpha").mkdir(parents=True)
+        (sessions / "alpha/session.json").write_text(json.dumps({
+            "id": "ts-111111111111", "project": "alpha", "status": "ready", "setup": {"commit": built},
+        }))
+        (sessions / "beta").mkdir(parents=True)
+        (sessions / "beta/session.json").write_text(json.dumps({
+            "id": "ts-222222222222", "project": "beta", "status": "expired", "setup": {"commit": built},
+        }))
+        # Refused by missing capability (downgrade) even on --check.
+        lost = self.update("--check", "--setup-ref", "v1.3.0")
+        self.assertEqual(lost.returncode, 65, lost.stdout + lost.stderr)
+        self.assertIn("lacks cap-b", lost.stdout)
+        self.assertIn("--allow-downgrade", lost.stderr)
+        # With --allow-downgrade, still refused by active live session (printing which session is live) unless --force.
+        blocked = self.update("--allow-downgrade", "--setup-ref", "v1.3.0")
+        self.assertEqual(blocked.returncode, 65, blocked.stdout + blocked.stderr)
+        self.assertIn("ts-111111111111 (alpha, ready)", blocked.stdout + blocked.stderr)
+        self.assertNotIn("beta", blocked.stdout + blocked.stderr)
+        self.assertIn("--force", blocked.stderr)
+        self.assertEqual(self.head(self.setup), "v1.2.0")
+        # With both --allow-downgrade and --force, succeeds!
+        ok = self.update("--allow-downgrade", "--force", "--setup-ref", "v1.3.0")
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertEqual(self.head(self.setup), "v1.3.0")
 
     def test_a_failed_health_check_returns_both_checkouts_to_the_previous_commits(self):
         result = self.update("--server-ref", "v0.3.0", "--setup-ref", "v1.1.0")

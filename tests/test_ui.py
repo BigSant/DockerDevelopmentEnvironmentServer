@@ -958,6 +958,7 @@ WEB_COUNTERPARTS = {
     ('GET', '/test-sessions/{session}/shop-logs'): ('link', '/testenv/sessions/{session}', '/testenv/sessions/{session}/shop-logs'),
     ('POST', '/test-sessions/{session}/extend'): ('action', '/testenv/project/{project}', 'testenv-extend'),
     ('POST', '/test-sessions/{session}/reset-db'): ('action', '/testenv/project/{project}', 'testenv-reset-db'),
+    ('POST', '/test-sessions/{session}/resume'): ('action', '/testenv/sessions/{session}', 'testenv-resume'),
     ('DELETE', '/test-sessions/{session}'): ('action', '/testenv/project/{project}', 'testenv-destroy'),
     ('POST', '/test-sessions/{session}/snapshot'): ('action', '/testenv/project/{project}', 'testenv-snapshot'),
     ('POST', '/snapshots'): ('action', '/testenv/project/{project}', 'testenv-snapshot'),
@@ -2621,7 +2622,9 @@ class WebUiTest(Worker):
         places = {"{project}": "alpha_shop", "{session}": "ts-0123456789ab", "{run}": "run-0123456789ab",
                   "{running}": "run-0123456789ac"}
         pages = {"/testenv/project/alpha_shop?none": self.request("GET", "/testenv/project/alpha_shop")[2]}  # no session yet
-        directory = self.write_session(diagnostics={"step": "build", "containers": []})
+        directory = self.write_session(diagnostics={"step": "build", "containers": []}, poisoned=True,
+                                       poisoned_at=1765274400, poisoned_by="run-0123456789ab",
+                                       poisoned_reason="ISOLATED RUN STOPPED: sentinel changed")
         (directory / "diagnostics").write_text("the session failed at build\n")
         (directory / "repo/app/.generated/test/data/playwright/report").mkdir(parents=True)
         (directory / "repo/app/Makefile").write_text("")
@@ -2683,6 +2686,85 @@ class WebUiTest(Worker):
                                   "API_ONLY_REQUEST_FIELDS with the reason")
         for (route, field), why in API_ONLY_REQUEST_FIELDS.items():
             self.assertIn(field, requests[route]["properties"], f"API_ONLY_REQUEST_FIELDS: {route} has no field {field}")
+
+    def test_poisoned_session_banner_and_resume_endpoint(self):
+        self.testenv_fixture()
+        self.write_session(poisoned=True, poisoned_at=1765274400, poisoned_by="run-0123456789ab",
+                           poisoned_reason="ISOLATED RUN STOPPED: sentinel mismatch")
+        for path in ("/testenv/project/alpha_shop", "/testenv/sessions/ts-0123456789ab"):
+            status, _, body = self.request("GET", path)
+            self.assertEqual(status, 200, path)
+            self.assertIn("Reset DB &amp; resume queue", body)
+            self.assertIn("Resume queue", body)
+            self.assertIn("ISOLATED RUN STOPPED: sentinel mismatch", body)
+            self.assertNotIn("<script>", body.lower())
+            self.assertNotIn(" style=", body.lower())
+        status, _, preview = self.preview("testenv-resume", project="alpha_shop", session="ts-0123456789ab")
+        self.assertEqual(status, 200, preview)
+        self.assertIn("POST /api/v1/test-sessions/ts-0123456789ab/resume", preview)
+        token, _ = self.new_token("ops-bot", [self.agents_group(testenv="manage")])
+        code, _, data = self.api_call("/api/v1/test-sessions/ts-0123456789ab/resume", token, method="POST")
+        self.assertEqual(code, 200, data)
+        self.assertFalse(data["session"]["poisoned"])
+
+    def test_project_scoped_tokens_actor_audit_and_pending_memory_ui(self):
+        self.testenv_fixture()
+        self.write_session(status="pending_memory", step="waiting for memory",
+                           pending_memory_reason="not enough memory: 2000 MB available, 6496 MB needed")
+        for path in ("/testenv/project/alpha_shop", "/testenv/sessions/ts-0123456789ab"):
+            status, _, body = self.request("GET", path)
+            self.assertEqual(status, 200, path)
+            self.assertIn("waiting for memory", body)
+            self.assertIn("not enough memory: 2000 MB available", body)
+        # Create a ready session for beta_docker as well.
+        beta_dir = self.tree.root / "test-sessions/beta_docker"
+        beta_dir.mkdir(parents=True, exist_ok=True)
+        (beta_dir / "session.json").write_text(json.dumps({
+            "id": "ts-bbbbbbbbbbbb", "project": "beta_docker", "status": "ready", "db": "dataset:dev",
+            "created_at": 1765274400, "expires_at": 1765281600, "format": 4,
+        }))
+        # Stored API token scoped to alpha_shop via UI form /tokens/save.
+        group = self.agents_group(testenv="manage")
+        status, _, page = self.request("POST", "/tokens/save", {
+            "csrf": self.csrf(), "new": "1", "name": "alpha-agent", f"group:{group}": "1", "projects": "alpha_shop",
+        })
+        self.assertEqual(status, 200, page)
+        self.assertIn("alpha_shop", page)
+        scoped_token = re.search(r"ops_[A-Za-z0-9_-]{20,}", page)[0]
+        # Scoped token can mutate alpha_shop's session...
+        code, _, answer = self.api_call("/api/v1/test-sessions/ts-0123456789ab", scoped_token, method="DELETE")
+        self.assertEqual(code, 202, answer)
+        self.assertIn("destroy id=ts-0123456789ab status=200 actor=token:alpha-agent", self.log.read_text())
+        # ...but gets 403 project_scope when mutating beta_docker's session!
+        code, _, refused = self.api_call("/api/v1/test-sessions/ts-bbbbbbbbbbbb", scoped_token, method="DELETE")
+        self.assertEqual(code, 403, refused)
+        self.assertEqual(refused.get("reason"), "project_scope")
+        self.assertIn("beta_docker", refused["error"])
+        # Also test env-configured API_PROJECT_TOKENS scoped to alpha_shop.
+        env_secret = "envtok_alpha_secret_123456"
+        self.port = self.start(API_PROJECT_TOKENS=f"{env_secret}:ci-alpha:alpha_shop")
+        code, _, refused = self.api_call("/api/v1/test-sessions/ts-bbbbbbbbbbbb/reset-db", env_secret, method="POST")
+        self.assertEqual(code, 403, refused)
+        self.assertEqual(refused.get("reason"), "project_scope")
+        code, _, ok = self.api_call("/api/v1/test-sessions", env_secret, method="GET")
+        self.assertEqual(code, 200, ok)
+
+    def test_shard_form_preview_and_run_page_display(self):
+        self.testenv_fixture()
+        self.write_session()
+        status, _, body = self.preview("testenv-run", project="alpha_shop", target="test", session="ts-0123456789ab",
+                                       shard="2/4")
+        self.assertEqual(status, 200, body)
+        self.assertIn("&quot;shard&quot;: &quot;2/4&quot;", body)
+        bad_status, _, _ = self.preview("testenv-run", project="alpha_shop", target="test", session="ts-0123456789ab",
+                                        shard="5/4")
+        self.assertEqual(bad_status, 400)
+        self.write_run("run-0123456789ab", shard="2/4", workers=2, cpus=3, memory_mb=1536,
+                       note="projects omits project-alone: serial tests in project-alone will not run")
+        page = self.request("GET", "/testenv/runs/run-0123456789ab")[2]
+        self.assertIn("shard: <code>2/4</code>", page)
+        self.assertIn("3 CPUs", page)
+        self.assertIn("projects omits project-alone", page)
 
     def test_the_overview_says_how_many_docker_networks_are_free_and_warns_when_few_are(self):
         (self.stubs / "networks.ls").write_text("".join(f"{index:012x}\n" for index in range(29)))
@@ -3357,13 +3439,18 @@ class WebUiTest(Worker):
         for tag in ("master", "v10.4", 7):
             with self.subTest(tag=tag):
                 self.assertEqual(self.json_call("POST", "/api/v1/setup/update", updater, {"tag": tag})[0], 400)
-        for body in ({"tag": "v10.4.0", "allow_downgrade": "yes"}, {"ref": "origin/master", "allow_downgrade": True}):
+        for body in ({"tag": "v10.4.0", "allow_downgrade": "yes"}, {"tag": "v10.4.0", "force": "yes"}):
             with self.subTest(body=body):
                 self.assertEqual(self.json_call("POST", "/api/v1/setup/update", updater, body)[0], 400)
         status, _, answer = self.json_call("POST", "/api/v1/setup/update", updater, {"tag": "v10.3.0", "allow_downgrade": True,
-                                                                                    "check": True})
+                                                                                    "force": True, "check": True})
         self.assertEqual(status, 200, answer)
-        self.assertIn(f"{command} --check --allow-downgrade v10.3.0", self.sudo_calls("update-setup"))
+        self.assertIn(f"{command} --check --allow-downgrade --force v10.3.0", self.sudo_calls("update-setup"))
+        status, _, answer = self.json_call("POST", "/api/v1/setup/update", updater, {"ref": "origin/master", "allow_downgrade": True,
+                                                                                    "force": True, "check": True})
+        self.assertEqual(status, 200, answer)
+        self.assertTrue(any("--check --allow-downgrade --force --setup-ref origin/master" in call
+                            for call in self.sudo_calls("bin/update")))
         (self.stubs / "sleep").write_text("2\n")
         status, _, answer = self.json_call("POST", "/api/v1/setup/update", updater, {"tag": "v10.4.0"})
         self.assertEqual(status, 202, answer)
