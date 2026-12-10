@@ -17,7 +17,8 @@ import urllib.request
 
 API_PREFIX = '/api/v1'
 TERMINAL = ('passed', 'failed', 'error', 'cancelled', 'done', 'timed_out')
-WAIT_CHUNK_MAX = 300
+WAIT_CHUNK_MAX = 45
+TRANSIENT_HTTP = (502, 503, 504)
 
 
 def load_config(config_path=None):
@@ -176,6 +177,7 @@ def wait_for_run(url, token, rid, total_timeout=3600, chunk=WAIT_CHUNK_MAX, as_j
     """Long-poll GET /runs/{rid}?wait=<chunk> until terminal status or local timeout (no sleep loops)."""
     deadline = time.monotonic() + max(1, int(total_timeout))
     last = {}
+    transient_errors = 0
     while True:
         remaining = int(deadline - time.monotonic())
         if remaining <= 0:
@@ -186,8 +188,26 @@ def wait_for_run(url, token, rid, total_timeout=3600, chunk=WAIT_CHUNK_MAX, as_j
                       file=sys.stderr)
             return 2
         wait_s = max(1, min(int(chunk), remaining, 600))
-        _, last = api_request(url, token, 'GET', f'/runs/{urllib.parse.quote(rid)}',
-                              query={'wait': wait_s}, timeout=wait_s + 30)
+        try:
+            _, last = api_request(url, token, 'GET', f'/runs/{urllib.parse.quote(rid)}',
+                                  query={'wait': wait_s}, timeout=wait_s + 30)
+            transient_errors = 0
+        except ApiError as err:
+            if err.status in TRANSIENT_HTTP and transient_errors < 10:
+                transient_errors += 1
+                if not as_json:
+                    print(f'{rid}: transient HTTP {err.status} ({transient_errors}/10), retrying...', file=sys.stderr)
+                time.sleep(min(5, transient_errors))
+                continue
+            raise
+        except RuntimeError as err:
+            if transient_errors < 10:
+                transient_errors += 1
+                if not as_json:
+                    print(f'{rid}: transient {err} ({transient_errors}/10), retrying...', file=sys.stderr)
+                time.sleep(min(5, transient_errors))
+                continue
+            raise
         run = last.get('run') or {}
         status = run.get('status')
         if status in TERMINAL:
