@@ -129,7 +129,7 @@ PATCH_LIMIT = 1024 * 1024
 PATCH_ROOTS = ('tests/playwright', 'config/playwright')  # relative to app/, as setup's PROJECT_APP_DIRECTORY
 PACKAGE_FILES = ('package.json', 'package-lock.json', '.npmrc')  # the specs' dependencies: the trusted commit's only
 STATE_LIMIT = 1024 * 1024
-REPORT_LIMIT = 32 * 1024 * 1024
+REPORT_LIMIT = 128 * 1024 * 1024
 TESTS_LIMIT, ARTIFACTS_LIMIT, MESSAGE_LIMIT = 20000, 2000, 4000
 RECORD_TESTS, RECORD_ARTIFACTS = 100, 200  # what run.json carries; tests.json and artifacts.json keep every one
 TEST_ORDER = {'failed': 0, 'timedOut': 1, 'interrupted': 2, 'flaky': 3, 'skipped': 4, 'passed': 5}
@@ -152,13 +152,16 @@ REPORT_DIRECTORY = 'report'  # the unified run report (tf report), below .genera
 GATE_CACHE_DIRECTORY = '.gate-cache'
 FRAMEWORK_CONTENT = ('modules', 'core', 'theme', 'mocks')  # a tests_ref's spec directories (data only)
 CONTAINERS_CHANGED = 'containers changed since make autotest-prepare'
+MOCK_UNRESPONSIVE = 'the mock service does not answer'
+MOCK_NO_CERT = 'the mock presents no TLS certificate'
 ISOLATION_SENTINEL = 'ISOLATED RUN STOPPED'  # isolation sentinel failure: session is poisoned, pause queue until reset-db/resume
 # workers "auto", the rule of the test hosts' old runner: 3, 4 for the shared suites (project candidate only) or project
 # specs of the front office only; one less when MemAvailable is under AUTO_LOW_MB, or when the session's previous run
 # was OOM-killed or left the host under AUTO_DROP_MB; then as many as the memory gate allows (at least 1).
 AUTO_WORKERS, AUTO_WORKERS_WIDE, AUTO_LOW_MB, AUTO_DROP_MB = 3, 4, 5632, 3072
 WAIT_MAX = 600  # GET /runs/{id}?wait=: seconds at most
-REPORT_ZIP_LIMIT = 512 * 1024 * 1024  # GET /test-sessions/{id}/report.zip: the report directory's files at most
+REPORT_ZIP_LIMIT = 1024 * 1024 * 1024  # GET /test-sessions/{id}/report.zip: the report directory's files at most
+INCOMPRESSIBLE_SUFFIXES = frozenset({'.png', '.jpg', '.jpeg', '.webp', '.webm', '.mp4', '.zip', '.gz', '.woff', '.woff2'})
 CODE_ID = re.compile(r'\[CODE\] ([A-Za-z0-9][A-Za-z0-9._:-]{0,99})')  # a test's id in its title ("[CODE] SHOP-12")
 PATTERN_LIMIT = 1000
 DEFAULTS = {'TEST_SESSION_RESERVE_MB': 2048, 'TEST_SESSION_DISK_MB': 5120, 'TEST_SESSION_TTL_MINUTES': 120,
@@ -4219,7 +4222,7 @@ def public_run(data, full=True, positions=None):
                                             'tests_counts', 'artifacts_total', 'resources', 'note', 'warnings', 'test_kind',
                                             'selection', 'projects', 'report', 'shard', 'rerun_failed', 'rerun_not_run', 'tests_ref',
                                             'tests_source', 'specs_ref', 'specs_commit', 'specs_source', 'workers_auto', 'queue_note',
-                                            'memory_available_min_mb', 'autotest_retried', 'not_run', 'end_reason', 'audit')}
+                                            'memory_available_min_mb', 'autotest_retried', 'mock_restarted', 'not_run', 'end_reason', 'audit')}
     shown['actor'] = data.get('actor') or data.get('created_by')
     shown['host'] = data.get('host') or 'local'
     if data.get('waiting') and data.get('status') == 'queued' and data.get('session'):
@@ -5762,6 +5765,20 @@ def run_worker(identifier):
             return result, watched, sampled
         offset = log_size(log)
         code, killed, resources = e2e()
+        if data['target'] == 'test' and prefix and code not in (0, 124, 125, 130):
+            tail = log_since(log, offset)
+            if MOCK_UNRESPONSIVE in tail or MOCK_NO_CERT in tail:
+                mock_name = f'{prefix}mock'
+                say(log, f'make e2e failed (mock unresponsive): restarting {mock_name}, then running once more')
+                if run_logged(log, ['docker', 'restart', '--time', '10', mock_name],
+                              env=child_environment(), timeout=60, run=identifier) == 0:
+                    time.sleep(5)
+                    update_run(identifier, mock_restarted=True)
+                    clear_results(results)
+                    if HOST.get('ssh') and not remote_clear(app, '.generated/test/data/playwright'):
+                        raise RuntimeError(f'the remote test host {HOST["host"]} cannot be reached')
+                    offset = log_size(log)
+                    code, killed, resources = e2e()
         if data['target'] == 'test' and data.get('test_kind') and code not in (0, 124, 125, 130) and \
                 CONTAINERS_CHANGED in log_since(log, offset):
             # setup's runner refuses a suite on containers changed since make autotest-prepare: prepared once more, then
@@ -6466,17 +6483,30 @@ def session_report(identifier, manage, kind):
                     descriptor, prefix = pending.pop()
                     try:
                         for name in sorted(os.listdir(descriptor)):
-                            details = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                            try:
+                                details = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                            except FileNotFoundError:
+                                continue
                             if stat.S_ISDIR(details.st_mode):
-                                inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                                dir_fd=descriptor)
+                                try:
+                                    inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                                    dir_fd=descriptor)
+                                except FileNotFoundError:
+                                    continue
                                 pending.append((inner, f'{prefix}{name}/'))
                             elif stat.S_ISREG(details.st_mode):
                                 total += details.st_size
                                 if total > REPORT_ZIP_LIMIT:
                                     raise Refusal(413, f'the report is larger than {REPORT_ZIP_LIMIT} bytes')
-                                source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=descriptor)
-                                with os.fdopen(source, 'rb') as file, archive.open(f'{prefix}{name}', 'w') as entry:
+                                try:
+                                    source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=descriptor)
+                                except FileNotFoundError:
+                                    continue
+                                info = zipfile.ZipInfo(f'{prefix}{name}')
+                                info.compress_type = (zipfile.ZIP_STORED
+                                                      if os.path.splitext(name)[1].lower() in INCOMPRESSIBLE_SUFFIXES
+                                                      else zipfile.ZIP_DEFLATED)
+                                with os.fdopen(source, 'rb') as file, archive.open(info, 'w') as entry:
                                     shutil.copyfileobj(file, entry, 1024 * 1024)
                     finally:
                         os.close(descriptor)

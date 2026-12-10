@@ -3705,6 +3705,36 @@ class AutotestRunsTest(Base):
         self.assertEqual([item[0] for item in self.made], ["e2e-install", "e2e", "autotest-prepare", "e2e"])
         self.assertEqual((run["status"], run["autotest_retried"]), ("failed", True))
 
+    def test_unresponsive_mock_restarts_mock_container_and_retries_once(self):
+        session = self.ready()
+        restarted = []
+        attempts = [0]
+
+        def flaky_mock(log, directory, target, *arguments, **keywords):
+            self.made.append((target, arguments))
+            if target == "e2e":
+                attempts[0] += 1
+                if attempts[0] == 1:
+                    self.ts.say(log, "the mock service does not answer")
+                    return 1
+                results = directory / ".generated/test/data/playwright"
+                results.mkdir(parents=True, exist_ok=True)
+                (results / "report.json").write_text(json.dumps({"stats": {"expected": 1, "unexpected": 0}, "suites": []}))
+            return 0
+
+        def fake_run_logged(log, argv, **keywords):
+            restarted.append(argv)
+            return 0
+
+        with patch.object(self.ts, "run_logged", side_effect=fake_run_logged), \
+                patch.object(self.ts.time, "sleep"):
+            run = self.run_one(session, flaky_mock)
+        self.assertEqual([item[0] for item in self.made], ["e2e-install", "e2e", "e2e"])
+        self.assertEqual((run["status"], run["mock_restarted"]), ("passed", True))
+        self.assertEqual(len(restarted), 1)
+        self.assertEqual(restarted[0][:4], ["docker", "restart", "--time", "10"])
+        self.assertTrue(restarted[0][4].endswith("mock"))
+
     def test_tests_ref_gives_the_frameworks_spec_directories_of_another_commit_as_data(self):
         pinned, newer = TrustTest.framework_submodule(self)
         tf = self.root / "work/tf"
@@ -3918,14 +3948,19 @@ class AutotestRunsTest(Base):
         self.run_one(session, self.fake_make(unified=unified))  # the next run keeps it (report add)
         answer = self.show("session-report", f"--id={session['id']}", "--manage")
         self.assertEqual(answer["report"], unified)
+        (self.ts.SESSIONS / "alpha/repo/app/.generated/test/data/playwright/report/shot.png").write_bytes(b"\x89PNG\r\n" + b"x" * 200)
         output = io.BytesIO()
         with patch.object(sys, "stdout", type("Out", (), {"buffer": output})()):
             self.assertEqual(self.ts.session_report(session["id"], True, "zip"), 0)
         head, _, body = output.getvalue().partition(b"\n")
         self.assertEqual(json.loads(head)["artifact"]["size"], len(body))
         import zipfile
-        names = zipfile.ZipFile(io.BytesIO(body)).namelist()
-        self.assertEqual(sorted(names), ["index.html", "report.json"])
+        archive = zipfile.ZipFile(io.BytesIO(body))
+        self.assertEqual(sorted(archive.namelist()), ["index.html", "report.json", "shot.png"])
+        self.assertEqual(archive.getinfo("shot.png").compress_type, zipfile.ZIP_STORED)
+        self.assertEqual(archive.getinfo("report.json").compress_type, zipfile.ZIP_DEFLATED)
+        self.assertEqual(self.ts.REPORT_LIMIT, 128 * 1024 * 1024)
+        self.assertEqual(self.ts.REPORT_ZIP_LIMIT, 1024 * 1024 * 1024)
         (self.ts.SESSIONS / "alpha/repo/app/.generated/test/data/playwright/report/link").symlink_to("/etc/passwd")
         output = io.BytesIO()
         with patch.object(sys, "stdout", type("Out", (), {"buffer": output})()):
