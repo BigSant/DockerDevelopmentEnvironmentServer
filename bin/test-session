@@ -6475,49 +6475,53 @@ def session_report(identifier, manage, kind):
         base = open_directory(results, (REPORT_DIRECTORY,))
     except OSError:
         raise Refusal(404, f'session {identifier} has no unified report yet (a run with report add or new writes it)') from None
-    total, pending = 0, [(base, '')]
-    with tempfile.TemporaryFile() as handle:
+    total = 0
+
+    def pack(descriptor, prefix):
+        nonlocal total
         try:
-            with zipfile.ZipFile(handle, 'w', zipfile.ZIP_DEFLATED) as archive:
-                while pending:
-                    descriptor, prefix = pending.pop()
+            for name in sorted(os.listdir(descriptor)):
+                try:
+                    details = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISDIR(details.st_mode):
                     try:
-                        for name in sorted(os.listdir(descriptor)):
-                            try:
-                                details = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
-                            except FileNotFoundError:
-                                continue
-                            if stat.S_ISDIR(details.st_mode):
-                                try:
-                                    inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                                    dir_fd=descriptor)
-                                except FileNotFoundError:
-                                    continue
-                                pending.append((inner, f'{prefix}{name}/'))
-                            elif stat.S_ISREG(details.st_mode):
-                                total += details.st_size
-                                if total > REPORT_ZIP_LIMIT:
-                                    raise Refusal(413, f'the report is larger than {REPORT_ZIP_LIMIT} bytes')
-                                try:
-                                    source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=descriptor)
-                                except FileNotFoundError:
-                                    continue
-                                info = zipfile.ZipInfo(f'{prefix}{name}')
-                                info.compress_type = (zipfile.ZIP_STORED
-                                                      if os.path.splitext(name)[1].lower() in INCOMPRESSIBLE_SUFFIXES
-                                                      else zipfile.ZIP_DEFLATED)
-                                with os.fdopen(source, 'rb') as file, archive.open(info, 'w') as entry:
-                                    shutil.copyfileobj(file, entry, 1024 * 1024)
-                    finally:
-                        os.close(descriptor)
+                        inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                        dir_fd=descriptor)
+                    except FileNotFoundError:
+                        continue
+                    pack(inner, f'{prefix}{name}/')
+                elif stat.S_ISREG(details.st_mode):
+                    total += details.st_size
+                    if total > REPORT_ZIP_LIMIT:
+                        raise Refusal(413, f'the report is larger than {REPORT_ZIP_LIMIT} bytes')
+                    try:
+                        source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=descriptor)
+                    except FileNotFoundError:
+                        continue
+                    info = zipfile.ZipInfo(f'{prefix}{name}')
+                    info.compress_type = (zipfile.ZIP_STORED
+                                          if os.path.splitext(name)[1].lower() in INCOMPRESSIBLE_SUFFIXES
+                                          else zipfile.ZIP_DEFLATED)
+                    with os.fdopen(source, 'rb') as file, archive.open(info, 'w') as entry:
+                        shutil.copyfileobj(file, entry, 1024 * 1024)
         finally:
-            for descriptor, _ in pending:
-                with contextlib.suppress(OSError):
-                    os.close(descriptor)
-        size = handle.tell()
-        handle.seek(0)
-        sys.stdout.buffer.write(json.dumps({'artifact': {'size': size, 'name': 'report.zip'}}).encode() + b'\n')
-        shutil.copyfileobj(handle, sys.stdout.buffer, 65536)
+            os.close(descriptor)
+
+    try:
+        with tempfile.TemporaryFile() as handle:
+            with zipfile.ZipFile(handle, 'w', zipfile.ZIP_DEFLATED) as archive:
+                root, base = base, None
+                pack(root, '')
+            size = handle.tell()
+            handle.seek(0)
+            sys.stdout.buffer.write(json.dumps({'artifact': {'size': size, 'name': 'report.zip'}}).encode() + b'\n')
+            shutil.copyfileobj(handle, sys.stdout.buffer, 65536)
+    finally:
+        if base is not None:
+            with contextlib.suppress(OSError):
+                os.close(base)
     sys.stdout.buffer.flush()
     return 0
 
