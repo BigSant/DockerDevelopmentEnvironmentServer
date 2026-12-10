@@ -4148,10 +4148,11 @@ def check_shard(value):
 
 
 def alone_warning(projects):
-    """Warn when Playwright projects include 'project' or 'candidate' without its '-alone' counterpart."""
+    """Warn when Playwright projects include 'project' without its 'project-alone' counterpart ('candidate' uses its own
+    file list and has no 'candidate-alone' project)."""
     if not isinstance(projects, list) or not projects:
         return None
-    missing = [f'{name}-alone' for name in ('project', 'candidate') if name in projects and f'{name}-alone' not in projects]
+    missing = [f'{name}-alone' for name in ('project',) if name in projects and f'{name}-alone' not in projects]
     if not missing:
         return None
     joined = ', '.join(missing)
