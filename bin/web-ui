@@ -7817,7 +7817,7 @@ TESTENV_ARTIFACT = r'[A-Za-z0-9][A-Za-z0-9._-]{0,150}'
 TESTENV_BODY_LIMIT = 2 * 1024 * 1024  # a patch may be 1 MiB (bin/test-session refuses a larger one with 413)
 TESTENV_TIMEOUT, TESTENV_SNAPSHOT_TIMEOUT = 120, 300
 TESTENV_STATUSES = (400, 403, 404, 409, 413, 503)
-TESTENV_ANSWER_LIMIT = 16 * 1024 * 1024
+TESTENV_ANSWER_LIMIT = 128 * 1024 * 1024
 # (method, path, level, what it does, its answers): the dispatcher, the index and the OpenAPI document come from this list.
 TESTENV_ROUTES = (
     ('GET', '/test-sessions', 'view', 'Every test session (an isolated ENV=test of a project in its own clone on this server).',
@@ -9257,7 +9257,7 @@ def handler(accounts):
             """A file streamed from bin/test-session (an artifact, a session's report.zip): its first line says the size it
             opened (or the error), so the status is sent only once the file is open."""
             try:
-                process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                            env=child_environment())
             except OSError as error:
                 self.api_logged(kind, name, 503)
@@ -9273,8 +9273,18 @@ def handler(accounts):
                         head = None
                 size = (head or {}).get('artifact', {}).get('size') if isinstance(head, dict) else None
                 if not isinstance(size, int):
-                    error = head if isinstance(head, dict) and 'error' in head else \
-                        {'error': 'test-session: no artifact header', 'status': 503}
+                    if isinstance(head, dict) and 'error' in head:
+                        error = head
+                    else:
+                        try:
+                            process.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
+                        err_text = (process.stderr.read(512) if process.stderr else b'') or b''
+                        err_text = err_text.decode('utf-8', errors='replace').strip()
+                        msg = f'test-session: no artifact header ({err_text})' if err_text else 'test-session: no artifact header'
+                        error = {'error': msg, 'status': 503}
                     status = error.get('status') if error.get('status') in TESTENV_STATUSES else 503
                     self.api_logged(kind, name, status)
                     return self.json_reply(status, {**error, 'status': status})
@@ -9297,6 +9307,8 @@ def handler(accounts):
                 self.api_logged(kind, name, 200)
             finally:
                 process.stdout.close()
+                if process.stderr:
+                    process.stderr.close()
                 process.kill() if process.poll() is None else None
                 process.wait()
 
