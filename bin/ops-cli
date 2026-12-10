@@ -17,7 +17,7 @@ import urllib.request
 
 API_PREFIX = '/api/v1'
 TERMINAL = ('passed', 'failed', 'error', 'cancelled', 'done', 'timed_out')
-WAIT_CHUNK_MAX = 45
+WAIT_CHUNK_MAX = 30
 TRANSIENT_HTTP = (502, 503, 504)
 
 

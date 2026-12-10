@@ -3853,9 +3853,10 @@ class AutotestRunsTest(Base):
         clean = self.run_one(session, projects=["project", "project-alone"], workers=1)
         self.assertIsNone(clean.get("warnings"))
         self.assertNotIn("project-alone", clean.get("note") or "")
-        # R9b: projects=["candidate"] without "candidate-alone" warns too.
+        # candidate has its own resolved file list and no candidate-alone project: no false warning.
         cand = self.run_one(session, projects=["candidate"], workers=1)
-        self.assertIn("candidate-alone", cand.get("note") or "")
+        self.assertIsNone(cand.get("warnings"))
+        self.assertNotIn("candidate-alone", cand.get("note") or "")
         # R12a: valid shard passed to make e2e and recorded on run.
         sharded = self.run_one(session, shard="2/4", workers=1)
         self.assertEqual(sharded["shard"], "2/4")
