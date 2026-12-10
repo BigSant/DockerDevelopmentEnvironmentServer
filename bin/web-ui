@@ -9281,8 +9281,8 @@ def handler(accounts):
                         except subprocess.TimeoutExpired:
                             process.kill()
                             process.wait()
-                        err_text = (process.stderr.read(512) if process.stderr else b'') or b''
-                        err_text = err_text.decode('utf-8', errors='replace').strip()
+                        err_bytes = (process.stderr.read(4096) if process.stderr else b'') or b''
+                        err_text = err_bytes.decode('utf-8', errors='replace').strip()[-512:]
                         msg = f'test-session: no artifact header ({err_text})' if err_text else 'test-session: no artifact header'
                         error = {'error': msg, 'status': 503}
                     status = error.get('status') if error.get('status') in TESTENV_STATUSES else 503

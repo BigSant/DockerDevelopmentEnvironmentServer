@@ -3961,6 +3961,18 @@ class AutotestRunsTest(Base):
         self.assertEqual(archive.getinfo("report.json").compress_type, zipfile.ZIP_DEFLATED)
         self.assertEqual(self.ts.REPORT_LIMIT, 128 * 1024 * 1024)
         self.assertEqual(self.ts.REPORT_ZIP_LIMIT, 1024 * 1024 * 1024)
+        # Depth-first directory packing never holds sibling directory FDs open at once (avoids EMFILE on >1024 artifact dirs).
+        artifacts = self.ts.SESSIONS / "alpha/repo/app/.generated/test/data/playwright/report/artifacts"
+        artifacts.mkdir(exist_ok=True)
+        for index in range(1100):
+            subdir = artifacts / f"case-{index:04d}"
+            subdir.mkdir()
+            (subdir / "note.txt").write_text("ok")
+        output = io.BytesIO()
+        with patch.object(sys, "stdout", type("Out", (), {"buffer": output})()):
+            self.assertEqual(self.ts.session_report(session["id"], True, "zip"), 0)
+        archive = zipfile.ZipFile(io.BytesIO(output.getvalue().partition(b"\n")[2]))
+        self.assertIn("artifacts/case-1099/note.txt", archive.namelist())
         (self.ts.SESSIONS / "alpha/repo/app/.generated/test/data/playwright/report/link").symlink_to("/etc/passwd")
         output = io.BytesIO()
         with patch.object(sys, "stdout", type("Out", (), {"buffer": output})()):
