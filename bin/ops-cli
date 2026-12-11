@@ -262,6 +262,8 @@ def cmd_run(url, token, options):
         body['deploy_check'] = True
     if options.client_run_id:
         body['client_run_id'] = options.client_run_id
+    if options.patch:
+        body['patch'] = Path(options.patch).read_text(encoding='utf-8')
     _, data = api_request(url, token, 'POST', '/runs', body=body)
     run = data.get('run') or {}
     rid = run.get('id')
@@ -273,6 +275,21 @@ def cmd_run(url, token, options):
     print(f'{rid}  status={run.get("status")}  session={run.get("session") or "-"}')
     if run.get('note'):
         print(f'Note: {run["note"]}')
+    return 0
+
+
+def cmd_artifact(url, token, options):
+    """Save one artifact of a run (a trace, a screenshot, a test's attachment) to a file."""
+    full = f'{url}{API_PREFIX}/runs/{urllib.parse.quote(options.rid)}/artifacts/{urllib.parse.quote(options.name)}'
+    req = urllib.request.Request(full, headers={'Authorization': f'Bearer {token}'})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as err:
+        raise ApiError(err.code, f'HTTP {err.code}: {err.read().decode("utf-8", errors="replace").strip()[:200]}', {}) from None
+    out = Path(options.output or options.name)
+    out.write_bytes(raw)
+    print(f'{out}: {len(raw)} bytes')
     return 0
 
 
@@ -383,9 +400,16 @@ def build_parser():
     r.add_argument('--rerun-not-run', help='Run id to run not-run tests from')
     r.add_argument('--deploy-check', action='store_true')
     r.add_argument('--client-run-id', help='Idempotency key')
+    r.add_argument('--patch', help='A unified diff file applied to the specs for this run only (target test)')
     r.add_argument('--wait', action='store_true', help='Long-poll until the run finishes')
     r.add_argument('--timeout', type=int, default=3600, help='Total wait timeout in seconds (with --wait)')
     r.set_defaults(func=cmd_run)
+
+    a = sub.add_parser('artifact', help="Download one artifact of a run")
+    a.add_argument('rid', help='Run id (run-...)')
+    a.add_argument('name', help="The artifact's name as the run lists it")
+    a.add_argument('-o', '--output', help='File to write (default: the name)')
+    a.set_defaults(func=cmd_artifact)
 
     w = sub.add_parser('wait', help='Long-poll a run until it finishes (uses ?wait=, no sleep loops)')
     w.add_argument('sid', help='Session id (or run id if given alone)')

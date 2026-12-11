@@ -82,6 +82,13 @@ class OpsCliTest(unittest.TestCase):
                     if offset == 0:
                         return self.send_json(200, {"log": "line 1\n", "offset": 0, "next_offset": 7, "size": 14, "eof": False})
                     return self.send_json(200, {"log": "line 2\n", "offset": 7, "next_offset": 14, "size": 14, "eof": True})
+                if self.command == "GET" and parsed.path == "/api/v1/runs/run-222222222222/artifacts/dump.json":
+                    raw = b'{"x": 1}'
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return None
                 if self.command == "POST" and parsed.path == "/api/v1/test-sessions/ts-aaaaaaaaaaaa/reset-db":
                     return self.send_json(202, {"session": {"id": "ts-aaaaaaaaaaaa", "status": "ready", "step": "reset-db"}})
                 return self.send_json(404, {"error": "not found", "status": 404})
@@ -142,6 +149,26 @@ class OpsCliTest(unittest.TestCase):
         code, out, _ = self.run_cli("reset-db", "ts-aaaaaaaaaaaa")
         self.assertEqual(code, 0)
         self.assertIn("reset-db started", out)
+
+    def test_run_with_a_patch_file_and_artifact_download(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            diff = Path(tmp) / "probe.patch"
+            diff.write_text("diff --git a/tests/playwright/x b/tests/playwright/x\n", encoding="utf-8")
+            code, _, _ = self.run_cli("run", "ts-aaaaaaaaaaaa", "--patch", str(diff))
+            self.assertEqual(code, 0)
+            posted = [req for req in self.requests if req[0] == "POST" and req[1] == "/api/v1/runs"][-1]
+            self.assertEqual(posted[3]["patch"], "diff --git a/tests/playwright/x b/tests/playwright/x\n")
+
+            out_file = Path(tmp) / "saved.json"
+            code, out, _ = self.run_cli("artifact", "run-222222222222", "dump.json", "-o", str(out_file))
+            self.assertEqual(code, 0)
+            self.assertEqual(out_file.read_bytes(), b'{"x": 1}')
+            self.assertIn("8 bytes", out)
+
+            code, _, err = self.run_cli("artifact", "run-222222222222", "missing.json", "-o", str(Path(tmp) / "m"))
+            self.assertNotEqual(code, 0)
+            self.assertIn("HTTP 404", err)
+            self.assertFalse((Path(tmp) / "m").exists())
 
     def test_config_file_fallback_from_ops_env(self):
         with tempfile.TemporaryDirectory() as tmp:
