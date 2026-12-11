@@ -2812,12 +2812,12 @@ def shop_code(root, clone_dir, shop_ref, content, log, git_dirs, trusted):
 
 
 def framework_code(root, clone_dir, git_dirs, commit, content, log):
-    """content/framework: the shared test framework (app/tests/test-framework), as regular files only, at the commit the
-    build root's checkout of it is at: what the project's own deploy pipeline pulled there (git submodule update
-    --remote), so a session tests the framework the project updated without a re-pin commit; the commit the trusted
-    commit's gitlink names when the build root has no checkout of it. Never a caller's env_ref's. setup
-    (test-framework-v1) mounts it read-only at /e2e/framework and refuses a session without it. A project without the
-    framework gets an empty directory. {commit, pinned} ({} without the framework)."""
+    """content/framework: the shared test framework (app/tests/test-framework), as regular files only. Uses the build
+    root's checkout when it is ahead of the trusted commit's gitlink (what the project's deploy pipeline pulled via
+    git submodule update --remote, so a session tests a newer framework without a re-pin commit); otherwise uses the
+    commit the trusted commit's gitlink pins (never downgrading a newer pin to a stale build-root checkout, and never
+    taking a caller's env_ref's). setup (test-framework-v1) mounts it read-only at /e2e/framework and refuses a session
+    without it. A project without the framework gets an empty directory. {commit, pinned} ({} without the framework)."""
     relative = in_repo(root, FRAMEWORK)
     nested = git_dirs.get(relative)
     pinned = None
@@ -2828,13 +2828,24 @@ def framework_code(root, clone_dir, git_dirs, commit, content, log):
     checkout = env_repo(root) / relative
     head = git(checkout, 'rev-parse', '--verify', '-q', 'HEAD^{commit}', check=False) \
         if nested and (checkout / '.git').exists() else None
-    if COMMIT.fullmatch(head or ''):
+    if COMMIT.fullmatch(head or '') and head != pinned:
         ensure_commit(clone_dir, nested, head, log)
+        if pinned:
+            ensure_commit(clone_dir, nested, pinned, log)
         if peel(clone_dir, head, nested):
-            export_tree(clone_dir / relative, {}, head, '', content / 'framework', log)
-            say(log, f'{relative}: {head[:12]}, the build root\'s checkout (the project pins {(pinned or "nothing")[:12]})')
-            return {'commit': head, 'pinned': pinned}
-        say(log, f'{relative}: the build root\'s {head[:12]} could not be read; the commit the project pins is used')
+            # Only prefer the build root's checkout when it is strictly ahead of the project's pin; never downgrade
+            # a newer trusted gitlink to a stale build-root checkout (e.g. projects without --remote deploy).
+            is_ahead = not pinned or subprocess.run(
+                ['git', *GIT_HARDENING, '-C', str(nested), 'merge-base', '--is-ancestor', pinned, head],
+                capture_output=True, text=True, timeout=60, env=git_environment(),
+            ).returncode == 0
+            if is_ahead:
+                export_tree(clone_dir / relative, {}, head, '', content / 'framework', log)
+                say(log, f'{relative}: {head[:12]}, the build root\'s checkout (the project pins {(pinned or "nothing")[:12]})')
+                return {'commit': head, 'pinned': pinned}
+            say(log, f'{relative}: the project pins {pinned[:12]} (newer than the build root\'s {head[:12]}); the pinned commit is used')
+        else:
+            say(log, f'{relative}: the build root\'s {head[:12]} could not be read; the commit the project pins is used')
     export_tree(clone_dir, git_dirs, commit, relative, content / 'framework', log)
     return {'commit': pinned, 'pinned': pinned} if pinned else {}
 
@@ -3798,6 +3809,25 @@ def stored_source(data, content, place, log):
     return (f'backup={place / "database" / backup["file"]}',)
 
 
+def quiesce_db_containers(log, project_name):
+    """Before reset-db runs make test-prepare: restart php-fpm and the database container so runaway PHP workers or
+    long-running MySQL queries holding metadata locks cannot stall DROP/CREATE DATABASE or the SQL import."""
+    containers = stack_containers(project_name) or []
+    prefix = f'{project_name}-'
+    targets = []
+    for item in containers:
+        name = item.get('name') or ''
+        suffix = name[len(prefix):] if name.startswith(prefix) else name
+        if suffix.startswith(('php-fpm', 'mysql', 'mariadb')):
+            targets.append(name)
+    if not targets:
+        return
+    # Restart php-fpm first so no new queries hit the database while it restarts.
+    targets.sort(key=lambda n: 0 if 'php-fpm' in n else 1)
+    say(log, f'database reset: restarting {", ".join(targets)} to clear busy queries and locks')
+    run_logged(log, ['docker', 'restart', '--time', '10', *targets], env=child_environment(), timeout=120)
+
+
 def reset_db_worker(identifier):
     data = find_session(identifier)
     project, directory = data['project'], session_dir(data['project'])
@@ -3843,6 +3873,7 @@ def reset_db_worker(identifier):
         # From here on the database may be half loaded: a failure ends the session instead of leaving it ready.
         step, touched = 'test-prepare', True
         advance(step)
+        quiesce_db_containers(log, f'{session_name(data)}-test')
         say(log, f'database reset: make test-prepare {" ".join(source)}')
         if make(log, app, 'test-prepare', *source, *media):
             raise RuntimeError('make test-prepare failed (see the session log)')
