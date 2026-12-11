@@ -2358,6 +2358,8 @@ bin/ops-cli run ts-0123456789ab --projects candidate candidate-alone --workers a
 bin/ops-cli wait ts-0123456789ab run-0123456789ab   # uses ?wait= long-polling (no sleep loops)
 bin/ops-cli logs ts-0123456789ab run-0123456789ab --all
 bin/ops-cli failures ts-0123456789ab run-0123456789ab
+bin/ops-cli run ts-0123456789ab --files specs/x.spec.ts --patch probe.patch   # a diff applied to the specs for this run only
+bin/ops-cli artifact run-0123456789ab trace.zip -o trace.zip
 bin/ops-cli reset-db ts-0123456789ab
 bin/ops-cli resume ts-0123456789ab
 ```
