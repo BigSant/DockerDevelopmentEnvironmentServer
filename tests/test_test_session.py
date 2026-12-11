@@ -343,6 +343,20 @@ class TrustTest(Base):
         external = self.ts.EXTERNAL / "alpha/content"
         self.assertEqual((external / "framework/runner/contract.json").read_text(), '{"contract": "newer"}\n')
         self.assertIn(f"E2E_FRAMEWORK_DIRECTORY={external}/framework\n", (app / "env/local.env").read_text())
+        # When the trusted commit pins a NEWER framework commit than the build root's stale checkout (e.g. a project
+        # without --remote deploy), framework_code never downgrades to the stale checkout: it uses the newer pin.
+        git(self.project, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q", "app/tests/test-framework")
+        git(self.project / "app/tests/test-framework", "checkout", "-q", pinned)  # stale build root at old pin
+        git(self.work / "app/tests/test-framework", "checkout", "-q", newer)
+        git(self.work, "add", "app/tests/test-framework")
+        git(self.work, "commit", "-q", "-m", "Pin newer test-framework")
+        git(self.work, "push", "-q", "origin", "master")
+        git(self.project, "fetch", "-q", "origin")
+        newer_trusted = git(self.project, "rev-parse", "origin/master")
+        git(clone, "fetch", "-q", "origin", "+refs/remotes/origin/*:refs/remotes/build/*")
+        found = self.ts.framework_code(self.project, clone, self.ts.submodule_dirs(clone), newer_trusted, content, os.devnull)
+        self.assertEqual(found, {"commit": newer, "pinned": newer}, "newer pin beats stale build-root checkout")
+        self.assertEqual((content / "framework/runner/contract.json").read_text(), '{"contract": "newer"}\n')
         # Without a checkout of it in the build root: the pin.
         shutil.rmtree(self.project / "app/tests/test-framework")
         (self.project / "app/tests/test-framework").mkdir()
@@ -4102,6 +4116,29 @@ class ResetDbTest(Base):
         self.assertIn("database reset done", text)
         self.reset(session)  # again: counted
         self.assertEqual(self.ts.find_session(session["id"])["db_resets"], 2)
+
+    def test_reset_db_restarts_php_fpm_and_mysql_before_test_prepare(self):
+        session = self.ready(framework=True)
+        project_name = f"{self.ts.session_name(session)}-test"
+        fake_containers = [
+            {"name": f"{project_name}-mysql-8.0.46", "status": "running", "restarts": "0", "oom": False, "exit": "0", "started": ""},
+            {"name": f"{project_name}-php-fpm", "status": "running", "restarts": "0", "oom": False, "exit": "0", "started": ""},
+            {"name": f"{project_name}-mock", "status": "running", "restarts": "0", "oom": False, "exit": "0", "started": ""},
+        ]
+        restarted = []
+
+        def fake_run_logged(log, command, **kwargs):
+            restarted.append(command)
+            return 0
+
+        self.ts.reset_db(session["id"], "token:agent")
+        with patch.object(self.ts, "make", self.fake_make), \
+             patch.object(self.ts, "stack_containers", return_value=fake_containers), \
+             patch.object(self.ts, "run_logged", side_effect=fake_run_logged):
+            self.ts.reset_db_worker(session["id"])
+        self.assertEqual(restarted, [
+            ["docker", "restart", "--time", "10", f"{project_name}-php-fpm", f"{project_name}-mysql-8.0.46"],
+        ], "php-fpm first, then mysql, excluding mock")
 
     def test_a_session_without_the_framework_or_an_older_setup_skips_autotest_prepare(self):
         session = self.ready()
