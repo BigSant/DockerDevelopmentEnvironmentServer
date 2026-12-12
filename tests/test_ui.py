@@ -2453,6 +2453,55 @@ class WebUiTest(Worker):
         self.assertEqual(status, 404)
         self.assertIn("there is no session ts-00000000000f", body)
 
+    def test_security_tab_shows_reported_risk_and_test_evidence_separately(self):
+        self.testenv_fixture()
+        directory = self.write_session()
+        results = directory / "repo/app/.generated/test/data/playwright/report"
+        results.mkdir(parents=True)
+        (directory / "repo/app/Makefile").write_text("")
+        path = "/testenv/sessions/ts-0123456789ab/report"
+        report_file = results / "report.json"
+        report = {"cases": {"demo": {"title": "Session test", "outcome": "failed", "gates": False}},
+                  "kinds": {"deps-audit": {"findings": [
+                      {"rule": "deps-audit.prestashop", "message": "CVE-2000-0001 <script>alert(1)</script>"},
+                      {"rule": "deps-audit.composer", "message": "allowed: reviewed & recorded"}]}}}
+        report_file.write_text(json.dumps(report))
+        self.assertIn("Security summary unavailable", self.request("GET", path + "?view=security")[2])
+        view = report["security"] = {
+            "status": "failed", "new": 1, "severity": {"critical": 1, "high": 0, "medium": 0, "low": 0, "unrated": 0},
+            "catalog": "2026-12-10T12:15:00+00:00",
+            "sources": [{"label": "Core and modules", "section": "PrestaShop", "state": "blocked",
+                         "new": 1, "accepted": 0, "detail": "unknown <version>"}],
+            "findings": [{"kind": "deps-audit", "index": 0, "source": "Core and modules", "risk": "critical",
+                          "accepted": False, "cwes": ["CWE-79"]},
+                         {"kind": "deps-audit", "index": 1, "source": "Composer", "risk": "low", "accepted": True}],
+            "e2e": [{"id": "demo", "state": "failed", "cwes": ["CWE-204"]}],
+            "cwes": [{"id": "CWE-79", "state": "not tested", "tested": 0, "total": 0, "new": 1, "accepted": 0}]}
+        report_file.write_text(json.dumps(report))
+        overview = self.request("GET", path)[2]
+        for marker in ('href="?view=security"', '1 new finding', view["catalog"]):
+            self.assertIn(marker, overview)
+        watcher, _ = self.user_with("reviewer", testenv="view")
+        status, _, page = self.request("GET", path + "?view=security", login=watcher)
+        self.assertEqual(status, 200, page)
+        for marker in ('aria-current="page">Security', 'href="?view=overview"', 'CVE-2000-0001 &lt;script&gt;',
+                       'unknown &lt;version&gt;', 'Critical', 'Blocked', 'Not tested', 'CWE coverage', 'CWE-79',
+                       'Exceptions', 'reviewed &amp; recorded', 'Session test', 'data-label="Gates release">No',
+                       'href="#cwes"', 'id="cwes"', 'CWE-204', '2026-12-10 12:15:00 UTC',
+                       'report.zip', 'Security E2E'):
+            self.assertIn(marker, page)
+        self.assertNotIn("<script>alert", page)
+        self.assert_board_cells_labelled(page)
+        view["findings"][0]["index"] = -1
+        view["cwes"] *= 201
+        view["cwes"][-1] = {"id": "CWE-9999", "state": "not tested"}
+        report_file.write_text(json.dumps(report))
+        page = self.request("GET", path + "?view=security")[2]
+        self.assertIn("Finding unavailable", page)
+        self.assertIn("view=security&amp;cwes=200#cwes", page)
+        self.assertNotIn("CWE-9999", page)
+        self.assertIn("CWE-9999", self.request("GET", path + "?view=security&cwes=200")[2])
+
     def test_a_failed_creates_diagnostics_are_shown_with_its_session(self):
         self.testenv_fixture()
         directory = self.write_session(status="failed", step="test-prepare", error="make test-prepare failed",
