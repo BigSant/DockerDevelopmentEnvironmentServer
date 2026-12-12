@@ -2577,7 +2577,9 @@ are test sessions', the pools' capacity, used and free; the API's `/api/v1/overv
 not a `TEST_DOCKER_HOST` or a remote test target) and warns in "Needs attention" when a quarter or less is left
 (red at a tenth). The timer's reconcile removes networks labelled
 `setup.session=<id>` of a session that is no longer live (a teardown that lost them): only networks with that label,
-on this host's daemon (`TEST_DOCKER_HOST`'s when set).
+on this host's daemon (`TEST_DOCKER_HOST`'s when set) and, over ssh, on every remote test target a session has run on
+(a lost network there would otherwise hold one of that host's pools until its next session fails at test-prepare with
+"all predefined address pools have been fully subnetted"); an unreachable target is skipped.
 
 ### 7. Point a project at it, check it, smoke-test it
 
