@@ -28,7 +28,7 @@ its idle time counts from the end of its last run.
 A run is make e2e json=1 with the selection this program builds: the target's tag rule, which the caller can only
 narrow. One run at a time per session (its further runs wait in its queue) and per project's external clone; each in
 a container named after the run, with limits, which a timeout, a cancel or reconcile removes. Results: $ROOT/test-runs/<id>/ (run.json, report.json, the
-artifacts of the tests that did not pass, and shop-logs.txt: the shop's error lines logged while a run that did not pass ran); kept TEST_RUN_KEEP_DAYS (7) and within TEST_RUNS_TOTAL_MB. While bin/update or
+artifacts of the tests that did not pass, shop-logs.txt: the shop's error lines logged while a run that did not pass ran, and observed-*: what every run reached); kept TEST_RUN_KEEP_DAYS (7) and within TEST_RUNS_TOTAL_MB. While bin/update or
 bin/update-setup moves setup it holds new work ($ROOT/test-runs/.setup-update-hold.json, at most 45 min): queued runs,
 stage/live runs and new sessions wait before their first make, and what runs goes on (update_hold).
 
@@ -3464,6 +3464,109 @@ def attach_shop_logs(session, run, outcome, started, log):
         say(log, f'the shop logs of the run could not be kept: {redact(str(error))[:200]}')
 
 
+# Observed coverage (the test framework's tf gaps --access-log/--templates/--mock-journal): what a run reached, kept as its
+# artifacts, read with "manage" like shop-logs.txt. Each is cut to what that reader needs: the proxy's access lines without
+# static files (redacted as shop log lines), one header line per compiled Smarty template, and the mock journal's method,
+# host, path, time and matched stub (no headers, no bodies).
+OBSERVED_ACCESS, OBSERVED_TEMPLATES, OBSERVED_JOURNAL = 'observed-access.log', 'observed-templates.txt', 'observed-mock-journal.json'
+OBSERVED_ARTIFACTS = (OBSERVED_ACCESS, OBSERVED_TEMPLATES, OBSERVED_JOURNAL)
+OBSERVED_BYTES = 32 * 1024 * 1024  # one artifact at most (its newest lines are kept)
+ACCESS_TARGET = re.compile(r'^\S+ \S+ \S+ \[[^\]]+\] "[A-Z]+ (\S+)[^"]*" \d{3} ')
+STATIC_TARGET = re.compile(r'\.(?:css|js|mjs|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|otf|mp4|webm|txt)(?:[?#]|$)', re.I)
+SMARTY_HEADER = re.compile(r"created on (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\s+from '((?:file:)?[^']+\.tpl)'")
+
+
+def docker_output(arguments, timeout=300):
+    """The stdout of one docker command (the session's host: child_environment), or None when it fails."""
+    try:
+        done = subprocess.run(['docker', *arguments], capture_output=True, timeout=timeout, env=child_environment())
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.stdout.decode('utf-8', 'replace') if done.returncode == 0 else None
+
+
+def newest_bytes(lines):
+    """lines joined, only the newest that fit in OBSERVED_BYTES."""
+    kept, size = [], 0
+    for line in reversed(lines):
+        size += len(line.encode('utf-8', 'replace')) + 1
+        if size > OBSERVED_BYTES:
+            break
+        kept.append(line)
+    return ''.join(item + '\n' for item in reversed(kept)).encode('utf-8', 'replace')
+
+
+def observed_of(containers, started, until):
+    """{artifact name: bytes} of what the run reached, read from the session's stack (containers: stack_containers); a
+    source that cannot be read is left out."""
+    named = lambda part: next((item['name'] for item in containers if part in item['name']), None)
+    found = {}
+    proxy, php, mock = named('nginx-proxy'), named('php-fpm'), next(
+        (item['name'] for item in containers if item['name'].endswith('-mock')), None)
+    if proxy:
+        output = docker_output(['logs', '--since', utc(started), '--until', utc(until + 1), proxy])
+        if output is not None:
+            lines = []
+            for line in output.splitlines():
+                match = ACCESS_TARGET.match(line)
+                if match and not STATIC_TARGET.search(match.group(1).split('?', 1)[0]):
+                    lines.append(shop_log_line(line))
+            found[OBSERVED_ACCESS] = newest_bytes(lines)
+    if php:
+        output = docker_output(['exec', php, 'sh', '-c', 'find /var/www/html/var/cache -path "*smarty*" -name "*.php" '
+                                '-type f -exec head -c 400 {} + 2>/dev/null; true'])
+        if output is not None:
+            seen = sorted({f"created on {when} from '{source}'" for when, source in SMARTY_HEADER.findall(output)})
+            found[OBSERVED_TEMPLATES] = newest_bytes(seen)
+    if mock:
+        output = docker_output(['exec', mock, 'curl', '-s', 'http://localhost:8080/__admin/requests'])
+        try:
+            answer = json.loads(output) if output else None
+        except ValueError:
+            answer = None
+        if isinstance(answer, dict):
+            kept = []
+            for item in answer.get('requests') or []:
+                request = (item or {}).get('request') or {}
+                stub = item.get('stubMapping') or {}
+                kept.append({'request': {key: request.get(key) for key in ('method', 'host', 'loggedDateString')} | {
+                                 'url': redact(str(request.get('url') or ''))},
+                             'wasMatched': item.get('wasMatched'),
+                             'stubMapping': {key: stub[key] for key in ('id', 'name') if stub.get(key)}})
+            found[OBSERVED_JOURNAL] = json.dumps({'requests': kept, 'note': 'reduced: no headers or bodies; the tests may '
+                                                  'have reset the journal while the run went on'}).encode()[:OBSERVED_BYTES]
+    return found
+
+
+def attach_observed(session, run, outcome, started, log):
+    """Every run a session's stack ran: what it reached (observed_of) becomes its observed-* artifacts, after the tests'
+    own. Best effort: it never changes the run's outcome."""
+    directory = run_dir(run)
+    try:
+        containers = stack_containers(session['compose_project']) if session.get('compose_project') else None
+        found = observed_of(containers or [], started - 2, now() + 2)
+        if not found:
+            return
+        output = real_directory_below(directory, 'artifacts')
+        descriptor = open_directory(output, ())
+        try:
+            for name, data in found.items():
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=descriptor)
+                write_new(descriptor, name, data, 0o640)
+        finally:
+            os.close(descriptor)
+        listed = read_json(directory / 'artifacts.json')
+        listed = [item for item in (listed if isinstance(listed, list) else outcome.get('artifacts') or [])
+                  if isinstance(item, dict) and item.get('name') not in found] + \
+                 [{'name': name, 'size': len(data), 'test_id': None,
+                   'content_type': 'application/json' if name.endswith('.json') else 'text/plain'} for name, data in found.items()]
+        write_private(directory / 'artifacts.json', json.dumps(listed))
+        outcome.update(artifacts=listed[:RECORD_ARTIFACTS], artifacts_total=len(listed))
+    except Exception as error:  # noqa: BLE001 - a run's results are never lost to its observation
+        say(log, f'the observed coverage of the run could not be kept: {redact(str(error))[:200]}')
+
+
 def check_networks(project_name):
     """Every network of a session's Compose project as setup made it: internal, its gateway isolated (no address on the
     host). Anything else and the session is not made ready."""
@@ -5852,6 +5955,8 @@ def run_worker(identifier):
                 outcome['error'] = f"{outcome.get('error') or 'error'} ({proxy})"
         if data['target'] == 'test' and outcome.get('status') in ('failed', 'error', 'timed_out'):
             attach_shop_logs(session, identifier, outcome, int(data.get('started_at') or now()), log)
+        if data['target'] == 'test':
+            attach_observed(session, identifier, outcome, int(data.get('started_at') or now()), log)
         if data['target'] == 'test' and (code != 0 or outcome.get('status') in ('failed', 'error')):
             poison = sentinel_reason(log, offset, outcome)
             if poison:

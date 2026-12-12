@@ -7356,6 +7356,8 @@ def path_section(path):
 # what it reads, as a user's do. Built from the same status and the same alarm logic as the pages; never a secret.
 API_PREFIX = '/api/v1'
 API_PROJECT = r'[a-z0-9][a-z0-9_-]{0,63}'
+# A run's artifacts the shop itself wrote or served (bin/test-session: its error lines and the observed-* coverage): "manage".
+MANAGE_ARTIFACTS = ('shop-logs.txt', 'observed-access.log', 'observed-templates.txt', 'observed-mock-journal.json')
 API_LOG_LIMIT, API_LOG_KEEP = 1_500_000, 5000  # past about 10 000 lines (1.5 MB) the access log keeps its newest 5000
 # /api/v1/deploys: a call without ?since gives the newest DEPLOYS_FIRST; ?limit= defaults to DEPLOYS_LIMIT. The journal
 # keeps its newest DEPLOYS_KEPT records (a cursor older than that gets what is kept, with gap: true).
@@ -9241,9 +9243,9 @@ def handler(accounts):
                 self.api_logged(kind, name, 403)
                 return self.json_reply(403, {'error': 'this run used storage states: its artifacts need the permission "manage" '
                                                       'of Test environments', 'status': 403})
-            if artifact == 'shop-logs.txt' and not manage:  # the shop's logs: "manage", as the session's shop-logs route
+            if artifact in MANAGE_ARTIFACTS and not manage:  # the shop's logs and what it served: "manage", as shop-logs
                 self.api_logged(kind, name, 403)
-                return self.json_reply(403, {'error': 'the shop logs of a run need the permission "manage" of Test environments',
+                return self.json_reply(403, {'error': f'{artifact} of a run needs the permission "manage" of Test environments',
                                              'status': 403})
             if code != 200:  # no such run (404) or the helper failed: its answer
                 self.api_logged(kind, name, code)

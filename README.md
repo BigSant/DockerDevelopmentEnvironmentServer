@@ -2089,6 +2089,16 @@ session's next runs **wait in its queue** (below); one at a time per project for
   and its end the same way as its first artifact, `shop-logs.txt` (up to 500 lines per source; none is written when
   nothing was logged; best effort, it never changes the run's outcome); it is listed in the run's `artifacts` and linked on
   its page like any artifact, but read only with "manage" (`GET /runs/{id}/artifacts/shop-logs.txt` is 403 below it).
+- **What a run reached (observed coverage).** Every run on a session's stack, whatever its outcome, keeps three more
+  artifacts after its tests' own, for the test framework's `tf gaps --access-log/--templates/--mock-journal` (merge the
+  runs' files first): `observed-access.log` – the shop proxy's access lines logged between the run's start and end, static
+  files (CSS, JS, images, fonts) left out, each line redacted as a shop log line; `observed-templates.txt` – one line
+  `created on <time> from '<source .tpl>'` per compiled Smarty template of the copy (the whole session so far: a template
+  is compiled once); `observed-mock-journal.json` – the mock's request journal as `{"requests": [{"request": {method,
+  host, url, loggedDateString}, wasMatched, stubMapping: {id, name}}]}`, without headers or bodies and with secret query
+  values redacted (the tests may reset the journal while a run goes on, so it can be partial). Each is at most 32 MiB
+  (the newest lines), best effort (a source that cannot be read is left out; it never changes the run's outcome), and
+  read only with "manage", like `shop-logs.txt`.
 - **Everything of a run through the API** (what a runner reads; the pages show the same). `GET /runs/{id}` carries a
   page of its tests – every one is kept (`tests.json` beside the run, the passed ones too), failures first:
   `?status=failed,timedOut,interrupted,flaky,skipped,passed` (default the ones that did not pass, not `skipped`),
