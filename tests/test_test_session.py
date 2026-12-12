@@ -4681,8 +4681,57 @@ class ShopLogsTest(Base):
         self.assertTrue(answer["files"][0]["truncated"])
         self.assertEqual(answer_of("--manage", "--level=nope")["status"], 400)
 
+    def test_every_run_keeps_what_it_reached_as_observed_artifacts(self):
+        shutil.rmtree(self.ts.SESSIONS / "alpha")
+        session, _ = self.ready_session()
+        containers = [{"name": name, "status": "running", "restarts": "0", "oom": False, "exit": "0", "started": ""}
+                      for name in ("alpha-test-nginx-proxy-1.27", "alpha-test-php-fpm", "alpha-test-mock")]
+        access = ('10.0.0.2 - - [12/Dec/2026:07:00:00 +0000] "GET /lt/?token=s3cr3t HTTP/1.1" 200 5 "-" "pw" rt=0.1 urt=0.1 host=a.test\n'
+                  '10.0.0.2 - - [12/Dec/2026:07:00:01 +0000] "GET /themes/x/app.css?v=2 HTTP/1.1" 200 5 "-" "pw" rt=0 urt=- host=a.test\n'
+                  '2026/12/12 07:00:02 [error] 1#1: not an access line\n')
+        heads = ("<?php\n/* Smarty version 4.5.5, created on 2026-12-12 07:00:00\n  from 'file:/var/www/html/themes/x/templates/index.tpl' */\n"
+                 "<?php\n/* Smarty version 4.5.5, created on 2026-12-12 07:00:00\n  from 'file:/var/www/html/themes/x/templates/index.tpl' */\n"
+                 "<?php return array('container' => 1);")
+        journal = {"requests": [{"request": {"method": "POST", "host": "api.pay.example", "url": "/v1/pay?key=abc",
+                                             "loggedDateString": "2026-12-12T07:00:00Z", "headers": {"Authorization": "Bearer x"},
+                                             "body": "card=4111"},
+                                 "wasMatched": True, "stubMapping": {"id": "1", "name": "pay-ok", "response": {}}}]}
+
+        def docker(arguments, timeout=300):
+            return {"logs": access, "exec": heads if "sh" in arguments else json.dumps(journal)}[arguments[0]]
+
+        def fake_make(log, directory, target, *arguments, **keywords):
+            return 0
+        with patch.object(self.ts, "make", fake_make), patch.object(self.ts, "stack_containers", return_value=containers), \
+                patch.object(self.ts, "docker_output", side_effect=docker) as called:
+            run, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
+            self.ts.run_worker(run["id"])
+        self.assertIn("alpha-test-nginx-proxy-1.27", [a for call in called.call_args_list for a in call[0][0]], (self.ts.run_dir(run["id"]) / "log").read_text()[-1500:])
+        artifacts = self.ts.run_dir(run["id"]) / "artifacts"
+        logged = (artifacts / "observed-access.log").read_text()
+        self.assertEqual(logged.count("\n"), 1, logged)  # the stylesheet and the error line are left out
+        self.assertIn('"GET /lt/?token=*** HTTP/1.1" 200', logged)
+        self.assertNotIn("s3cr3t", logged)
+        self.assertEqual((artifacts / "observed-templates.txt").read_text(),
+                         "created on 2026-12-12 07:00:00 from 'file:/var/www/html/themes/x/templates/index.tpl'\n")
+        kept = json.loads((artifacts / "observed-mock-journal.json").read_text())["requests"][0]
+        self.assertEqual(kept, {"request": {"method": "POST", "host": "api.pay.example", "loggedDateString": "2026-12-12T07:00:00Z",
+                                            "url": "/v1/pay?key=***"}, "wasMatched": True, "stubMapping": {"id": "1", "name": "pay-ok"}})
+        names = [item["name"] for item in json.loads((self.ts.run_dir(run["id"]) / "artifacts.json").read_text())]
+        self.assertEqual(names, ["observed-access.log", "observed-templates.txt", "observed-mock-journal.json"])
+        self.assertEqual(self.ts.public_run(self.ts.find_run(run["id"]))["status"], "error")  # the fake make wrote no results
+        # Docker cannot be asked: no artifact and the run's outcome stands.
+        with patch.object(self.ts, "make", fake_make), patch.object(self.ts, "observed_of", side_effect=OSError("gone")):
+            again, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
+            self.ts.run_worker(again["id"])
+        self.assertEqual(self.ts.public_run(self.ts.find_run(again["id"]))["status"], "error")
+        self.assertIn("observed coverage of the run could not be kept", (self.ts.run_dir(again["id"]) / "log").read_text())
+
     def test_a_run_that_did_not_pass_keeps_the_errors_logged_while_it_ran(self):
         shutil.rmtree(self.ts.SESSIONS / "alpha")  # the fixture's record: this test makes its own session
+        observed = patch.object(self.ts, "observed_of", return_value={})  # its own test above
+        observed.start()
+        self.addCleanup(observed.stop)
         session, _ = self.ready_session()
         app = self.ts.session_app(session)
         logs = app / ".generated/test/app/var/logs"

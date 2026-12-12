@@ -2547,6 +2547,11 @@ class WebUiTest(Worker):
         self.assertEqual(self.api_call("/api/v1/runs/run-0123456789ab/artifacts/shop-logs.txt", viewer)[0], 403)
         self.assertEqual(self.request("GET", "/testenv/runs/run-0123456789ab/artifacts/shop-logs.txt", login=watcher)[0], 403)
         self.assertEqual(self.request("GET", "/testenv/runs/run-0123456789ab/artifacts/001-trace.zip", login=watcher)[0], 200)
+        # What the shop served while the run went on (observed-*: access lines, mock journal) is "manage" too.
+        (run / "artifacts/observed-access.log").write_text("GET /\n")
+        self.assertEqual(self.api_call("/api/v1/runs/run-0123456789ab/artifacts/observed-access.log", viewer)[0], 403)
+        self.assertEqual(self.request("GET", "/api/v1/runs/run-0123456789ab/artifacts/observed-access.log",
+                                      headers={"Authorization": f"Bearer {token}"})[2], "GET /\n")
         self.assertEqual(self.request("GET", "/api/v1/runs/run-0123456789ab/artifacts/shop-logs.txt",
                                       headers={"Authorization": f"Bearer {token}"})[2], "app.CRITICAL\n")
         self.write_session(status="failed", diagnostics={"step": "build", "containers": []})
