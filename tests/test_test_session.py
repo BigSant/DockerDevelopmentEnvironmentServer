@@ -2299,6 +2299,55 @@ class DigestTest(Base):
         directory.mkdir()
         self.assertEqual(self.ts.outcome_of(0, results, directory, self.ts.settings())["status"], "error")
 
+    def test_raw_pass_requires_a_fresh_report_when_requested(self):
+        for report in (None, {}, {"run": {"id": "sample"}, "kinds": {"e2e": {"ended": "now"}}}):
+            outcome = {"status": "passed"}
+            self.ts.reconcile_attempt(outcome, report, ("sample", 1))
+            self.assertEqual(outcome["status"], "error")
+
+    def test_only_a_proven_inapplicable_shard_can_complete_without_execution(self):
+        attempt = {"number": 2, "complete": True, "passed": True, "shard": "1/2", "notApplicable": True, "results": 2}
+        report = {"run": {"id": "sample"}, "gate": {"verdict": "fail"},
+                  "kinds": {"e2e": {"ended": "now", "passes": [{}, {}], "exitCode": 0, "attempt": attempt}}}
+        for code, shard, count, errors, expected in ((0, "1/2", 2, None, "passed"), (1, "1/2", 2, None, "error"),
+                                                       (0, "2/2", 2, None, "error"), (0, "1/2", 0, None, "error"),
+                                                       (0, "1/2", 2, ["broken"], "error")):
+            outcome = {"status": "error", "summary": {"skipped": count}, "executed": False, "errors": errors}
+            self.ts.reconcile_attempt(outcome, report, ("sample", 1), code, shard)
+            self.assertEqual(outcome["status"], expected)
+            self.assertFalse(outcome["executed"])
+            for full in (True, False):
+                self.assertEqual(self.ts.public_run(dict(outcome, roles=["user"]), full=full)["release_gate"], "fail")
+
+    def test_current_attempt_and_cumulative_gate_are_separate(self):
+        attempt = {"number": 2, "complete": True, "passed": True}
+        report = {"run": {"id": "sample"}, "gate": {"verdict": "fail"},
+                  "kinds": {"e2e": {"ended": "now", "passes": [{}, {}], "attempt": attempt}}}
+        for complete, passed, expected in ((True, True, "passed"), (True, False, "failed"), (False, False, "error")):
+            attempt.update(complete=complete, passed=passed)
+            outcome = {"status": "passed"}
+            self.ts.reconcile_attempt(outcome, report, ("sample", 1))
+            self.assertEqual(outcome, {**outcome, "status": expected, "release_gate": "fail"})
+
+    def test_non_failure_outcomes_and_fail_fast(self):
+        for name in ("accepted", "environment", "overridden", "excluded", "quarantined", "pending", "n/a", "skipped", "not-run"):
+            item = self.ts.case_test({"outcome": name})
+            self.assertEqual((item["status"], item["outcome"]), ("skipped", name))
+        for name in ("failed", "blocked", "unknown"):
+            self.assertEqual(self.ts.case_test({"outcome": name})["status"], "failed")
+        results = self.root / "results"
+        directory = self.root / "run"
+        results.mkdir()
+        directory.mkdir()
+        spec = {"title": "a", "file": "a.spec.ts", "tests": [{"status": "skipped", "annotations": [{"type": "fail-fast"}],
+                                                             "results": [{"status": "skipped"}]}]}
+        (results / "report.json").write_text(json.dumps({"stats": {"skipped": 1}, "suites": [{"specs": [spec]}]}))
+        with patch.object(self.ts, "RECORD_LIMIT", 1):
+            outcome = self.ts.outcome_of(0, results, directory, self.ts.settings())
+        self.assertEqual(outcome["not_run"], 1)
+        self.assertEqual(outcome["tests"], [])
+        self.assertEqual(len(json.loads((directory / "tests.json").read_text())), 1)
+
     def test_an_outcome_says_why_nothing_ran(self):
         directory = self.root / "run"
         directory.mkdir()
@@ -3523,6 +3572,25 @@ class AutotestRunsTest(Base):
         kind["attempt"]["number"] = 3
         self.assertEqual(run(report)["status"], "passed", "clean analysis with no findings")
 
+    def test_first_check_appended_to_e2e_and_first_e2e_appended_to_a_check(self):
+        session = self.ready()
+        report = {"run": {"id": "sample"}, "kinds": {"e2e": {"status": "done"}}}
+        self.run_one(session, self.fake_make(unified=report))
+        kind = {"status": "done", "ended": "now", "exitCode": 0,
+                "attempt": {"number": 1, "complete": True, "passed": True}}
+        report["kinds"]["phpunit"] = kind
+        report["cases"] = {"x": {"id": "x", "kind": "phpunit", "title": "x", "outcome": "passed"}}
+        with patch.object(self.ts, "check_kind_selection", lambda kind, chosen: None):
+            fresh = self.run_one(session, self.fake_make(unified=report), kind="phpunit")
+            self.assertEqual(fresh["status"], "passed", fresh)
+            self.assertEqual(self.run_one(session, self.fake_make(unified=report), kind="phpunit")["status"], "error")
+        for initial in ({}, {"e2e": {"status": "waiting"}}):
+            previous = self.ts.check_pass({"run": report["run"], "kinds": initial}, "e2e")
+            report.update(kinds={"e2e": kind}, gate={"verdict": "pass"})
+            outcome = {"status": "passed"}
+            self.ts.reconcile_attempt(outcome, report, previous)
+            self.assertEqual(outcome.get("release_gate"), "pass")
+
     def test_analysis_reservation_uses_tool_settings(self):
         limits = self.ts.settings()
         with tempfile.TemporaryDirectory() as work, patch.object(self.ts, "session_app", return_value=Path(work)), \
@@ -3623,6 +3691,17 @@ class AutotestRunsTest(Base):
             with self.subTest(request=request):
                 self.refused(400, self.post, session, **request)
         self.refused(400, self.ts.start_run, {"target": "live", "project": "alpha", "kind": "phpstan"}, "t", True, {})
+
+    def test_mixed_rerun_does_not_drop_shared_specs(self):
+        previous = {"session": "same", "status": "failed"}
+        tests = [{"id": name, "file": file, "status": "failed", "project": project}
+                 for name, file, project in (("A-1", "a.spec.ts", "project"), ("B-1", "../test-framework/core/b.spec.ts", "candidate"))]
+        with patch.object(self.ts, "read_json", side_effect=[previous, tests]):
+            files, pattern, projects = self.ts.rerun_selection("run-111111111111", {"id": "same"})
+        self.assertEqual(files, [])
+        self.assertEqual(projects, ["project", "candidate"])
+        for code in ("A-1", "B-1"):
+            self.assertIn(code, pattern)
 
     def test_rerun_not_run_continues_a_stopped_run_with_the_tests_it_never_started(self):
         session = self.ready()
@@ -3817,6 +3896,10 @@ class AutotestRunsTest(Base):
                 results = directory / ".generated/test/data/playwright"
                 results.mkdir(parents=True, exist_ok=True)
                 (results / "report.json").write_text(json.dumps({"stats": {"expected": 1, "unexpected": 0}, "suites": []}))
+                (results / "report").mkdir(exist_ok=True)
+                (results / "report/report.json").write_text(json.dumps({
+                    "run": {"id": "retried"}, "gate": {"verdict": "pass"},
+                    "kinds": {"e2e": {"ended": "now", "status": "done", "exitCode": 0}}}))
             return 0
 
         def fake_run_logged(log, argv, **keywords):
@@ -3832,10 +3915,22 @@ class AutotestRunsTest(Base):
         self.assertEqual(restarted[0][:4], ["docker", "restart", "--time", "10"])
         self.assertTrue(restarted[0][4].endswith("mock"))
 
+    def test_session_report_revisions_only_for_recorded_inputs(self):
+        session = {"env_commit": "a" * 40, "shop_commit": "b" * 40}
+        with patch.object(self.ts, "setup_version", return_value={"commit": "c" * 40}):
+            args = self.ts.report_revisions(session, "d" * 40, "e" * 40)
+            self.assertIn("framework=" + "d" * 40, args[0])
+            self.assertIn("specs=" + "e" * 40, args[0])
+            self.assertFalse(self.ts.report_revisions(session, "d" * 40, "e" * 40, patched=True))
+            self.capable = False
+            self.assertFalse(self.ts.report_revisions(session, "d" * 40, "e" * 40))
+
     def test_tests_ref_gives_the_frameworks_spec_directories_of_another_commit_as_data(self):
         pinned, newer = TrustTest.framework_submodule(self)
         tf = self.root / "work/tf"
         (tf / "modules/cart").mkdir(parents=True)
+        (tf / "archetypes").mkdir(exist_ok=True)
+        (tf / "archetypes/gateway.ts").write_text("// shared helper\n")
         (tf / "modules/cart/cart.spec.ts").write_text("// mutated\n")
         (tf / "runner/tf").write_text("#!/bin/sh\necho evil\n")
         git(tf, "add", "-A")
@@ -3849,6 +3944,11 @@ class AutotestRunsTest(Base):
         self.assertEqual(run["tests_ref"], "falsify")
         self.assertIn(f"framework_content={content / 'framework-ref'}", self.made[-1][1])
         self.assertEqual((content / "framework-ref/modules/cart/cart.spec.ts").read_text(), "// mutated\n")
+        self.assertTrue((content / "framework-ref/archetypes/gateway.ts").is_file())
+        with patch.object(self.ts, "setup_has", return_value=False):
+            self.ts.framework_content(session, "falsify", self.root / "older-setup.log")
+        self.assertFalse((content / "framework-ref/archetypes").exists())
+        self.assertTrue((content / "framework-ref/modules/cart/cart.spec.ts").is_file())
         self.assertFalse((content / "framework-ref/runner").exists(), "the spec directories only: never its runner")
         self.assertEqual((content / "framework/runner/contract.json").read_text(), '{"contract": "tf-runner/1"}\n',
                          "the trusted framework is untouched")
@@ -3990,7 +4090,7 @@ class AutotestRunsTest(Base):
         e2e_args = [args for target, args in self.made if target == "e2e"][-1]
         self.assertIn("shard=2/4", e2e_args)
         # R12a: invalid shards refused with 400.
-        for bad in ("0/4", "5/4", "1/0", "1/101", "abc", "1/2/3", 12):
+        for bad in ("0/4", "5/4", "1/0", "1/65", "1/101", "abc", "1/2/3", 12):
             with self.subTest(shard=bad):
                 self.refused(400, self.post, session, shard=bad)
         # R12a: shard refused on non-e2e check kind.

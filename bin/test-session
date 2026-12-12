@@ -150,7 +150,7 @@ REPORT_DIRECTORY = 'report'  # the unified run report (tf report), below .genera
 # setup's run-e2e.sh: the unit gates' clean passes per input (gate-cache.cjs), kept across a session's runs so its later
 # runs with the same framework, specs and environment skip them; gone with the session's clone.
 GATE_CACHE_DIRECTORY = '.gate-cache'
-FRAMEWORK_CONTENT = ('modules', 'core', 'theme', 'mocks')  # a tests_ref's spec directories (data only)
+FRAMEWORK_CONTENT = ('modules', 'core', 'theme', 'mocks', 'archetypes')  # a tests_ref's spec directories (data only)
 CONTAINERS_CHANGED = 'containers changed since make autotest-prepare'
 MOCK_UNRESPONSIVE = 'the mock service does not answer'
 MOCK_NO_CERT = 'the mock presents no TLS certificate'
@@ -4156,9 +4156,12 @@ def rerun_selection(identifier, session, field='rerun_failed'):
     if not failed:
         raise Refusal(400, f'rerun_failed: {identifier} has no failed, timed-out or interrupted test')
     files, parts, projects = [], [], []
+    all_files = True
     for item in failed:
         file = str(item.get('file') or '')
-        if file and SPEC_FILTER.fullmatch(file) and '..' not in PurePosixPath(file).parts and file not in files:
+        if not file or not SPEC_FILTER.fullmatch(file) or '..' in PurePosixPath(file).parts:
+            all_files = False  # A partial file filter would silently drop the other tests.
+        elif file not in files:
             files.append(file)
         code = item.get('id') if isinstance(item.get('id'), str) and CODE_ID.fullmatch(f'[CODE] {item["id"]}') else None
         if code:
@@ -4171,7 +4174,7 @@ def rerun_selection(identifier, session, field='rerun_failed'):
         project = str(item.get('project') or '')
         if PLAYWRIGHT_PROJECT.fullmatch(project) and project not in projects:
             projects.append(project)
-    return (files if len(files) <= 100 else []), '|'.join(parts), projects
+    return (files if all_files and len(files) <= 100 else []), '|'.join(parts), projects
 
 
 def check_kind_selection(kind, selection):
@@ -4274,14 +4277,14 @@ def check_files(files):
 
 
 def check_shard(value):
-    """Validate optional Playwright shard string i/N with 1 <= i <= N <= 100."""
+    """Validate optional Playwright shard string i/N with 1 <= i <= N <= 64."""
     if value is None:
         return None
     if not isinstance(value, str):
-        raise Refusal(400, 'shard: i/N with 1 <= i <= N <= 100 (e.g. 1/4)')
+        raise Refusal(400, 'shard: i/N with 1 <= i <= N <= 64 (e.g. 1/4)')
     match = SHARD.fullmatch(value)
-    if not match or not (1 <= int(match[1]) <= int(match[2]) <= 100):
-        raise Refusal(400, 'shard: i/N with 1 <= i <= N <= 100 (e.g. 1/4)')
+    if not match or not (1 <= int(match[1]) <= int(match[2]) <= 64):
+        raise Refusal(400, 'shard: i/N with 1 <= i <= N <= 64 (e.g. 1/4)')
     return value
 
 
@@ -4343,7 +4346,7 @@ def run_dir(identifier):
 # What "view" sees of a run that used storage states: its outcome in numbers, never text a page could have put there.
 VIEW_ONLY = ('id', 'kind', 'status', 'target', 'project', 'environment', 'session', 'client_run_id', 'summary', 'roles',
              'created_at', 'started_at', 'finished_at', 'executed', 'env_commit', 'tests_commit', 'workers', 'test_kind',
-             'position', 'report', 'shard')
+             'position', 'report', 'shard', 'release_gate')
 
 
 def public_run(data, full=True, positions=None):
@@ -4355,7 +4358,7 @@ def public_run(data, full=True, positions=None):
                                             'client_run_id', 'step', 'error', 'errors', 'summary', 'tests', 'artifacts',
                                             'created_by', 'roles', 'path', 'snapshot', 'workers', 'memory_mb', 'cpus', 'egress',
                                             'tests_counts', 'artifacts_total', 'resources', 'note', 'warnings', 'test_kind',
-                                            'selection', 'projects', 'report', 'shard', 'rerun_failed', 'rerun_not_run', 'tests_ref',
+                                            'selection', 'projects', 'report', 'shard', 'release_gate', 'rerun_failed', 'rerun_not_run', 'tests_ref',
                                             'tests_source', 'specs_ref', 'specs_commit', 'specs_source', 'workers_auto', 'queue_note',
                                             'memory_available_min_mb', 'autotest_retried', 'mock_restarted', 'not_run', 'end_reason', 'audit')}
     shown['actor'] = data.get('actor') or data.get('created_by')
@@ -5668,13 +5671,16 @@ def framework_content(session, ref, log):
     remove_tree(target)
     real_directory_below(target.parent, target.name)
     for part in FRAMEWORK_CONTENT:
+        if part == 'archetypes' and not setup_has('session-report-v2'):
+            continue
         if git(repository, 'ls-tree', '-d', commit, '--', part, check=False):
             export_tree(repository, {}, commit, part, target / part, log)
     return commit, source
 
 
 CASE_STATUS = {'passed': 'passed', 'failed': 'failed', 'timedOut': 'timedOut', 'interrupted': 'interrupted',
-               'flaky': 'flaky', 'skipped': 'skipped', 'n/a': 'skipped', 'fixme': 'skipped'}
+               'flaky': 'flaky', 'skipped': 'skipped', 'n/a': 'skipped', 'fixme': 'skipped', 'blocked': 'failed',
+               **dict.fromkeys(('pending', 'not-run', 'accepted', 'environment', 'excluded', 'overridden', 'quarantined'), 'skipped')}
 
 
 def annotations_of(items):
@@ -5720,10 +5726,11 @@ def case_test(case):
     title = str(case.get('title') or case.get('id') or '')[:500]
     file = str(case.get('file') or '')[:300] or None
     line = case.get('line') if isinstance(case.get('line'), int) and not isinstance(case.get('line'), bool) else None
-    status = CASE_STATUS.get(str(case.get('outcome') or case.get('status') or ''), 'failed')
+    outcome = str(case.get('outcome') or case.get('status') or '')
+    status = CASE_STATUS.get(outcome, 'failed')
     return {'test_id': f'{file} › {title}'[:800] if file else title[:800], 'id': code_of(title) or (str(case['id'])[:100]
                                                                                                     if case.get('id') else None),
-            'file': file, 'line': line, 'title': title, 'status': status, 'attempts': 1, 'error': message,
+            'file': file, 'line': line, 'title': title, 'status': status, 'outcome': outcome[:40], 'attempts': 1, 'error': message,
             'step': (str(case.get('step'))[:300] if case.get('step') else str(location)[:300] if location else None),
             'annotations': annotations_of(case.get('annotations')), 'artifacts': [],
             'duration_ms': number(case['durationMs']) if case.get('durationMs') is not None else None,
@@ -5781,20 +5788,64 @@ def sentinel_reason(log, offset, outcome):
     return None
 
 
+def report_revisions(session, framework, specs, patched=False):
+    """The host selected these revisions before exporting data into the isolated session."""
+    if patched or not setup_has('session-report-v2'):
+        return []
+    revisions = {'env': session.get('env_commit'), 'shop': session.get('shop_commit'),
+                 'framework': framework, 'specs': specs, 'setup': setup_version()['commit']}
+    if not all(COMMIT.fullmatch(value or '') for value in revisions.values()):
+        return []
+    return ['TF_REPORT_COMMITS=' + ','.join(f'{key}={value}' for key, value in revisions.items())]
+
+
 def check_pass(report, name):
     """The report run and pass together identify a check, including a zero-finding analysis."""
     report = report or {}
     kind = report_kind(report, name)
     run = report.get('run')
     passes = kind.get('passes')
-    return (run.get('id') if isinstance(run, dict) else None,
-            (len(passes) or 1) if isinstance(passes, list) else 1)
+    number = (len(passes) or 1) if isinstance(passes, list) else 1
+    if not kind or kind.get('status') in ('waiting', 'not-run'):
+        number = 0
+    return (run.get('id') if isinstance(run, dict) else None, number)
 
 
 def report_kind(report, name):
     kinds = report.get('kinds')
     kind = kinds.get(name) if isinstance(kinds, dict) else None
     return kind if isinstance(kind, dict) else {}
+
+
+def reconcile_attempt(outcome, report, previous, code=None, shard=None):
+    """The Playwright run and the cumulative release gate answer different questions."""
+    kind = report_kind(report or {}, 'e2e')
+    identity = check_pass(report, 'e2e')
+    if not identity[0] or not identity[1] or identity == previous or not kind.get('ended'):
+        if outcome.get('status') == 'passed':
+            outcome.update(status='error', error='no fresh completed framework report for this E2E run')
+        return
+    attempt = kind.get('attempt')
+    gate = report.get('gate')
+    if isinstance(gate, dict) and gate.get('verdict') in ('pass', 'fail', 'open'):
+        outcome['release_gate'] = gate['verdict']
+    skipped = (outcome.get('summary') or {}).get('skipped', 0)
+    if (code == 0 and shard and outcome.get('status') == 'error' and not outcome.get('executed')
+            and not outcome.get('errors') and skipped and outcome.get('release_gate') in ('pass', 'fail')
+            and isinstance(attempt, dict) and attempt.get('shard') == shard and attempt.get('notApplicable') is True
+            and attempt.get('passed') is True and attempt.get('complete') is True and attempt.get('number') == identity[1]
+            and kind.get('exitCode') == 0 and attempt.get('results') == skipped):
+        outcome.update(status='passed', error=None)
+    if outcome.get('status') == 'passed':
+        if outcome.get('release_gate') not in ('pass', 'fail'):
+            outcome.update(status='error', error='the framework did not close the release gate')
+        elif not isinstance(attempt, dict):
+            if kind.get('status') != 'done' or kind.get('exitCode') != 0:
+                outcome.update(status='error', error='no successful E2E verdict in the legacy report')
+        elif attempt.get('complete') is not True or attempt.get('number') != identity[1]:
+            outcome.update(status='error', error='the framework did not complete this E2E attempt')
+        elif attempt.get('passed') is False:
+            outcome.update(status='failed', error='the framework rejected this E2E attempt')
 
 
 def check_outcome(code, results, directory, data, log, offset, started, limits, previous=None):
@@ -5822,7 +5873,7 @@ def check_outcome(code, results, directory, data, log, offset, started, limits, 
         status, error = 'timed_out', f'the run reached TEST_RUN_TIMEOUT_MINUTES ({limits["TEST_RUN_TIMEOUT_MINUTES"]}) and was stopped'
     elif not executed:
         status, error = 'error', (last_words(log, offset) if code else None) or f'no completed report for this {name} run'
-    elif tool_code == 0 and code == 0 and not summary['failed'] and not any(
+    elif tool_code == 0 and code == 0 and attempt.get('passed', True) and not summary['failed'] and not any(
             item.get('outcome') in ('failed', 'blocked') for item in cases):
         status, error = 'passed', None
     elif summary['failed'] or (tool_code == 1 and kind.get('findings')) or any(
@@ -5830,7 +5881,11 @@ def check_outcome(code, results, directory, data, log, offset, started, limits, 
         status, error = 'failed', None
     else:
         status, error = 'error', last_words(log, offset) or f'make test kind={name} ended with exit {code}'
-    return recorded_outcome(directory, status, error, None, summary, tests, [], executed)
+    outcome = recorded_outcome(directory, status, error, None, summary, tests, [], executed)
+    gate = report.get('gate')
+    if fresh and isinstance(gate, dict) and gate.get('verdict') in ('pass', 'fail', 'open'):
+        outcome['release_gate'] = gate['verdict']
+    return outcome
 
 
 def run_worker(identifier):
@@ -5863,6 +5918,8 @@ def run_worker(identifier):
                 raise RuntimeError(f'the remote test host {HOST["host"]} cannot be reached')
             step = 'specs'
             advance(step)
+            specs_commit = session.get('tests_commit')
+            commit = session.get('framework_commit')
             if data.get('specs_ref'):
                 specs, specs_commit, specs_source = session_specs_ref(session, data['specs_ref'], log)
                 update_run(identifier, specs_commit=specs_commit, specs_source=specs_source)
@@ -5879,6 +5936,7 @@ def run_worker(identifier):
                 commit, source = framework_content(session, data['tests_ref'], log)
                 update_run(identifier, tests_commit=commit, tests_source=source)
                 framework_place = Path(remote_of(content / 'framework-ref')) if HOST.get('ssh') else content / 'framework-ref'
+            revisions = report_revisions(session, commit, specs_commit, (directory / 'patch.diff').is_file())
         else:
             step = 'clone'
             advance(step)
@@ -5892,7 +5950,7 @@ def run_worker(identifier):
             advance(step)
             previous = check_pass(unified_report(results), data['test_kind'])
             report = check_report(data.get('report') or 'add', results)
-            arguments = [f'kind={data["test_kind"]}', *([f'report={report}'] if report else []),
+            arguments = [f'kind={data["test_kind"]}', *revisions, *([f'report={report}'] if report else []),
                          *[f'{key}={value}' for key, value in sorted((data.get('selection') or {}).items())]]
             offset, started = log_size(log), time.time()
             code = make(log, app, 'test', *arguments, timeout=limits['TEST_RUN_TIMEOUT_MINUTES'] * 60, run=identifier,
@@ -5904,6 +5962,7 @@ def run_worker(identifier):
             outcome = check_outcome(code, results, directory, data, log, offset, started, limits, previous)
             update_run(identifier, ('running',), step=None, finished_at=now(), worker=None, **outcome)
             return
+        previous_e2e = check_pass(unified_report(results), 'e2e') if data.get('report') else None
         step = 'e2e-install'
         advance(step)
         if make(log, app, 'e2e-install', f'container={identifier}', timeout=900, run=identifier, fetch=()):
@@ -5924,6 +5983,8 @@ def run_worker(identifier):
             arguments.append(f'shard={data["shard"]}')
         if data.get('report'):
             arguments.append(f'report={run_report(data["report"], results)}')
+            if data['target'] == 'test':
+                arguments.extend(revisions)
         if framework_place:
             arguments.append(f'framework_content={framework_place}')
         auth = directory / 'auth'
@@ -5992,6 +6053,8 @@ def run_worker(identifier):
                 run_progress(identifier, final=True)
             raise Cancelled()
         outcome = outcome_of(code, results, directory, limits, launched=True)
+        if previous_e2e is not None:
+            reconcile_attempt(outcome, unified_report(results), previous_e2e, code, data.get('shard'))
         with contextlib.suppress(OSError):
             run_progress(identifier, final=True)  # the last of its log counted: kept beside the report
         outcome['resources'] = resources if resources['samples'] else None
@@ -6339,8 +6402,8 @@ def outcome_of(code, results, directory, limits, launched=False):
     outcome = {'status': status, 'error': error, 'errors': errors or None, 'summary': summary, 'tests': tests[:RECORD_TESTS],
                'artifacts': artifacts[:RECORD_ARTIFACTS], 'executed': executed, 'tests_counts': counts,
                'artifacts_total': len(artifacts), 'not_run': sum(1 for item in tests if item.get('not_run') is True)}
-    while tests and len(json.dumps(outcome)) > RECORD_LIMIT:
-        del tests[len(tests) // 2:]  # the summary keeps the counts
+    while outcome['tests'] and len(json.dumps(outcome)) > RECORD_LIMIT:
+        del outcome['tests'][len(outcome['tests']) // 2:]  # the summary keeps the counts
         outcome['tests_truncated'] = True
     return outcome
 
@@ -6517,7 +6580,7 @@ def framework_timings(results):
     """Join by spec, case and Playwright's attempt clock. Never borrow timing from a previous shard."""
     timings = {}
     report = unified_report(results) or {}
-    current = check_pass(report, 'e2e')[1]
+    current = check_pass(report, 'e2e')[1] or 1  # legacy timing records have no kinds table
     for case in report_cases(report):
         if case.get('kind') != 'e2e' or case.get('pass', 1) != current or not case.get('started'):
             continue
@@ -6592,7 +6655,9 @@ def digest(report, results, target, limit_mb):
                     notes = test.get('annotations') if test.get('annotations') else last.get('annotations')
                     spec_line = spec.get('line') if isinstance(spec.get('line'), int) and not isinstance(spec.get('line'), bool) else None
                     # Not run: skipped without any attempt - the run stopped (a timeout, a cancel) before it (rerun_not_run).
-                    if status == 'skipped' and not results_list:
+                    stopped = any(note['type'] == 'fail-fast' for source in (test, last)
+                                  for note in annotations_of(source.get('annotations')))
+                    if status == 'skipped' and (not results_list or stopped):
                         extra = {'not_run': True}
                     else:
                         extra = {}

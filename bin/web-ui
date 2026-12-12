@@ -1684,8 +1684,8 @@ def plan_testenv_run(form, status):
         if kind != 'e2e':
             raise Invalid('Shard: goes with kind e2e only.')
         idx, total = (int(part) for part in shard.split('/'))
-        if not (1 <= idx <= total <= 100):
-            raise Invalid('Shard: i/N with 1 <= i <= N <= 100 (e.g. 1/4).')
+        if not (1 <= idx <= total <= 64):
+            raise Invalid('Shard: i/N with 1 <= i <= N <= 64 (e.g. 1/4).')
         body['shard'] = shard
     projects = form.get('projects', '').replace(',', ' ').split()
     if projects:
@@ -8879,7 +8879,7 @@ TESTENV_SCHEMAS = {
            for name in ('area', 'module', 'asana', 'changed', 'suite', 'case')},
         'projects': {'type': 'array', 'items': {'type': 'string'}, 'maxItems': 10},
         'shard': {'type': 'string', 'pattern': '^[1-9][0-9]{0,2}/[1-9][0-9]{0,2}$',
-                  'description': 'Playwright shard (i/N with 1 <= i <= N <= 100)'},
+                  'description': 'Playwright shard (i/N with 1 <= i <= N <= 64)'},
         'report': {'type': 'string', 'enum': ['add', 'new']},
         'rerun_failed': {'type': 'string', 'pattern': '^run-[0-9a-f]{12}$'},
         'rerun_not_run': {'type': 'string', 'pattern': '^run-[0-9a-f]{12}$',
