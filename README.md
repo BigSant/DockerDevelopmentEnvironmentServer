@@ -1500,6 +1500,12 @@ and `bin/test-session`, the same validation and audit lines), each action previe
   the failed and blocked ones by category – `defect`, `question`, `environment`, unannotated, each a filter –, its kinds,
   and its cases 200 a page, by default the ones that did not pass, with their annotations, file:line and error;
   *Download report.zip*, the HTML report).
+  The **Security** tab at `/testenv/sessions/<id>/report?view=security` shows the report's security status,
+  new findings by risk, catalog time in UTC, source results, accepted exceptions, browser tests and CWE coverage.
+  Each result list shows up to 200 rows per page. A version match adds no test coverage by itself.
+  The overview links to the tab and shows the same status, new count and catalog time. Older reports without
+  the optional `security` summary show **Unavailable**. Rebuilding the report with a current `tf report render`
+  recovers what the saved results support. Both views use the same session permissions and report API.
 - **`/testenv/project/<name>`** – the session, the project's sessions (the ended ones still readable, each to its page),
   the project's runs newest first (20 a page, *Older →*), and with "manage":
   *Create a session* (data set, environment ref, shop ref, TTL), *Run the suite* – the API's fields: target

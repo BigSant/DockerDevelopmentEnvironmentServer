@@ -2836,6 +2836,7 @@ font-weight:600;padding:0 12px 2px}
 .board td{background:var(--panel);padding:10px;vertical-align:top;border-top:1px solid var(--rule);border-bottom:1px solid var(--row-edge);
 font-family:var(--mono);font-size:13px}
 .board td[data-label]::before{content:none}
+.board.security td{overflow-wrap:anywhere}
 .board td:first-child{border-radius:4px 0 0 4px;border-left:3px solid var(--amber)}
 .board td:last-child{border-radius:0 4px 4px 0}
 .board tr.is-ok td:first-child{border-left-color:var(--go)}.board tr.is-bad td:first-child{border-left-color:var(--stop)}
@@ -6981,6 +6982,108 @@ class Page:
         types = {str(item.get('type')) for item in case.get('annotations') or [] if isinstance(item, dict)}
         return next((kind for kind in cls.REPORT_CATEGORIES[:-1] if kind in types), 'unannotated')
 
+    @staticmethod
+    def security_badge(state):
+        state = str(state)
+        tones = {'passed': 'ok', 'failed': 'bad', 'partial': 'warn', 'blocked': 'warn', 'running': 'run',
+                 'not tested': 'muted', 'n/a': 'muted'}
+        return badge(state.capitalize() if state in tones else 'Unavailable', tones.get(state, 'muted'))
+
+    def report_security(self, report, view, query):
+        """Read the report's own security verdict. All report text, including source names, is untrusted."""
+        def text(value):
+            return e(str(value or '')[:2000])
+
+        def number(value):
+            return str(value) if type(value) is int and value >= 0 else '—'
+
+        def items(key):
+            entries = view.get(key)
+            return [r for r in entries if isinstance(r, dict)] if isinstance(entries, list) else []
+
+        def table(headers, rows):
+            head = ''.join(f'<th scope="col">{label}</th>' for label in headers)
+            body = ''.join('<tr>' + ''.join(f'<td data-label="{label}">{cell}</td>'
+                                             for label, cell in zip(headers, row)) + '</tr>' for row in rows)
+            return ('<div class="scroll"><table class="board security"><thead><tr>' + head +
+                    '</tr></thead><tbody>' + body + '</tbody></table></div>')
+
+        def section(title, key, headers, entries, row, empty):
+            value = query.get(key, [''])[0]
+            start = int(value) if re.fullmatch('[0-9]{1,7}', value) else 0
+            if start >= len(entries):
+                start = 0
+            stop = min(len(entries), start + self.REPORT_PAGE)
+            heading = f'<h2 id="{key}">{title} <span class="muted">{len(entries)}</span></h2>'
+            if not entries:
+                return heading + f'<p class="muted">{empty}</p>'
+            links = []
+            for offset, label in ((start - self.REPORT_PAGE, 'Previous'), (stop, 'Next')):
+                if 0 <= offset < len(entries):
+                    links.append(f'<a class="btn" href="?view=security&amp;{key}={offset}#{key}">{label}</a>')
+            pager = f'<p>{start + 1}–{stop} of {len(entries)} {" ".join(links)}</p>' if links else ''
+            return heading + table(headers, (row(r) for r in entries[start:stop])) + pager
+
+        if not view:
+            return ('<p class="callout warn">Security summary unavailable. A missing summary does not indicate a pass. '
+                    'Rebuild this report with an updated test-framework using <code>tf report render</code>.</p>')
+        severity = view['severity']
+        body = ['<div class="stats">']
+        for risk in ('critical', 'high', 'medium', 'low', 'unrated'):
+            body.append(f'<div class="stat"><b>{number(severity.get(risk))}</b><span>{risk.capitalize()}</span></div>')
+        body.append('</div><nav aria-label="Security sections"><a href="#findings">New findings</a> · '
+                    '<a href="#exceptions">Exceptions</a> · <a href="#browser">Security E2E</a> · '
+                    '<a href="#cwes">CWE coverage</a></nav>')
+        if view.get('status') == 'not tested':
+            body.append('<p class="empty">No security results yet. Run deps-audit to check installed versions.</p>')
+        body.append('<h2>Checks</h2>')
+        body.append(table(('Area', 'Source', 'Status', 'New', 'Accepted'), (
+            (text(r.get('section')), text(r.get('label')) + (f'<br><span class="muted">{text(r["detail"])}</span>'
+                                                           if r.get('detail') else ''),
+             self.security_badge(r.get('state')), number(r.get('new')), number(r.get('accepted')))
+            for r in items('sources')[:40])))
+
+        kinds = report.get('kinds')
+        cases = report.get('cases')
+
+        def mapped(ref):
+            cwes = ref.get('cwes')
+            return ', '.join(text(c) for c in cwes[:40]) if isinstance(cwes, list) and cwes else '—'
+
+        def finding(ref):
+            kind = kinds.get(str(ref.get('kind'))) if isinstance(kinds, dict) else None
+            records = kind.get('findings') if isinstance(kind, dict) else None
+            index = ref.get('index')
+            item = records[index] if (isinstance(records, list) and type(index) is int and 0 <= index < len(records)) else None
+            detail = 'Finding unavailable'
+            if isinstance(item, dict):
+                where = text(item.get('file'))
+                if where and item.get('line'):
+                    where += ':' + number(item['line'])
+                detail = f'<code>{text(item.get("rule"))}</code> {where}<br>{text(item.get("message"))}'
+            return text(ref.get('source')), text(str(ref.get('risk') or 'unrated').capitalize()), mapped(ref), detail
+
+        def browser_test(ref):
+            item = cases.get(str(ref.get('id'))) if isinstance(cases, dict) else None
+            if not isinstance(item, dict):
+                return text(ref.get('id')), self.security_badge(None), '—', '—'
+            return (text(item.get('title')), self.security_badge(ref.get('state')), mapped(ref),
+                    'Yes' if item.get('gates', True) else 'No')
+
+        refs = items('findings')
+        body.append(section('New findings', 'findings', ('Source', 'Risk', 'CWE', 'Detail'),
+                            [ref for ref in refs if not ref.get('accepted')], finding, 'No new findings reported.'))
+        body.append(section('Exceptions', 'exceptions', ('Source', 'Risk', 'CWE', 'Detail and reason'),
+                            [ref for ref in refs if ref.get('accepted')], finding, 'No exceptions recorded.'))
+        body.append(section('Security E2E', 'browser', ('Case', 'Status', 'CWE', 'Gates release'),
+                            items('e2e'), browser_test, 'No security cases reported.'))
+        body.append(section('CWE coverage', 'cwes', ('CWE', 'Test status', 'Tests run', 'New', 'Accepted'),
+                            items('cwes'), lambda r: (text(r.get('id')), self.security_badge(r.get('state')),
+                            f'{number(r.get("tested"))} / {number(r.get("total"))}' if r.get('total') else '—',
+                            number(r.get('new')), number(r.get('accepted'))), 'No CWE mappings in this run.'))
+        body.append('<p class="muted">Only explicitly mapped tests count. A catalog match is not a test result.</p>')
+        return ''.join(body)
+
     def testenv_report_page(self, identifier, report, query, error):
         """A session's unified run report (tf report's report.json: the latest result of every case of every run and
         check kind) as a page: the gate, counts per outcome, the failures by category (defect, question, environment,
@@ -6989,6 +7092,28 @@ class Page:
         if error or not isinstance(report, dict):
             return self.layout(f'Report of {identifier}', back + f'<div class="callout bad"><p>{e(error or "no report")}</p></div>',
                                section='testenv')
+        security = query.get('view', [''])[0] == 'security'
+        selected = ' class="on" aria-current="page"'
+        back += ('<nav class="tabs" aria-label="Report">'
+                 f'<a href="?view=overview"{"" if security else selected}>Overview</a>'
+                 f'<a href="?view=security"{selected if security else ""}>Security</a></nav>')
+        view = report.get('security')
+        if not (isinstance(view, dict) and isinstance(view.get('severity'), dict)
+                and isinstance(view.get('sources'), list) and view['sources'] and type(view.get('new')) is int):
+            view = {}
+        line = self.security_badge(view.get('status'))
+        if view:
+            date = str(view.get('catalog') or '')[:40]
+            stamp = 'Catalog date unavailable'
+            if re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|\+00:00)', date):
+                stamp = f'Catalog updated <time datetime="{e(date)}">{e(date[:19].replace("T", " "))} UTC</time>'
+            unit = 'finding' if view['new'] == 1 else 'findings'
+            line += f' &nbsp; {view["new"]} new {unit} &nbsp; <span class="muted">{stamp}</span>'
+        download = (f'<a href="/testenv/sessions/{e(identifier)}/report.zip">report.zip</a> '
+                    '<span class="muted">the report directory with its HTML report</span>')
+        if security:
+            body = back + facts([('Security', line), ('Download', download)]) + self.report_security(report, view, query)
+            return self.layout(f'Security of {identifier}', body, section='testenv')
         raw = report.get('cases')
         cases = [item for item in (raw.values() if isinstance(raw, dict) else raw if isinstance(raw, list) else [])
                  if isinstance(item, dict)]
@@ -7009,8 +7134,8 @@ class Page:
                          (f' <span class="muted">{e(reasons)}</span>' if reasons else '')))
         if run.get('started') or run.get('ended'):
             rows.append(('Times', f'{self.testenv_time(run.get("started"))} → {self.testenv_time(run.get("ended"))}'))
-        rows.append(('Download', f'<a href="/testenv/sessions/{e(identifier)}/report.zip">report.zip</a> '
-                                 '<span class="muted">the report\'s directory with its HTML report</span>'))
+        rows.append(('Security', f'<a href="?view=security">{line}</a>'))
+        rows.append(('Download', download))
         body += facts(rows)
         body += ('<div class="stats">' + f'<div class="stat"><b>{len(cases)}</b><span>cases</span></div>' +
                  ''.join(f'<div class="stat"><b>{count}</b><span>{e(outcome)}</span></div>'
