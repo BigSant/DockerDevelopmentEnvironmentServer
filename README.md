@@ -1920,13 +1920,13 @@ from the build root's own copies (else their remotes), and `content/`. Its `env/
 `local.env.example` (else generated names, no secrets) and its `env/test.env` this program's: `TEST_TLS=self-signed`,
 `TEST_HOST_ROUTE=off`, `CRON_SCHEDULE=off`, session mode, and the container limits. Memory, each a Test setting
 `TEST_<SERVICE>_MEMORY_MB` (64–65536): PHP 512 MB, database 768 MB, web server 192 MB, proxy 96 MB, cron 128 MB,
-mailpit 256 MB (it keeps a run's mails: at 64 MB a long run restarted it 16 times), mock 512 MB (WireMock's request
-journal grows with a run); the other optional services 64–128 MB, fixed; Playwright `TEST_RUN_MEMORY_MB` (1024): 4448
+mailpit 256 MB (it keeps a run's mails: at 64 MB a long run restarted it 16 times), mock 1024 MB (WireMock's request
+journal grows with a run, and 512 MB with half a CPU restarted it under a design-matrix run); the other optional services 64–128 MB, fixed; Playwright `TEST_RUN_MEMORY_MB` (1024): 4960
 MB in all with the defaults and setup's 512 MB Doctrine runner. The memory gate and the check of the final model count
 the configured values. CPUs, each a Test setting `TEST_<SERVICE>_CPUS`: PHP `TEST_PHP_CPUS` (1) and database
-`TEST_DATABASE_CPUS` (1) in whole CPUs (1–64), web server 0.5, proxy, cron and mailpit 0.25, mock 0.5 (0.05–64); the
+`TEST_DATABASE_CPUS` (1) in whole CPUs (1–64), web server 0.5, proxy, cron and mailpit 0.25, mock 1 (0.05–64); the
 rest 0.25 each, fixed; Playwright `TEST_RUN_CPUS` (2, scaled per run to `workers + 1` up to `TEST_RUN_CPUS_MAX`, default
-8, passed as `cpus=` alongside `memory=`): at most 7.5 CPUs together with the defaults. `CACHE_MODE=on` is written to
+8, passed as `cpus=` alongside `memory=`): at most 8 CPUs together with the defaults. `CACHE_MODE=on` is written to
 `env/test.env` by default (configurable via `TEST_CACHE_MODE=on|off`) so PHP OPcache and Smarty caching run in test
 sessions. **`TEST_TMPFS=off|cache|on`** (default `off`; opt-in because it takes memory) writes setup's `TEST_TMPFS` into
 `env/test.env` with explicit sizes: `cache` keeps PrestaShop's `var/cache` in memory (`TEST_TMPFS_CACHE_SIZE=512m`,
@@ -2036,7 +2036,7 @@ the file rewritten 0644). A session records the memory the gate counted for it (
 
 **Gates** (before every create, run and snapshot; closed when they cannot be checked: `503 gate_unknown`): `memory` –
 MemAvailable minus the limits of each session still being created, minus what is asked (a session: its configured
-limits, 4448 MB by default; a run or snapshot: `TEST_RUN_MEMORY_MB`), must leave `TEST_SESSION_RESERVE_MB` (2048);
+limits, 4960 MB by default; a run or snapshot: `TEST_RUN_MEMORY_MB`), must leave `TEST_SESSION_RESERVE_MB` (2048);
 `disk` – at least `TEST_SESSION_DISK_MB` (5120) for a session, `TEST_RUN_DISK_MB` (1024) + `TEST_RUN_ARTIFACTS_MB` (200)
 for a run, free under `$WORK` and in Docker's data root (with `TEST_DOCKER_HOST`: under `$WORK` only); `deploy_locked` –
 a deploy of the project holds its lock. Integers in `/etc/setup-server/test-sessions.env` (the CPUs of the smaller

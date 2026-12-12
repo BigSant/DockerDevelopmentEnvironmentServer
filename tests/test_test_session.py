@@ -661,19 +661,19 @@ class GateTest(Base):
         text = self.ts.session_env(limits, self.root / "content")
         written = sum(int(value) for value in re.findall(r"^[A-Z]+_MEMORY=(\d+)m$", text, re.M))
         self.assertEqual(written + 512, self.ts.session_memory_mb(limits), "with setup's fixed 512 MB doctrine runner")
-        self.assertEqual(self.ts.session_memory_mb(limits), 2912 + 512 + 1024, "the doctrine runner (512 MB) counts")
-        self.assertEqual(self.ts.session_budget(limits), (4448, 8.25))
+        self.assertEqual(self.ts.session_memory_mb(limits), 3424 + 512 + 1024, "the doctrine runner (512 MB) counts")
+        self.assertEqual(self.ts.session_budget(limits), (4960, 8.75))
 
     def test_the_operator_sets_the_memory_of_every_session_service_and_the_gate_counts_it(self):
         text = self.ts.session_env(self.ts.settings(), self.root / "content")
-        for line in ("MAILPIT_MEMORY=256m\n", "MOCK_MEMORY=512m\n", "PHP_MEMORY=512m\n", "DATABASE_MEMORY=768m\n"):
-            self.assertIn(line, text, "the defaults: mailpit 256 MB (64 MB restarted it mid-run), the mock 512 MB")
+        for line in ("MAILPIT_MEMORY=256m\n", "MOCK_MEMORY=1024m\n", "PHP_MEMORY=512m\n", "DATABASE_MEMORY=768m\n"):
+            self.assertIn(line, text, "the defaults: mailpit 256 MB (64 MB restarted it mid-run), the mock 1024 MB")
         self.config("TEST_PHP_MEMORY_MB=2048\nTEST_DATABASE_MEMORY_MB=4096\nTEST_WEBSERVER_MEMORY_MB=256\n"
-                    "TEST_PROXY_MEMORY_MB=128\nTEST_CRON_MEMORY_MB=256\nTEST_MAILPIT_MEMORY_MB=512\nTEST_MOCK_MEMORY_MB=1024\n")
+                    "TEST_PROXY_MEMORY_MB=128\nTEST_CRON_MEMORY_MB=256\nTEST_MAILPIT_MEMORY_MB=512\nTEST_MOCK_MEMORY_MB=2048\n")
         limits = self.ts.settings()
         text = self.ts.session_env(limits, self.root / "content")
         for line in ("PHP_MEMORY=2048m\n", "DATABASE_MEMORY=4096m\n", "WEBSERVER_MEMORY=256m\n", "PROXY_MEMORY=128m\n",
-                     "CRON_MEMORY=256m\n", "MAILPIT_MEMORY=512m\n", "MOCK_MEMORY=1024m\n"):
+                     "CRON_MEMORY=256m\n", "MAILPIT_MEMORY=512m\n", "MOCK_MEMORY=2048m\n"):
             self.assertIn(line, text)
         written = sum(int(value) for value in re.findall(r"^[A-Z]+_MEMORY=(\d+)m$", text, re.M))
         self.assertEqual(self.ts.session_memory_mb(limits), written + 512, "the gate counts what is written")
@@ -690,7 +690,7 @@ class GateTest(Base):
         self.assertIsNone(self.ts.setting_problem("TEST_MOCK_MEMORY_MB", "512"))
         self.assertEqual(self.ts.settings_view()["settings"][0]["key"], "TEST_HOST_ROLE")
         shown = {row["key"]: row for row in self.ts.settings_view()["settings"]}
-        self.assertEqual((shown["TEST_MAILPIT_MEMORY_MB"]["default"], shown["TEST_MOCK_MEMORY_MB"]["default"]), (256, 512),
+        self.assertEqual((shown["TEST_MAILPIT_MEMORY_MB"]["default"], shown["TEST_MOCK_MEMORY_MB"]["default"]), (256, 1024),
                          "on the Test settings page")
 
     def test_gates_fail_closed_and_guard_every_run(self):
@@ -2736,9 +2736,9 @@ class RoundThreeTest(Base):
     def test_a_session_has_a_cpu_budget(self):
         text = self.ts.session_env(self.ts.settings(), self.root / "content")
         total = sum(float(value) for value in re.findall(r"^[A-Z]+_CPUS=([0-9.]+)$", text, re.M))
-        self.assertLessEqual(total, 7.5)
+        self.assertLessEqual(total, 7.75)
         self.assertIn("PHP_CPUS=1\n", text)
-        self.assertIn("MOCK_CPUS=0.5\n", text)
+        self.assertIn("MOCK_CPUS=1\n", text)
 
     def test_the_operator_sets_the_php_and_database_cpus(self):
         self.config("TEST_PHP_CPUS=3\nTEST_DATABASE_CPUS=2\n")
