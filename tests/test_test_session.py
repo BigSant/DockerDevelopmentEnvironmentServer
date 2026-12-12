@@ -3504,10 +3504,51 @@ class AutotestRunsTest(Base):
             run = self.post(session)
         self.assertEqual((run["workers"], run.get("report"), run.get("test_kind")), (1, None, None), "as before without it")
 
+    def test_checks_require_a_fresh_completed_pass_and_keep_old_cases_out(self):
+        session = self.ready()
+        def run(report):
+            with patch.object(self.ts, "check_kind_selection", lambda kind, chosen: None):
+                return self.run_one(session, self.fake_make(unified=report), kind="phpstan")
+        empty = run(None)
+        self.assertEqual((empty["status"], empty["executed"]), ("error", False))
+        kind = {"status": "failed", "ended": "2026-01-01", "exitCode": 0, "passes": [{}, {}],
+                "attempt": {"number": 2, "complete": True, "analysis": True}}
+        report = {"run": {"id": "sample"}, "kinds": {"phpstan": kind}, "cases": {
+            "a": {"id": "a", "kind": "phpstan", "outcome": "failed"},
+            "b": {"id": "b", "kind": "phpstan", "outcome": "passed", "pass": 2}}}
+        fresh = run(report)
+        self.assertEqual((fresh["status"], [c["id"] for c in fresh["tests"]]), ("passed", ["b"]))
+        self.assertEqual(run(report)["status"], "error", "unchanged report")
+        kind["passes"].append({})
+        kind["attempt"]["number"] = 3
+        self.assertEqual(run(report)["status"], "passed", "clean analysis with no findings")
+
+    def test_analysis_reservation_uses_tool_settings(self):
+        limits = self.ts.settings()
+        with tempfile.TemporaryDirectory() as work, patch.object(self.ts, "session_app", return_value=Path(work)), \
+                patch.object(self.ts, "run_gates") as admit:
+            for name, memory in (("phpstan", 4096), ("psalm-taint", 6144)):
+                self.assertEqual(self.ts.run_sizing({"test_kind": name}, {}, limits)[1], memory)
+                admit.assert_called_with(limits, memory, 1)
+            (Path(work) / "env").mkdir()
+            (Path(work) / "env/common.env").write_text("PHPSTAN_MEMORY=5g\n")
+            self.assertEqual(self.ts.run_sizing({"test_kind": "phpstan"}, {}, limits)[1], 5120)
+
+    def test_check_progress_is_separate_from_e2e(self):
+        state = {"phases": [], "last": [], "failures": []}
+        for stage, count in (("checks", 5), ("checks", 46), ("e2e", 81)):
+            self.ts.progress_line(state, "run-e2e: phase=" + stage, 0)
+            self.ts.progress_line(state, f"Running {count} tests using 2 workers", 0)
+        self.ts.progress_line(state, "run-e2e: phase=import", 0)
+        view = self.ts.progress_view(state, False)
+        self.assertEqual((view["total"], view["stage"]), (81, "import"))
+        self.assertEqual([p["total"] for p in view["phases"]], [5, 46, 81])
+
     def test_a_check_kind_runs_make_test_and_its_cases_come_from_the_unified_report(self):
         session = self.ready()
         started = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() + 1))
-        unified = {"cases": {
+        unified = {"run": {"id": "sample"}, "kinds": {"phpstan": {"ended": started, "status": "failed", "exitCode": 1}},
+                   "cases": {
             "phpstan:a": {"id": "phpstan:a", "kind": "phpstan", "title": "modules/x/x.php:4 undefined", "outcome": "failed",
                           "file": "modules/x/x.php", "line": 4, "error": {"message": "Call to undefined method"},
                           "annotations": [{"type": "warning", "description": "baseline"}], "started": started},
@@ -3703,6 +3744,20 @@ class AutotestRunsTest(Base):
         live = self.ts.live_failures(run["id"], self.ts.find_run(run["id"]))
         self.assertEqual(live, {"tests": 1, "failures": []})
 
+    def test_lock_wait_annotations_and_same_attempt_unified_timing(self):
+        waits = [{"names": ["shop", "cart"], "ms": 160}]
+        note = {"type": "_lock-waits", "description": json.dumps(waits)}
+        measured = self.ts.test_timing({"annotations": [note]}, {"duration": 900})
+        self.assertEqual((measured["lockWaitMs"], measured["locks"]), (160, {"shop": 160, "cart": 160}))
+        self.assertIsNone(self.ts.test_timing({}, {"duration": 900})["lockWaitMs"])
+        case = {"file": "specs/foo.spec.ts", "line": 2, "title": "buy", "kind": "e2e", "project": "shop",
+                "started": "2026-01-01T10:00:00Z", "timing": {"lockWaitMs": 160, "totalMs": 1100, "waits": waits}}
+        with patch.object(self.ts, "unified_report", return_value={"cases": {"foo": case}}):
+            timings = self.ts.framework_timings(None)
+        key = self.ts.timing_key("../specs/foo.spec.ts", 2, "buy", "shop", case["started"])
+        self.assertEqual(timings[key]["totalMs"], 1100)
+        self.assertNotIn(key[:-1] + ("another attempt",), timings)
+
     def test_every_tests_timing_is_kept_summed_sorted_and_followed_across_runs(self):
         session = self.ready()
 
@@ -3724,12 +3779,13 @@ class AutotestRunsTest(Base):
         run = self.run_one(session, timed)
         shown = self.show("run-show", f"--id={run['id']}", "--manage")["run"]
         timing = shown["timing"]
-        self.assertEqual((timing["total"], timing["tests_ms"], timing["wait_ms"], timing["source"]), (2, 39000, 8000, "mixed"))
+        self.assertEqual((timing["total"], timing["tests_ms"], timing["wait_ms"], timing["source"]), (2, 39000, 1000, "mixed"))
+        self.assertEqual((timing["wait_measured"], timing["wait_measured_ms"]), (1, 30000))
         self.assertEqual(timing["resources"], [{"name": "customer:shopper", "wait_ms": 1000}])
         self.assertEqual([(row["id"], row["total_ms"], row["wait_ms"], row["own_ms"]) for row in timing["tests"]],
-                         [("CART-7", 30000, 1000, 29000), ("HOME-1", 9000, 7000, 2000)], "the slowest first")
+                         [("CART-7", 30000, 1000, 29000), ("HOME-1", 9000, None, None)], "the slowest first")
         waited = self.show("run-show", f"--id={run['id']}", "--manage", "--timing-sort=wait")["run"]["timing"]["tests"]
-        self.assertEqual(waited[0]["id"], "HOME-1", "its Before Hooks: no framework timing")
+        self.assertEqual(waited[0]["id"], "CART-7", "unknown lock waits sort last")
         failed = next(item for item in shown["tests"] if item["id"] == "CART-7")
         self.assertEqual((failed["duration_ms"], failed["timing"]["lockWaitMs"]), (30000, 1000))
         self.assertEqual(self.show("run-show", f"--id={run['id']}", "--timing-sort=x", "--manage")["status"], 400)
@@ -4327,6 +4383,23 @@ class ResetDbTest(Base):
         ended = self.ts.find_session(session["id"])
         self.assertEqual((ended["status"], ended["step"]), ("failed", "reset-db"))
         self.assertEqual(ended["error"], "the database reset ended without a result")
+
+    def test_checkout_state_failure_stops_the_queue_before_a_retry(self):
+        session = self.ready()
+        first, _ = self.ts.start_run({"target": "test", "session": session["id"], "workers": 1}, "t", True, {})
+        second, _ = self.ts.start_run({"target": "test", "session": session["id"], "workers": 1}, "t", True, {})
+        calls = []
+        def interrupted(log, app, target, *arguments, **extra):
+            if target == "e2e":
+                calls.append(target)
+                self.ts.say(log, "TEST STATE NOT RESTORED: active carriers changed")
+                return 2
+            return 0
+        with patch.object(self.ts, "make", interrupted):
+            self.ts.run_worker(first["id"])
+        self.assertEqual(calls, ["e2e"])
+        self.assertTrue(self.ts.find_session(session["id"])["poisoned"])
+        self.assertTrue(self.ts.find_run(second["id"])["waiting"])
 
     def test_sentinel_poisoned_session_pauses_queue_until_reset_db_or_resume(self):
         session = self.ready()
