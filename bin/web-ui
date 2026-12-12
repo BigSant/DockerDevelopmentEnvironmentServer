@@ -6613,15 +6613,15 @@ class Page:
         if not isinstance(timing, dict) or not timing.get('total'):
             return ''
         sort = timing.get('sort') if timing.get('sort') in ('total', 'wait', 'own') else 'total'
-        source = {'framework': 'the framework\'s timing (lock wait)', 'steps': 'Playwright\'s Before Hooks (setup and '
-                  'the wait for locks; the framework gives no timing yet)', 'mixed': 'the framework\'s timing where '
-                  'given, else Before Hooks'}.get(timing.get('source'), '—')
+        measured = timing.get('wait_measured')
+        source = (f"measured for {measured} of {timing['total']} tests" if measured is not None else
+                  str(timing.get('source') or '—'))
         share = timing.get('wait_share')
         rows = [('Wall time', e(self.testenv_duration(timing.get('wall_s'))) if timing.get('wall_s') else '—'),
                 ('Tests together', e(self.testenv_ms(timing.get('tests_ms'))) + ' <span class="muted">(the workers run them '
                                    'side by side)</span>'),
                 ('Waiting', e(self.testenv_ms(timing.get('wait_ms'))) +
-                 (f' · {e(round(share * 100))}% of the tests\' time' if isinstance(share, (int, float)) else '') +
+                 (f' · {e(round(share * 100))}% of measured test time' if isinstance(share, (int, float)) else '') +
                  f' <span class="muted">{e(source)}</span>')]
         resources = [item for item in timing.get('resources') or [] if isinstance(item, dict)]
         if resources:
@@ -8689,8 +8689,8 @@ TESTENV_SCHEMAS = {
         'report': {'type': 'string', 'enum': ['add', 'new'], 'description': 'how it wrote the session\'s unified report'},
         'rerun_failed': {'type': 'string', 'description': 'the run whose failed tests it runs again'},
         'rerun_not_run': {'type': 'string', 'description': 'the stopped run whose tests that never started it runs'},
-        'timing': {'type': 'object', 'description': 'a finished run: wall_s, tests_ms, wait_ms (lock wait, else Before '
-                                                    'Hooks), wait_share, source, resources [{name, wait_ms}], and a page '
+        'timing': {'type': 'object', 'description': 'a finished run: wall_s, tests_ms, wait_ms (measured lock wait, '
+                                                    'null if unknown), wait_measured, wait_share, source, resources [{name, wait_ms}], and a page '
                                                     '(?timing_sort=total|wait|own &timing_offset=, 20) of every test: '
                                                     'tests [{test_id, id, title, status, total_ms, wait_ms, own_ms}], total'},
         'end_reason': {'type': 'string', 'enum': ['session_ending', 'session_ended'],

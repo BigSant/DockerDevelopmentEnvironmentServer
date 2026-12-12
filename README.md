@@ -2115,12 +2115,19 @@ session's next runs **wait in its queue** (below); one at a time per project for
   redacted, with `next_offset`, `size` and `eof` – follow a running run with `offset=next_offset`. `resources`: the run's
   Playwright container's and its session's containers' memory and CPU, sampled every 10 s (`docker stats`, on the
   session's host): now while it runs, the peaks kept on the finished run – what sizes `TEST_RUN_WORKER_MEMORY_MB`.
+- **Run evidence.** A check kind needs a fresh completed report pass. Its summary gives the report pass,
+  the tool exit code and the make exit code separately. Earlier failures stay in the session report. A clean
+  imported analysis can have zero findings. PHPStan and Psalm reserve their configured memory (defaults
+  4 and 6 GiB). A prepared test runner reporting `TEST STATE NOT RESTORED` pauses the queue until the
+  operator verifies the copy and resumes it or resets the database. With a runner that labels phases, progress totals count E2E cases
+  only. The phases still show the unit gates, and `stage` identifies checks, E2E or report import.
 - **Timing.** Every test of a run (`tests.json`, the passed ones too) carries `duration_ms` (its attempts together) and
   `timing`: the framework's own (`totalMs`, `lockWaitMs`, `setupMs`, `bodyMs`, `teardownMs`, `locks` {resource: ms};
   `source: framework`) when it writes one, else from Playwright's steps of its last attempt (`Before Hooks` – fixtures,
   where the wait for locks is – as `setupMs`, `After Hooks`, the rest its body; `lockWaitMs` null; `source: steps`); a
   check kind's case its `durationMs` and `timing`. A finished run's `GET /runs/{id}` carries `timing`: `wall_s`,
-  `tests_ms` (its tests together), `wait_ms` (the lock wait, else the Before Hooks) and `wait_share`, `source`
+  `tests_ms` (its tests together), `wait_ms` (measured lock wait, null when unknown), `wait_measured` (tests with measurements),
+  `wait_measured_ms` (their total time), `wait_share` (fraction of that time waiting), `source`
   (`framework`, `steps`, `mixed`), `resources` (the ten waited for longest) and a page of every test by
   `?timing_sort=total|wait|own` (`&timing_offset=`, 20 a page): `tests` [`test_id`, `id`, `title`, `status`, `total_ms`,
   `wait_ms`, `own_ms`], `total`. A session's queue estimate (above) takes a waiting rerun's time from its tests' own

@@ -154,6 +154,7 @@ FRAMEWORK_CONTENT = ('modules', 'core', 'theme', 'mocks')  # a tests_ref's spec 
 CONTAINERS_CHANGED = 'containers changed since make autotest-prepare'
 MOCK_UNRESPONSIVE = 'the mock service does not answer'
 MOCK_NO_CERT = 'the mock presents no TLS certificate'
+CHECKOUT_SENTINEL = 'TEST STATE NOT RESTORED'
 ISOLATION_SENTINEL = 'ISOLATED RUN STOPPED'  # isolation sentinel failure: session is poisoned, pause queue until reset-db/resume
 # workers "auto", the rule of the test hosts' old runner: 3, 4 for the shared suites (project candidate only) or project
 # specs of the front office only; one less when MemAvailable is under AUTO_LOW_MB, or when the session's previous run
@@ -4479,9 +4480,14 @@ def progress_line(state, text, at):
     its index (a retry line, by its title without "(retry #N)", replaces the status of the attempt before); a phase's
     summary lines ("N passed", "N failed", …) are authoritative and finish it."""
     phases = state['phases']
+    marker = re.search(r'run-e2e: phase=(checks|e2e|import)$', text.strip())
+    if marker:
+        state['stage'] = marker[1]
+        return
     match = PHASE_LINE.search(text)
     if match:
         phases.append(progress_phase(int(match[1]), int(match[2])))
+        phases[-1]['stage'] = state.get('stage')
         return
     if not phases:
         return
@@ -4730,11 +4736,14 @@ def progress_view(state, final, identifier=None):
                                                    'finished')} | {'eta_s': eta, 'seconds': round(phase['seconds'], 1),
                                                                     'state': phase_state,
                                                                     'running': [] if final else list(phase['running'].values())})
-    total = sum(item['total'] for item in phases)
-    done = sum(item['done'] for item in phases)
-    return {'phases': phases, 'total': total, 'done': done,
-            'failed': sum(item['failed'] for item in phases), 'passed': sum(item['passed'] for item in phases),
-            'skipped': sum(item['skipped'] for item in phases), 'flaky': sum(item['flaky'] for item in phases),
+        phases[-1]['stage'] = phase.get('stage')
+    # Old logs lack phase markers. Preserve their totals instead of guessing at a boundary.
+    counted = [part for part in phases if part['stage'] == 'e2e'] if state.get('stage') else phases
+    total = sum(item['total'] for item in counted)
+    done = sum(item['done'] for item in counted)
+    return {'phases': phases, 'total': total, 'done': done, 'stage': state.get('stage'),
+            'failed': sum(item['failed'] for item in counted), 'passed': sum(item['passed'] for item in counted),
+            'skipped': sum(item['skipped'] for item in counted), 'flaky': sum(item['flaky'] for item in counted),
             'eta_s': None if final else
             (sum(item['eta_s'] for item in phases[-1:] if item['eta_s'] is not None) or None),
             'last': list(reversed(state['last'])),
@@ -5111,10 +5120,25 @@ def auto_workers(data, session, limits=None):
                     'estimated_max_children': profile['estimated_max_children'], 'php_cap': php_cap, 'chosen': chosen}
 
 
+def analysis_memory_mb(session, kind, limits):
+    """Match the tool container's memory policy before admitting another analysis to this host."""
+    service, default = {'phpstan': ('PHPSTAN', 4096), 'psalm-taint': ('PSALM', 6144)}[kind]
+    app = session_app(session)
+    for rel in ('env/test.env', 'env/local.env', 'env/common.env'):
+        configured = parse_php_memory_mb(env_value(app / rel, service + '_MEMORY'))
+        if configured:
+            return max(limits['TEST_RUN_MEMORY_MB'], configured)
+    return max(limits['TEST_RUN_MEMORY_MB'], default)
+
+
 def run_sizing(data, session, limits):
     """(workers, memory MB, cpus, how "auto" chose or None, php note or None) of a session's run about to start, its
     gates checked on the session's host: "auto" takes as many of its workers as the memory gate allows (at least 1)."""
     workers = data.get('workers')
+    if data.get('test_kind') in ('phpstan', 'psalm-taint'):
+        memory = analysis_memory_mb(session, data['test_kind'], limits)
+        run_gates(limits, memory, 1)
+        return 1, memory, run_cpus(limits, 1), None, None
     if workers == 'auto':
         chosen, why = auto_workers(data, session, limits)
         for count in range(chosen, 0, -1):
@@ -5744,6 +5768,8 @@ def sentinel_reason(log, offset, outcome):
             sources.append(item)
     sources.append(log_since(log, offset))
     for text in sources:
+        if CHECKOUT_SENTINEL in text:
+            return f'{CHECKOUT_SENTINEL} (verify the checkout state before resuming)'
         if ISOLATION_SENTINEL not in text:
             continue
         for line in text.splitlines():
@@ -5755,28 +5781,55 @@ def sentinel_reason(log, offset, outcome):
     return None
 
 
-def check_outcome(code, results, directory, data, log, offset, started, limits):
-    """The outcome of make test kind=<kind>: its cases of the session's unified report written since the run started
-    (the kind's; the report keeps the latest result per case), its exit code (0 passed, 1 failed, else it could not run:
-    setup's or the framework's words from the log)."""
-    since = (iso(started) or '')[:19]
-    cases = [item for item in report_cases(unified_report(results))
-             if str(item.get('kind') or data['test_kind']) == data['test_kind'] and str(item.get('started') or since)[:19] >= since]
+def check_pass(report, name):
+    """The report run and pass together identify a check, including a zero-finding analysis."""
+    report = report or {}
+    kind = report_kind(report, name)
+    run = report.get('run')
+    passes = kind.get('passes')
+    return (run.get('id') if isinstance(run, dict) else None,
+            (len(passes) or 1) if isinstance(passes, list) else 1)
+
+
+def report_kind(report, name):
+    kinds = report.get('kinds')
+    kind = kinds.get(name) if isinstance(kinds, dict) else None
+    return kind if isinstance(kind, dict) else {}
+
+
+def check_outcome(code, results, directory, data, log, offset, started, limits, previous=None):
+    """Keep earlier cases in the session report and count only this invocation in the run."""
+    report = unified_report(results) or {}
+    name = data['test_kind']
+    identity = check_pass(report, name)
+    kind = report_kind(report, name)
+    attempt = kind.get('attempt') if isinstance(kind.get('attempt'), dict) else {}
+    fresh = (identity[0] and identity != previous and kind.get('ended') and
+             kind.get('status') in ('done', 'failed') and attempt.get('complete', True) and
+             attempt.get('number', identity[1]) == identity[1])
+    cases = [item for item in report_cases(report) if fresh and item.get('kind') == name
+             and item.get('pass', 1) == identity[1]]
     tests = [case_test(item) for item in cases[:TESTS_LIMIT]]
     summary = {'passed': sum(1 for item in tests if item['status'] == 'passed'),
                'failed': sum(1 for item in tests if item['status'] in RERUN_STATUSES),
                'flaky': sum(1 for item in tests if item['status'] == 'flaky'),
                'skipped': sum(1 for item in tests if item['status'] == 'skipped'),
                'duration_s': round(time.time() - started, 1)}
-    executed = bool(tests) or code in (0, 1)
+    tool_code = kind.get('exitCode') if fresh else None
+    executed = bool(fresh and (cases or attempt.get('analysis') or kind.get('findings')))
+    summary.update(tool_exit=tool_code, make_exit=code, report_pass=identity[1] if fresh else None)
     if code == 124:
         status, error = 'timed_out', f'the run reached TEST_RUN_TIMEOUT_MINUTES ({limits["TEST_RUN_TIMEOUT_MINUTES"]}) and was stopped'
-    elif code == 0 and not summary['failed']:
+    elif not executed:
+        status, error = 'error', (last_words(log, offset) if code else None) or f'no completed report for this {name} run'
+    elif tool_code == 0 and code == 0 and not summary['failed'] and not any(
+            item.get('outcome') in ('failed', 'blocked') for item in cases):
         status, error = 'passed', None
-    elif code in (0, 1):
+    elif summary['failed'] or (tool_code == 1 and kind.get('findings')) or any(
+            item.get('outcome') in ('failed', 'blocked') for item in cases):
         status, error = 'failed', None
     else:
-        status, error = 'error', last_words(log, offset) or f'make test kind={data["test_kind"]} ended with exit {code}'
+        status, error = 'error', last_words(log, offset) or f'make test kind={name} ended with exit {code}'
     return recorded_outcome(directory, status, error, None, summary, tests, [], executed)
 
 
@@ -5837,6 +5890,7 @@ def run_worker(identifier):
             # unified report; its result is that report's cases of the kind.
             step = 'check'
             advance(step)
+            previous = check_pass(unified_report(results), data['test_kind'])
             report = check_report(data.get('report') or 'add', results)
             arguments = [f'kind={data["test_kind"]}', *([f'report={report}'] if report else []),
                          *[f'{key}={value}' for key, value in sorted((data.get('selection') or {}).items())]]
@@ -5847,7 +5901,7 @@ def run_worker(identifier):
                         fetch=('.generated/test/data/playwright/',))
             if code == 130:
                 raise Cancelled()
-            outcome = check_outcome(code, results, directory, data, log, offset, started, limits)
+            outcome = check_outcome(code, results, directory, data, log, offset, started, limits, previous)
             update_run(identifier, ('running',), step=None, finished_at=now(), worker=None, **outcome)
             return
         step = 'e2e-install'
@@ -5901,7 +5955,7 @@ def run_worker(identifier):
         code, killed, resources = e2e()
         if data['target'] == 'test' and prefix and code not in (0, 124, 125, 130):
             tail = log_since(log, offset)
-            if MOCK_UNRESPONSIVE in tail or MOCK_NO_CERT in tail:
+            if CHECKOUT_SENTINEL not in tail and (MOCK_UNRESPONSIVE in tail or MOCK_NO_CERT in tail):
                 mock_name = f'{prefix}mock'
                 say(log, f'make e2e failed (mock unresponsive): restarting {mock_name}, then running once more')
                 if run_logged(log, ['docker', 'restart', '--time', '10', mock_name],
@@ -5914,7 +5968,7 @@ def run_worker(identifier):
                     offset = log_size(log)
                     code, killed, resources = e2e()
         if data['target'] == 'test' and data.get('test_kind') and code not in (0, 124, 125, 130) and \
-                CONTAINERS_CHANGED in log_since(log, offset):
+                CONTAINERS_CHANGED in log_since(log, offset) and CHECKOUT_SENTINEL not in log_since(log, offset):
             # setup's runner refuses a suite on containers changed since make autotest-prepare: prepared once more, then
             # the suite again (as the old runner did).
             say(log, f'make e2e was refused ({CONTAINERS_CHANGED}): make autotest-prepare, then the suite once more')
@@ -6303,6 +6357,15 @@ def timing_of(given):
     locks = given.get('locks') if isinstance(given.get('locks'), dict) else given.get('resources')
     if isinstance(locks, dict):
         found['locks'] = {str(name)[:100]: number(value) for name, value in list(locks.items())[:20]}
+    elif isinstance(given.get('waits'), list):
+        resources = {}
+        for wait in given['waits'][:1000]:
+            if isinstance(wait, dict) and isinstance(wait.get('names'), list):
+                for name in wait['names'][:20]:
+                    key = str(name)[:100]
+                    if key in resources or len(resources) < 20:
+                        resources[key] = resources.get(key, 0) + number(wait.get('ms'))
+        found['locks'] = resources
     found['source'] = 'framework'
     return found
 
@@ -6320,18 +6383,35 @@ def test_timing(test, last):
     setup, teardown = hooks('Before Hooks'), hooks('After Hooks')
     if total is None:
         return None
+    # A standalone Playwright report can still carry the kit's measured lock waits.
+    for source in (last, test):
+        annotations = source.get('annotations')
+        if not isinstance(annotations, list):
+            continue
+        for note in reversed(annotations):
+            if not isinstance(note, dict) or note.get('type') != '_lock-waits':
+                continue
+            try:
+                waits = json.loads(note.get('description'))
+            except (TypeError, ValueError, RecursionError):
+                continue
+            if isinstance(waits, list) and all(isinstance(w, dict) and isinstance(w.get('ms'), (int, float))
+                                               and 0 <= w['ms'] <= 10 ** 9 for w in waits):
+                wait = round(sum(w['ms'] for w in waits))
+                return timing_of({'totalMs': max(total, wait), 'lockWaitMs': wait, 'waits': waits})
     return {'totalMs': total, 'lockWaitMs': None, 'setupMs': setup, 'teardownMs': teardown,
             'bodyMs': max(0, total - (setup or 0) - (teardown or 0)), 'source': 'steps'}
 
 
 def timing_parts(item):
-    """(total, waiting, own) ms of a test entry: waiting is the framework's lock wait, else its Before Hooks."""
+    """(total, waiting, own) ms of a test entry: unknown lock waits and own times remain null."""
     timing = item.get('timing') if isinstance(item.get('timing'), dict) else {}
     total = timing.get('totalMs') if isinstance(timing.get('totalMs'), int) else item.get('duration_ms')
     total = total if isinstance(total, int) else 0
-    wait = timing.get('lockWaitMs') if isinstance(timing.get('lockWaitMs'), int) else timing.get('setupMs')
-    wait = min(wait, total) if isinstance(wait, int) else 0
-    return total, wait, total - wait
+    wait = timing.get('lockWaitMs')
+    if not isinstance(wait, int):
+        return total, None, None
+    return total, wait, max(0, total - wait)
 
 
 TIMING_SORTS = {'total': 0, 'wait': 1, 'own': 2}
@@ -6354,14 +6434,20 @@ def run_timing(identifier, data, sort='total', offset=0):
             resources[name] = resources.get(name, 0) + (value if isinstance(value, int) else 0)
         rows.append({key: item.get(key) for key in ('test_id', 'id', 'title', 'file', 'line', 'project', 'status')} |
                     {'total_ms': total, 'wait_ms': wait, 'own_ms': own})
-    rows.sort(key=lambda row: -(row['total_ms'], row['wait_ms'], row['own_ms'])[TIMING_SORTS[sort]])
+    def rank(row):
+        value = (row['total_ms'], row['wait_ms'], row['own_ms'])[TIMING_SORTS[sort]]
+        return -value if value is not None else 1
+    rows.sort(key=rank)
     tests_ms = sum(row['total_ms'] for row in rows)
-    wait_ms = sum(row['wait_ms'] for row in rows)
+    measured = [row for row in rows if row['wait_ms'] is not None]
+    wait_ms = sum(row['wait_ms'] for row in measured) if measured else None
+    measured_ms = sum(row['total_ms'] for row in measured)
     wall = float((data.get('summary') or {}).get('duration_s') or 0)
     known = sources - {None}
     source = known.pop() if len(known) == 1 else 'mixed' if known else None  # framework, steps (Before Hooks), or both
     return {'wall_s': wall or None, 'tests_ms': tests_ms, 'wait_ms': wait_ms,
-            'wait_share': round(wait_ms / tests_ms, 3) if tests_ms else None, 'source': source,
+            'wait_share': round(wait_ms / measured_ms, 4) if measured_ms else None, 'source': source,
+            'wait_measured': len(measured), 'wait_measured_ms': measured_ms,
             'resources': [{'name': name, 'wait_ms': value} for name, value in
                           sorted(resources.items(), key=lambda pair: -pair[1])[:10]],
             'sort': sort, 'offset': offset, 'total': len(rows), 'tests': rows[offset:offset + TIMING_PAGE]}
@@ -6423,8 +6509,27 @@ ANSI = re.compile(r'\x1b\[[0-9;]*m')
 def number(value):
     try:
         return max(0, int(float(value or 0)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
+
+
+def framework_timings(results):
+    """Join by spec, case and Playwright's attempt clock. Never borrow timing from a previous shard."""
+    timings = {}
+    report = unified_report(results) or {}
+    current = check_pass(report, 'e2e')[1]
+    for case in report_cases(report):
+        if case.get('kind') != 'e2e' or case.get('pass', 1) != current or not case.get('started'):
+            continue
+        timing = timing_of(case.get('timing'))
+        if timing and timing['lockWaitMs'] is not None:
+            key = timing_key(case.get('file'), case.get('line'), case.get('title'), case.get('project'), case['started'])
+            timings[key] = timing if key not in timings else None
+    return timings
+
+
+def timing_key(file, line, title, project, started):
+    return str(file).replace(chr(92), '/').lstrip('./'), str(line), str(title), str(project or ''), str(started)
 
 
 def digest(report, results, target, limit_mb):
@@ -6438,6 +6543,7 @@ def digest(report, results, target, limit_mb):
                'flaky': number(stats.get('flaky')), 'skipped': number(stats.get('skipped')),
                'duration_s': round(number(stats.get('duration')) / 1000, 1)}
     tests, passed, artifacts, budget = [], [], [], limit_mb * 1024 * 1024
+    timings = framework_timings(results)
     target.mkdir(exist_ok=True)
     try:
         results_fd = open_directory(results, ())
@@ -6490,8 +6596,10 @@ def digest(report, results, target, limit_mb):
                         extra = {'not_run': True}
                     else:
                         extra = {}
+                    key = timing_key(file, spec_line, spec.get('title'), test.get('projectName'),
+                                     results_list[0].get('startTime') if results_list else None)
                     extra.update(duration_ms=sum(number(item.get('duration')) for item in results_list) or None,
-                                 timing=test_timing(test, last))
+                                 timing=timings.get(key) or test_timing(test, last))
                     (passed if status == 'passed' else tests).append({
                         **extra,
                         'test_id': test_id, 'id': code_of(title), 'file': file, 'line': spec_line, 'title': title,
