@@ -26,6 +26,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -3177,6 +3178,32 @@ class RoundFourTest(Base):
         removed = [line for line in self.docker_calls() if line.startswith("network rm")]
         self.assertEqual(removed, ["network rm bbbbbbbbbbbb"], "a live session's, an unlabelled one and a bad id stay")
         self.assertIn("network ls --filter label=setup.session --format {{.ID}}\t{{.Label \"setup.session\"}}", self.docker_calls())
+
+    def test_reconcile_removes_orphaned_session_networks_on_a_remote_test_target(self):
+        self.session()  # ts-0123456789ab, ready: its networks stay
+        calls = []
+
+        def answer(script, timeout=60):
+            calls.append((self.ts.HOST.get("ssh"), script))
+            if script.startswith("docker network ls"):
+                return 0, "dddddddddddd\tts-0123456789ab\neeeeeeeeeeee\tts-00000000000f\nnot-an-id\tts-00000000000e\n"
+            return 0, ""
+
+        remote = {"ssh": "tests@test-host.example", "host": "test-host.example", "path": "/srv/tests"}
+        with mock.patch.object(self.ts, "ssh_answer", answer), \
+                mock.patch.object(self.ts, "remote_test_targets", lambda: [remote]):
+            done = self.ts.reconcile()["reconciled"]
+        self.assertIn("removed the orphaned network eeeeeeeeeeee of ts-00000000000f on test-host.example", done)
+        removed = [script for host, script in calls if script.startswith("docker network rm")]
+        self.assertEqual(removed, ["docker network rm eeeeeeeeeeee"], "a live session's network and a bad id stay")
+        self.assertTrue(all(host == "tests@test-host.example" for host, _ in calls), "every call goes to the remote host")
+
+    def test_remote_test_targets_are_the_distinct_remotes_of_live_and_ended_sessions(self):
+        remote = {"ssh": "tests@test-host.example", "host": "test-host.example", "path": "/srv/tests"}
+        with mock.patch.object(self.ts, "sessions", lambda history=False: [
+                {"id": "ts-0123456789ab", "remote": remote}, {"id": "ts-00000000000f", "remote": dict(remote)},
+                {"id": "ts-00000000000e", "remote": None}, {"id": "ts-00000000000d"}]):
+            self.assertEqual(self.ts.remote_test_targets(), [remote])
 
     def test_an_oversized_session_tree_is_destroyed(self):
         self.session()

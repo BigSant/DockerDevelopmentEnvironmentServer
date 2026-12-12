@@ -7022,6 +7022,7 @@ def reconcile():
                        capture_output=True, env=child_environment(), timeout=300)
         done.append(f'removed orphan {name}')
     done += remove_orphan_networks(live)
+    done += remove_remote_orphan_networks(live)
     for path in RUNS.glob('*/run.json') if RUNS.is_dir() else []:
         try:
             done += reconcile_run(path, limits, containers)
@@ -7074,6 +7075,38 @@ def remove_orphan_networks(live):
                                  env=child_environment())
         if removed.returncode == 0:
             done.append(f'removed the orphaned network {network[:12]} of {owner}')
+    return done
+
+
+def remote_test_targets():
+    """The remote test targets sessions have run on (live and ended records): one per ssh address."""
+    found = {}
+    for item in sessions(history=True):
+        remote = item.get('remote')
+        if isinstance(remote, dict) and remote.get('ssh'):
+            found.setdefault(remote['ssh'], remote)
+    return list(found.values())
+
+
+def remove_remote_orphan_networks(live):
+    """remove_orphan_networks on each remote test target: a session that runs there creates its networks in that host's
+    daemon, so a network a teardown lost there takes an address pool of that host until the pools run out ("all
+    predefined address pools have been fully subnetted") and every next session fails at test-prepare. Only networks
+    labelled setup.session=<id> of a session that is not live; an unreachable host is skipped."""
+    done = []
+    for remote in remote_test_targets():
+        with on_host(remote):
+            code, text = ssh_answer('docker network ls --filter label=setup.session --format '
+                                    + shlex.quote('{{.ID}}\t{{.Label "setup.session"}}'))
+            if code:
+                continue
+            for line in text.splitlines():
+                network, _, owner = line.strip().partition('\t')
+                if not re.fullmatch(r'[0-9a-f]{12,64}', network) or not SESSION_ID.fullmatch(owner) or owner in live:
+                    continue
+                removed, _ = ssh_answer(f'docker network rm {shlex.quote(network)}')
+                if removed == 0:
+                    done.append(f'removed the orphaned network {network[:12]} of {owner} on {remote.get("host") or remote["ssh"]}')
     return done
 
 
