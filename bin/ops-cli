@@ -21,6 +21,9 @@ WAIT_CHUNK_MAX = 30
 TRANSIENT_HTTP = (502, 503, 504)
 
 
+CHECK_SELECTORS = ('area', 'module', 'suite', 'case')
+
+
 def load_config(config_path=None):
     """Load OPS_URL and OPS_TOKEN from ~/.config/setup-server/{ops.env,config.json} (or explicit path)."""
     found = {}
@@ -218,6 +221,8 @@ def wait_for_run(url, token, rid, total_timeout=3600, chunk=WAIT_CHUNK_MAX, as_j
                 detail = (f'passed={summary.get("passed", 0)} failed={summary.get("failed", 0)} '
                           f'flaky={summary.get("flaky", 0)} skipped={summary.get("skipped", 0)}') if summary else ''
                 print(f'{rid}: {status}' + (f' ({detail})' if detail else ''))
+                if run.get('release_gate'):
+                    print(f'Release gate: {run["release_gate"]}')
                 if run.get('error'):
                     print(f'Error: {run["error"]}')
                 if run.get('note'):
@@ -248,6 +253,9 @@ def cmd_run(url, token, options):
         body['shard'] = options.shard
     if options.kind:
         body['kind'] = options.kind
+    for key in CHECK_SELECTORS:
+        if getattr(options, key):
+            body[key] = getattr(options, key)
     if options.report:
         body['report'] = options.report
     if options.tests_ref:
@@ -275,6 +283,27 @@ def cmd_run(url, token, options):
     print(f'{rid}  status={run.get("status")}  session={run.get("session") or "-"}')
     if run.get('note'):
         print(f'Note: {run["note"]}')
+    return 0
+
+
+def cmd_report(url, token, options):
+    """Save a private, immutable copy of the session's current report before report=new."""
+    _, data = api_request(url, token, 'GET', f'/test-sessions/{urllib.parse.quote(options.sid)}/report')
+    report = data.get('report')
+    if not isinstance(report, dict) or (report.get('gate') or {}).get('verdict') not in ('pass', 'fail'):
+        raise RuntimeError('the session has no closed report')
+    target = Path(options.out) / 'report.json'
+    try:
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with os.fdopen(os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w', encoding='utf-8') as handle:
+            json.dump(report, handle, ensure_ascii=False)
+            handle.write('\n')
+    except OSError as error:
+        raise RuntimeError(f'cannot save {target}: {error}') from error
+    if options.json:
+        dump_json({'path': str(target)})
+    else:
+        print(target)
     return 0
 
 
@@ -388,11 +417,13 @@ def build_parser():
     r.add_argument('--target', default='test', choices=('test', 'stage', 'live'))
     r.add_argument('--grep', help='Playwright grep pattern')
     r.add_argument('--grep-invert', help='Playwright grep-invert pattern')
-    r.add_argument('--files', nargs='+', help='Spec file paths')
+    r.add_argument('--files', action='extend', nargs='+', help='Spec file paths')
     r.add_argument('--projects', nargs='+', help='Playwright project names')
     r.add_argument('--workers', help='1-8 or auto')
     r.add_argument('--shard', help='Playwright shard i/N (e.g. 1/4)')
     r.add_argument('--kind', help='e2e or a check kind')
+    for key in CHECK_SELECTORS:
+        r.add_argument('--' + key, help='check-kind selector, validated by the session')
     r.add_argument('--report', choices=('add', 'new'))
     r.add_argument('--tests-ref', help='Test framework ref')
     r.add_argument('--specs-ref', help='Environment repo ref for project specs (tests/playwright, config/playwright)')
@@ -404,6 +435,11 @@ def build_parser():
     r.add_argument('--wait', action='store_true', help='Long-poll until the run finishes')
     r.add_argument('--timeout', type=int, default=3600, help='Total wait timeout in seconds (with --wait)')
     r.set_defaults(func=cmd_run)
+
+    save = sub.add_parser('report', help='Save the closed session report as DIR/report.json')
+    save.add_argument('sid')
+    save.add_argument('--out', required=True, metavar='DIR')
+    save.set_defaults(func=cmd_report)
 
     a = sub.add_parser('artifact', help="Download one artifact of a run")
     a.add_argument('rid', help='Run id (run-...)')

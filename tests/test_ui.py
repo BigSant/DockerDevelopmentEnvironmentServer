@@ -2813,6 +2813,10 @@ class WebUiTest(Worker):
         bad_status, _, _ = self.preview("testenv-run", project="alpha_shop", target="test", session="ts-0123456789ab",
                                         shard="5/4")
         self.assertEqual(bad_status, 400)
+        for shard, expected in (("64/64", 200), ("1/65", 400)):
+            status, _, _ = self.preview("testenv-run", project="alpha_shop", target="test", session="ts-0123456789ab",
+                                         shard=shard)
+            self.assertEqual(status, expected)
         self.write_run("run-0123456789ab", shard="2/4", workers=2, cpus=3, memory_mb=1536,
                        note="projects omits project-alone: serial tests in project-alone will not run")
         page = self.request("GET", "/testenv/runs/run-0123456789ab")[2]

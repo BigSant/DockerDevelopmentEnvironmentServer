@@ -51,6 +51,8 @@ class OpsCliTest(unittest.TestCase):
                 test.requests.append((self.command, parsed.path, query, body, self.headers.get("Authorization")))
                 if self.headers.get("Authorization") != "Bearer ops_test_token_1234":
                     return self.send_json(401, {"error": "unauthorized", "status": 401})
+                if self.command == "GET" and parsed.path == "/api/v1/test-sessions/ts-aaaaaaaaaaaa/report":
+                    return self.send_json(200, {"session": {}, "report": {"gate": {"verdict": "pass"}}})
                 if self.command == "GET" and parsed.path == "/api/v1/test-sessions":
                     return self.send_json(200, {"sessions": [
                         {"id": "ts-aaaaaaaaaaaa", "project": "alpha", "status": "ready", "host": "local", "poisoned": False},
@@ -72,7 +74,7 @@ class OpsCliTest(unittest.TestCase):
                             return self.send_json(200, {"run": {"id": "run-222222222222", "status": "running",
                                                                 "progress": {"done": 3, "total": 10}}})
                         return self.send_json(200, {"run": {"id": "run-222222222222", "status": "passed",
-                                                            "summary": {"passed": 10, "failed": 0, "flaky": 0, "skipped": 0}}})
+                                                            "release_gate": "fail", "summary": {"passed": 10, "failed": 0, "flaky": 0, "skipped": 0}}})
                     return self.send_json(200, {"run": {"id": "run-222222222222", "status": "failed", "tests": [
                         {"id": "CART-7", "title": "[CODE] CART-7 pays", "status": "failed", "file": "cart.spec.ts",
                          "line": 12, "error": "Expected 200\nmore detail"},
@@ -110,6 +112,28 @@ class OpsCliTest(unittest.TestCase):
             code = self.cli.main(list(args))
         return code, out.getvalue(), err.getvalue()
 
+    def test_repeated_file_selectors_keep_the_earlier_locations(self):
+        code, _, err = self.run_cli("run", "ts-aaaaaaaaaaaa", "--files", "specs/x.spec.ts:1",
+                                    "--files", "test-framework/core/y.spec.ts:2")
+        self.assertEqual(code, 0, err)
+        body = [r[3] for r in self.requests if r[0] == "POST"][-1]
+        self.assertEqual(body["files"], ["specs/x.spec.ts:1", "test-framework/core/y.spec.ts:2"])
+
+    def test_preserve_closed_report_without_overwriting_evidence(self):
+        with tempfile.TemporaryDirectory() as work:
+            args = ("report", "ts-aaaaaaaaaaaa", "--out", str(Path(work) / "base"))
+            self.assertEqual(self.run_cli(*args)[0], 0)
+            report = Path(work) / "base/report.json"
+            self.assertEqual(json.loads(report.read_text()), {"gate": {"verdict": "pass"}})
+            self.assertEqual(report.stat().st_mode & 0o777, 0o600)
+            self.assertNotEqual(self.run_cli(*args)[0], 0)
+
+    def test_check_selectors_are_forwarded(self):
+        code, _, err = self.run_cli("run", "ts-aaaaaaaaaaaa", "--kind", "phpunit", "--module", "alpha", "--case", "A-1")
+        self.assertEqual(code, 0, err)
+        body = [r[3] for r in self.requests if r[0] == "POST"][-1]
+        self.assertEqual((body["kind"], body["module"], body["case"]), ("phpunit", "alpha", "A-1"))
+
     def test_sessions_status_run_wait_logs_failures_and_reset_db(self):
         code, out, _ = self.run_cli("sessions", "--project", "alpha")
         self.assertEqual(code, 0)
@@ -132,6 +156,7 @@ class OpsCliTest(unittest.TestCase):
         code, out, err = self.run_cli("wait", "ts-aaaaaaaaaaaa", "run-222222222222", "--chunk", "30")
         self.assertEqual(code, 0, out + err)
         self.assertIn("run-222222222222: passed", out)
+        self.assertIn("Release gate: fail", out)
         self.assertEqual(self.poll_calls, 2)
         wait_reqs = [req for req in self.requests if req[1] == "/api/v1/runs/run-222222222222" and "wait" in req[2]]
         self.assertEqual(len(wait_reqs), 2)

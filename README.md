@@ -2289,8 +2289,17 @@ with `503` "setup … is too old … bin/update-setup", and a run is as before).
   results' `report/` from run to run: the latest result per case; the session's first run, with no report yet, starts
   it as `new`, since setup refuses `add` with nothing to add to); `new` starts it again. `GET
   /test-sessions/{id}/report` gives its JSON, `…/report.zip` its directory (the HTML report).
+- With setup capability `session-report-v2`, the host records the resolved shop, environment, setup,
+  project spec and effective framework commits for a fresh report. Patched runs cannot prove a committed
+  revision. Older setup versions receive only the original overlay directories and cannot test archetype changes.
+  Save each closed report with `ops-cli report SESSION --out DIR` before starting a new report.
+- A run's status describes its own execution. A fresh framework report also supplies the cumulative
+  `release_gate` for E2E and check runs. `ops-cli wait` displays both decisions. A confirmed all-inapplicable shard can finish with `executed=false`. A requested report must be fresh and closed, even after a retry. Incomplete attempts cannot pass. A candidate failure can fail the Playwright
+  run while leaving the release gate green. An earlier gating failure can keep that gate red after a
+  successful partial rerun. Check-kind results keep their raw `outcome` alongside the session status.
+  Accepted, excluded, overridden, quarantined and environment cases are counted under skipped.
 - *`rerun_failed`*: a run id of the same session → its `failed`, `timedOut` and `interrupted` tests run again: their
-  spec files as `files` (none when more than 100) and a `grep` of their exact ids (`\[CODE\] <ID>`, not a longer id) or
+  spec files as `files` (omitted above 100 or when any path cannot be expressed as a file filter) and a `grep` of their exact ids (`\[CODE\] <ID>`, not a longer id) or
   titles, their projects unless `projects` is given; `report` is `add`. A run without such tests is a `400`.
 - *`rerun_not_run`*: a run id of the same session that stopped (a timeout or a cancel) → the tests it never started run
   as a new run, chosen as `rerun_failed` chooses (their spec files, a grep of their exact ids or titles, their projects;
@@ -2298,10 +2307,10 @@ with `503` "setup … is too old … bin/update-setup", and a run is as before).
   is one Playwright marked skipped without an attempt; a run records them per test (`not_run: true`) and counts them
   (`not_run`); of a record from before that, a timed-out or cancelled run's skipped tests not skipped on purpose (`skip`,
   `fixme` annotations). Not with `rerun_failed` (`400`; run one, then the other); a run whose tests all ran is a `400`.
-  A Playwright `--shard` is not offered: setup's `make e2e` takes no shard argument.
+- *`shard`* selects one Playwright shard (`i/N`, up to 64). Start with `report=new` and append the remaining shards with `report=add`. Verify that all N finished on the same revisions before reporting full results.
 - *`tests_ref`*: a branch, tag or commit of the test framework's repository (any, trusted or not). This program fetches it
   from the framework's remote into the session's own copy of the framework (never the build root's) and writes its spec
-  directories (`modules/`, `core/`, `theme/`, `mocks/`) as regular files to `content/framework-ref`; setup mounts them
+  directories (`modules/`, `core/`, `theme/`, `mocks/`, `archetypes/`) as regular files to `content/framework-ref`; setup mounts them
   read-only over the trusted framework's (`make e2e framework_content=<dir>`), while the runner, the kit and `tf` stay the
   trusted commit's. The run records `tests_ref` and `tests_commit` (that framework commit; the project's own specs'
   commit is `specs_commit`). A ref that is none is the run's `error`.
@@ -2355,7 +2364,7 @@ schemas):
 | `GET /test-sessions/{id}/report` | testenv: view (manage after a run with roles) | `{"session", "report"}`: the session's unified run report (tf report's `report.json`: every case of every run and check kind with `outcome`, `annotations`, `kind`); `404` until a run wrote one. An ended session's own report, kept at its teardown, as long as its record is readable (24 h). The UI: `/testenv/sessions/{id}/report` |
 | `GET /test-sessions/{id}/report.zip` | testenv: view (manage after a run with roles) | the report's directory (its HTML report) as a zip; regular files only, at most 512 MiB |
 | `GET /runs[?session=ID]` | testenv: view | `{"runs": [Run…]}` (newest 200, the ones waiting in a queue too; summaries: no `tests`, `artifacts`, `snapshot`, `errors`) |
-| `POST /runs` | testenv: manage | `202 {"run": Run, "created": true}` (supports optional `shard`: `"i/N"` with `1 <= i <= N <= 100` passed as `shard=i/N` to `make e2e`; warns in `note`/`warnings` when `projects` omits a `-alone` counterpart; a session's run while another runs there: `status: "queued"`, `queued: true`, `position`); `200 … "created": false` for a known `client_run_id` |
+| `POST /runs` | testenv: manage | `202 {"run": Run, "created": true}` (supports optional `shard`: `"i/N"` with `1 <= i <= N <= 64` passed as `shard=i/N` to `make e2e`; warns in `note`/`warnings` when `projects` omits a `-alone` counterpart; a session's run while another runs there: `status: "queued"`, `queued: true`, `position`); `200 … "created": false` for a known `client_run_id` |
 | `POST /runs/cancel` | testenv: manage | `200 {"cancelled": true, "run": Run\|null}`; body `{"project", "client_run_id"}`; idempotent |
 | `GET /runs/{id}[?wait=S]` | testenv: view | `{"run": Run}`; `?wait=` (≤ 600 s) answers once the run is final or the time is up (a long poll) |
 | `POST /runs/{id}/cancel` | testenv: manage | `200 {"run": Run}` (no body): `cancelled` (or `cancelling` while the stop completes); a finished run unchanged |
@@ -2377,7 +2386,9 @@ schemas):
 ```bash
 bin/ops-cli sessions [--project alpha]
 bin/ops-cli status ts-0123456789ab
-bin/ops-cli run ts-0123456789ab --projects candidate candidate-alone --workers auto --shard 1/4 --wait
+bin/ops-cli run ts-0123456789ab --projects candidate --workers auto --shard 1/4 --wait
+bin/ops-cli report ts-0123456789ab --out base-run   # private report.json, refuses overwrite
+bin/ops-cli run ts-0123456789ab --kind phpunit --module alpha --case A-1 --wait
 bin/ops-cli wait ts-0123456789ab run-0123456789ab   # uses ?wait= long-polling (no sleep loops)
 bin/ops-cli logs ts-0123456789ab run-0123456789ab --all
 bin/ops-cli failures ts-0123456789ab run-0123456789ab
