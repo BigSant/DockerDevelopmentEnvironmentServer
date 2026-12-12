@@ -177,12 +177,12 @@ DEFAULTS = {'TEST_SESSION_RESERVE_MB': 2048, 'TEST_SESSION_DISK_MB': 5120, 'TEST
 # DOCTRINE: setup's php-doctrine-migrations, fixed at 512 MB (not a setting); METRICS is never in a session.
 # The services in SESSION_SERVICE_SETTINGS take the operator's TEST_<SERVICE>_MEMORY_MB instead (session_memory).
 SESSION_MEMORY_MB = {'PHP': 512, 'DATABASE': 768, 'WEBSERVER': 192, 'PROXY': 96, 'CRON': 128, 'MEMCACHED': 64,
-                     'REDIS': 64, 'MAILPIT': 256, 'PMA': 128, 'DBMONITOR': 64, 'METRICS': 64, 'BACKUP': 64, 'MOCK': 512,
+                     'REDIS': 64, 'MAILPIT': 256, 'PMA': 128, 'DBMONITOR': 64, 'METRICS': 64, 'BACKUP': 64, 'MOCK': 1024,
                      'DOCTRINE': 512}
 # CPU limits a session writes: what its containers may use at most together; the same services take TEST_<SERVICE>_CPUS.
 SESSION_CPUS = {'PHP': '1', 'DATABASE': '1', 'WEBSERVER': '0.5', 'PROXY': '0.25', 'CRON': '0.25', 'MEMCACHED': '0.25',
                 'REDIS': '0.25', 'MAILPIT': '0.25', 'PMA': '0.25', 'DBMONITOR': '0.25', 'METRICS': '0.25', 'BACKUP': '0.25',
-                'MOCK': '0.5', 'DOCTRINE': '1'}
+                'MOCK': '1', 'DOCTRINE': '1'}
 # The services whose memory and CPUs the operator sets per server (Test settings; a session takes them at its create):
 # php-fpm and the database do a run's server work, mailpit and the mock grow with a long run's mails and requests.
 SESSION_SERVICE_SETTINGS = ('PHP', 'DATABASE', 'WEBSERVER', 'PROXY', 'CRON', 'MAILPIT', 'MOCK')
