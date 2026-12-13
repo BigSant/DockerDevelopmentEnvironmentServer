@@ -10,6 +10,7 @@ machine with Docker (README: Test environments).
 
 import hermetic  # noqa: F401  first: no test touches the installed server (tests/hermetic.py)
 import contextlib
+from datetime import datetime
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -932,7 +933,8 @@ class WorkerTest(Base):
         self.assertEqual((ended["status"], ended["oom"]), ("error", True))
         self.assertIn("the test container ran out of its 1024 MB (TEST_RUN_MEMORY_MB)", ended["error"])
         self.assertIn("Playwright wrote no report (exit 2)", ended["error"], "what else happened stays said")
-        self.assertIn(f"events --filter event=oom --filter container={run['id']} --format {{{{.Action}}}}", self.docker_calls())
+        self.assertIn(f"events --filter event=oom --filter container={run['id']} --format {{{{.Action}}}} {{{{.Time}}}}",
+                      self.docker_calls())
         (self.root / "fakebin/events.oom").unlink()
         with patch.object(self.ts, "make", fake_make):
             again, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
@@ -940,6 +942,62 @@ class WorkerTest(Base):
         plain = self.ts.public_run(self.ts.find_run(again["id"]))
         self.assertEqual(plain["error"], "Playwright wrote no report (exit 2)")
         self.assertNotIn("oom", plain)
+
+    def test_an_out_of_memory_kill_names_the_tests_that_were_running(self):
+        """The kernel kills a browser at the time docker events gives: the report's tests whose attempt spans that
+        moment are named in the run's error and oom_tests, the others not."""
+        report = self.root / "report.json"
+        report.write_text(json.dumps({"suites": [{"title": "a.spec.ts", "file": "a.spec.ts", "specs": [
+            {"title": "[CODE] HEAVY-1 opens the big report", "tests": [{"results": [
+                {"startTime": "2026-12-13T07:20:00.000Z", "duration": 35000}]}]},
+            {"title": "[CODE] LIGHT-1 before it", "tests": [{"results": [
+                {"startTime": "2026-12-13T07:10:00.000Z", "duration": 1000}]}]}]}]}))
+        moment = int(datetime.fromisoformat("2026-12-13T07:20:30+00:00").timestamp())
+        self.assertEqual(self.ts.tests_running_at(report, [moment]), ["[CODE] HEAVY-1 opens the big report"])
+        self.assertEqual(self.ts.tests_running_at(report, [0]), [], "an event without its time names nobody")
+        self.assertEqual(self.ts.tests_running_at(self.root / "missing.json", [moment]), [])
+        outcome = self.ts.out_of_memory({"status": "failed"}, 2816, ["[CODE] HEAVY-1 opens the big report"])
+        self.assertEqual(outcome["oom_tests"], ["[CODE] HEAVY-1 opens the big report"])
+        self.assertIn("killed Playwright or a browser while [CODE] HEAVY-1 opens the big report ran", outcome["error"])
+        self.assertNotIn("oom_tests", self.ts.out_of_memory({"status": "failed"}, 2816))
+
+    def test_a_service_that_restarts_during_a_run_is_named_and_empties_a_tmpfs_database(self):
+        """MySQL killed for memory and brought back by its restart policy refuses connections for a while: the run
+        names it (and the setting that sizes it) in its warnings; with TEST_TMPFS=on its data are gone, so the session is
+        paused until reset-db."""
+        before = [{"name": "alpha-x-test-mysql-8.0.46", "status": "running", "restarts": "0", "oom": False, "exit": "0",
+                   "started": "2026-12-13T05:00:00Z"},
+                  {"name": "alpha-x-test-php-fpm", "status": "running", "restarts": "0", "oom": False, "exit": "0",
+                   "started": "2026-12-13T05:00:00Z"}]
+        after = [dict(before[0], restarts="1", oom=True, started="2026-12-13T06:22:41Z"), before[1],
+                 {"name": "run-1", "status": "running", "restarts": "0", "oom": False, "exit": "0", "started": "x"}]
+        self.assertEqual(self.ts.restarted_services(before, after),
+                         [{"name": "alpha-x-test-mysql-8.0.46", "restarts_before": "0", "restarts": "1", "oom": True,
+                           "started": "2026-12-13T06:22:41Z"}])
+        self.assertEqual(self.ts.restarted_services(None, after), [], "Docker could not be read")
+        self.assertEqual(self.ts.service_of("alpha-x-test-mysql-8.0.46"), "DATABASE")
+        self.assertEqual(self.ts.service_of("alpha-x-test-mock"), "MOCK")
+        session, _ = self.ready_session()
+        self.ts.update_session(session["project"], session["id"], None, tmpfs="on")
+        looks = iter([before, after])
+
+        def fake_make(log, directory, target, *arguments, **keywords):
+            if target == "e2e":
+                results = directory / ".generated/test/data/playwright"
+                results.mkdir(parents=True, exist_ok=True)
+                playwright_report(results)
+            return 0
+        with patch.object(self.ts, "make", fake_make), \
+                patch.object(self.ts, "stack_containers", side_effect=lambda name: next(looks, after)):
+            run, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
+            self.ts.run_worker(run["id"])
+        ended = self.ts.public_run(self.ts.find_run(run["id"]))
+        self.assertEqual([item["name"] for item in ended["service_restarts"]], ["alpha-x-test-mysql-8.0.46"])
+        self.assertTrue(any("alpha-x-test-mysql-8.0.46 restarted during the run (OOM-killed)" in warning
+                            and "raise TEST_DATABASE_MEMORY_MB" in warning for warning in ended["warnings"]), ended["warnings"])
+        paused = self.ts.find_session(session["id"])
+        self.assertTrue(paused["poisoned"])
+        self.assertIn("TEST_TMPFS=on", paused["poisoned_reason"])
 
     def test_a_run_that_errs_records_the_session_stack_and_names_a_proxy_that_is_not_up(self):
         """delta's first run: the shop's host did not resolve (EAI_AGAIN) - its alias is nginx-proxy's, gone from the

@@ -2207,7 +2207,15 @@ session's next runs **wait in its queue** (below); one at a time per project for
   kernel kills Playwright or a browser in it for that limit, the run's `error` says `the test container ran out of
   its N MB (TEST_RUN_MEMORY_MB)` and the run has `oom: true` – also when Playwright then ended without a report. Raise
   it in `/etc/setup-server/test-sessions.env` (`TEST_RUN_MEMORY_MB=2048`; the memory gate counts it) or run fewer
-  workers.
+  workers. The tests whose attempt spans the kill (the report's start time and duration against the time Docker gives
+  the event) are named in the `error` (`… while [CODE] X-1 … ran`) and in `oom_tests`: one page that needs the memory
+  (a report listing a whole catalogue) shows as that test, not as the run.
+- **Session services that restart during a run.** The session's stack is read before and after each run: a container
+  whose restart count or start time changed (MySQL killed for memory and brought back by its restart policy refuses
+  connections for about a minute) is listed in the run's `service_restarts` (name, restarts before and after, OOM kill,
+  start time), in its log and in `warnings`, which name the start time and, for an OOM kill, the setting that sizes the
+  service (`TEST_DATABASE_MEMORY_MB`, `TEST_PHP_MEMORY_MB`, …). With `TEST_TMPFS=on` a restarted database comes back
+  empty: the session is then marked poisoned (queue paused until `reset-db`).
 - **Stopping.** On a timeout (`TEST_RUN_TIMEOUT_MINUTES`, 60, Test settings) or a cancel Playwright is interrupted
   first, as Ctrl-C would (SIGINT to its own processes in the container, not to `npx`, PID 1, which passes nothing on): it
   stops, marks what had not run skipped and writes its report within `RUN_STOP_GRACE` (60 s). That report is kept: a
