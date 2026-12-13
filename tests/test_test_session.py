@@ -659,6 +659,15 @@ class SnapshotPathTest(Base):
 class GateTest(Base):
     """9, 13: limits that agree, gates that fail closed and run before every run."""
 
+    def test_test_database_reserves_room_for_queries_without_increasing_the_container_limit(self):
+        for memory, pool in ((768, 384), (1408, 640), (1664, 768), (2048, 1024), (3072, 1024), (4096, 2048)):
+            with self.subTest(memory=memory):
+                limits = dict(self.ts.settings(), TEST_DATABASE_MEMORY_MB=memory)
+                text = self.ts.session_env(limits, self.root / "content")
+                self.assertIn(f"DATABASE_MEMORY={memory}m\n", text)
+                self.assertIn(f"DATABASE_BUFFER_POOL={pool}M\n", text)
+                self.assertEqual(self.ts.session_memory_mb(limits), 4960 - 768 + memory)
+
     def test_the_session_estimate_is_the_sum_of_the_limits_it_writes(self):
         limits = self.ts.settings()
         text = self.ts.session_env(limits, self.root / "content")
@@ -924,18 +933,19 @@ class WorkerTest(Base):
 
     def test_a_run_whose_container_ran_out_of_memory_says_so(self):
         session, _ = self.ready_session()
-        (self.root / "fakebin/events.oom").write_text("oom\n")
 
         def fake_make(log, directory, target, *arguments, **keywords):
             return 2 if target == "e2e" else 0  # Playwright ended by itself after a browser was killed: no report
         with patch.object(self.ts, "make", fake_make):
             run, _ = self.ts.start_run({"target": "test", "session": session["id"]}, "t", True, {})
+            (self.root / "fakebin/events.oom").write_text(f"oom 124 {run['id']}\n")
             self.ts.run_worker(run["id"])
         ended = self.ts.public_run(self.ts.find_run(run["id"]))
         self.assertEqual((ended["status"], ended["oom"]), ("error", True))
         self.assertIn("the test container ran out of its 1024 MB (TEST_RUN_MEMORY_MB)", ended["error"])
         self.assertIn("Playwright wrote no report (exit 2)", ended["error"], "what else happened stays said")
-        self.assertIn(f"events --filter event=oom --filter container={run['id']} --format {{{{.Action}}}} {{{{.Time}}}}",
+        self.assertIn(f"events --filter event=oom --filter container={run['id']} "
+                      "--format {{.Action}} {{.Time}} {{.Actor.Attributes.name}}",
                       self.docker_calls())
         (self.root / "fakebin/events.oom").unlink()
         with patch.object(self.ts, "make", fake_make):
@@ -944,6 +954,20 @@ class WorkerTest(Base):
         plain = self.ts.public_run(self.ts.find_run(again["id"]))
         self.assertEqual(plain["error"], "Playwright wrote no report (exit 2)")
         self.assertNotIn("oom", plain)
+
+    def test_service_oom_survives_restart_and_does_not_count_as_a_browser_kill(self):
+        name = "alpha-x-test-mysql-8.0.46"
+        before = [{"name": name, "restarts": "0", "oom": False, "started": "old"}]
+        after = [dict(before[0], restarts="1", started="new")]
+        (self.root / "fakebin/events.oom").write_text(f"oom 124 {name}\noom 125 beta-x-test-mysql\n")
+        with self.ts.oom_watch("run-1", self.root, before) as events:
+            pass
+        self.assertEqual(events(), [])
+        self.assertEqual(events(name), [124])
+        self.assertIn(f"events --filter event=oom --filter container=run-1 --filter container={name} "
+                      "--format {{.Action}} {{.Time}} {{.Actor.Attributes.name}}", self.docker_calls())
+        self.assertTrue(self.ts.restarted_services(before, after, events)[0]["oom"])
+        self.assertFalse(self.ts.restarted_services(before, after)[0]["oom"])
 
     def test_an_out_of_memory_kill_names_the_tests_that_were_running(self):
         """The kernel kills a browser at the time docker events gives: the report's tests whose attempt spans that

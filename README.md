@@ -1935,7 +1935,10 @@ from the build root's own copies (else their remotes), and `content/`. Its `env/
 mailpit 256 MB (it keeps a run's mails: at 64 MB a long run restarted it 16 times), mock 1024 MB (WireMock's request
 journal grows with a run, and 512 MB with half a CPU restarted it under a design-matrix run); the other optional services 64–128 MB, fixed; Playwright `TEST_RUN_MEMORY_MB` (1024): 4960
 MB in all with the defaults and setup's 512 MB Doctrine runner. The memory gate and the check of the final model count
-the configured values. CPUs, each a Test setting `TEST_<SERVICE>_CPUS`: PHP `TEST_PHP_CPUS` (1) and database
+the configured values. New sessions set `DATABASE_BUFFER_POOL` to half of the database limit, rounded down to
+128 MB chunks below 1 GB or whole GB above it, with a 64 MB minimum. This leaves space for concurrent queries,
+temporary tables and connections within the existing limit. A project's database configuration can override it.
+CPUs, each a Test setting `TEST_<SERVICE>_CPUS`: PHP `TEST_PHP_CPUS` (1) and database
 `TEST_DATABASE_CPUS` (1) in whole CPUs (1–64), web server 0.5, proxy, cron and mailpit 0.25, mock 1 (0.05–64); the
 rest 0.25 each, fixed; Playwright `TEST_RUN_CPUS` (2, scaled per run to `workers + 1` up to `TEST_RUN_CPUS_MAX`, default
 8, passed as `cpus=` alongside `memory=`): at most 8 CPUs together with the defaults. `CACHE_MODE=on` is written to
@@ -2223,7 +2226,9 @@ session's next runs **wait in its queue** (below); one at a time per project for
   whose restart count or start time changed (MySQL killed for memory and brought back by its restart policy refuses
   connections for about a minute) is listed in the run's `service_restarts` (name, restarts before and after, OOM kill,
   start time), in its log and in `warnings`, which name the start time and, for an OOM kill, the setting that sizes the
-  service (`TEST_DATABASE_MEMORY_MB`, `TEST_PHP_MEMORY_MB`, …). With `TEST_TMPFS=on` a restarted database comes back
+  service (`TEST_DATABASE_MEMORY_MB`, `TEST_PHP_MEMORY_MB`, …). The runner also records Docker OOM events for the
+  session's containers so a restart that clears the OOM flag still has a cause. Only the run container's events
+  count as Playwright OOMs. With `TEST_TMPFS=on` a restarted database comes back
   empty: the session is then marked poisoned (queue paused until `reset-db`).
 - **Stopping.** On a timeout (`TEST_RUN_TIMEOUT_MINUTES`, 60, Test settings) or a cancel Playwright is interrupted
   first, as Ctrl-C would (SIGINT to its own processes in the container, not to `npx`, PID 1, which passes nothing on): it

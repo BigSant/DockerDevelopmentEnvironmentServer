@@ -2854,7 +2854,13 @@ def content_settings(content, data=None):
 def session_env(limits, content, data=None):
     """env/test.env of a session: no host route or published port, no cron schedule, its container limits, session mode."""
     memory = session_memory(limits)
+    # Leave room for concurrent imports, temporary tables and connections. InnoDB rounds up to
+    # 128 MB chunks, in groups of eight for pools of at least 1 GB.
+    half = memory['DATABASE'] // 2
+    chunk = 1024 if half >= 1024 else 128
+    pool = max(64, half // chunk * chunk)
     lines = ['TEST_TLS=self-signed', 'TEST_HOST_ROUTE=off', 'CRON_SCHEDULE=off', f'CACHE_MODE={cache_mode(limits)}',
+             f'DATABASE_BUFFER_POOL={pool}M',
              *[f'{name}_MEMORY={size}m' for name, size in memory.items() if name != 'DOCTRINE'],
              *[f'{name}_CPUS={cpus}' for name, cpus in session_cpus(limits).items() if name != 'DOCTRINE'],
              f'PLAYWRIGHT_MEMORY={limits["TEST_RUN_MEMORY_MB"]}m', f'PLAYWRIGHT_CPUS={limits["TEST_RUN_CPUS"]}']
@@ -6232,12 +6238,13 @@ def run_worker(identifier):
         def e2e():
             update_run(identifier, ('running',), e2e_started_at=time.time())
             before = stack_containers(f'{session_name(session)}-test') if prefix else None
-            with oom_watch(identifier, directory) as watched, resource_watch(identifier, prefix) as sampled:
+            with oom_watch(identifier, directory, before) as watched, resource_watch(identifier, prefix) as sampled:
                 result = make(log, app, 'e2e', *arguments, timeout=limits['TEST_RUN_TIMEOUT_MINUTES'] * 60, run=identifier,
                               quota=(results, limits['TEST_RUN_DISK_MB'] * 1024 * 1024),
                               record=lambda recorded: recorded and update_run(identifier, suite_started=True),
                               fetch=('.generated/test/data/playwright/',), interrupt=True)
-            restarted[:] = restarted_services(before, stack_containers(f'{session_name(session)}-test') if prefix else None)
+            after = stack_containers(f'{session_name(session)}-test') if prefix else None
+            restarted[:] = restarted_services(before, after, watched)
             return result, watched, sampled
         restarted = []
         offset = log_size(log)
@@ -6395,7 +6402,7 @@ def service_of(name):
     return next((service for part, service in SERVICE_NAMES if part in name.rsplit('-test-', 1)[-1]), None)
 
 
-def restarted_services(before, after):
+def restarted_services(before, after, events=None):
     """The containers of a session's stack that restarted between two looks (stack_containers): the restart count or
     the start time changed. A container that was not there before (the run's own) is not a service; None (Docker could
     not be read) gives nothing."""
@@ -6403,7 +6410,7 @@ def restarted_services(before, after):
         return []
     earlier = {item['name']: item for item in before}
     return [{'name': item['name'], 'restarts_before': earlier[item['name']]['restarts'], 'restarts': item['restarts'],
-             'oom': item['oom'], 'started': item['started']}
+             'oom': item['oom'] or bool(events and events(item['name'])), 'started': item['started']}
             for item in after if item['name'] in earlier
             and (item['restarts'], item['started']) != (earlier[item['name']]['restarts'], earlier[item['name']]['started'])]
 
@@ -6548,22 +6555,24 @@ def resource_watch(identifier, prefix):
 
 
 @contextlib.contextmanager
-def oom_watch(name, directory):
-    """Docker's oom events of the run's container (named after the run) while make e2e runs: the container is removed
-    when it ends (--rm), so its OOMKilled state is gone by then. The event comes also when only a browser or a worker
-    inside was killed by the memory limit and Playwright itself ended on its own (exit 2, no report). Yields a callable:
-    the times (epoch seconds) of the events that came, empty when none."""
+def oom_watch(name, directory, services=None):
+    """Keep OOM times per container. The run is removed on exit, and a restarted service can already
+    have a clear OOMKilled flag when we inspect it. Only the run's own events count as browser kills."""
     events = directory / 'oom.events'
     watcher = None
+    filters = ['--filter', f'container={name}']
+    for service in services or ():
+        filters.extend(['--filter', f'container={service["name"]}'])
     with contextlib.suppress(OSError):
         with open(events, 'w') as handle:
-            watcher = subprocess.Popen(['docker', 'events', '--filter', 'event=oom', '--filter', f'container={name}',
-                                        '--format', '{{.Action}} {{.Time}}'], stdout=handle, stderr=subprocess.DEVNULL,
+            watcher = subprocess.Popen(['docker', 'events', '--filter', 'event=oom', *filters,
+                                        '--format', '{{.Action}} {{.Time}} {{.Actor.Attributes.name}}'],
+                                       stdout=handle, stderr=subprocess.DEVNULL,
                                        env=child_environment(), start_new_session=True)
 
-    def moments():
+    def moments(container=name):
         text = events.read_text(errors='replace') if events.is_file() else ''
-        return [int(match[1] or 0) for match in re.finditer(r'^oom(?: (\d+))?\s*$', text, re.M)]
+        return [int(match[1]) for match in re.finditer(r'^oom (\d+) (\S+)$', text, re.M) if match[2] == container]
     try:
         yield moments
     finally:
