@@ -1027,7 +1027,7 @@ for arguments in "$build_root" "$build_root prod" "--full $build_root" "--full $
         echo "SUDO REFUSED [$arguments]"
     fi
 done
-grep -q ' \^' /etc/sudoers.d/setup-server-backup && echo SUDO_REGEX
+grep -q ' \\^' /etc/sudoers.d/setup-server-backup && echo SUDO_REGEX
 cp /stubs/make /stubs/docker /usr/local/bin/
 app=/srv/setup-server/projects/alpha_shop/app
 mkdir -p $app/env && touch $app/Makefile $app/env/prod.env && chown -R setup:setup /srv/setup-server/projects

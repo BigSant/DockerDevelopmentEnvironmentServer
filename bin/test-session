@@ -1368,11 +1368,11 @@ def test_hosts():
     if not pool:
         if re.search(r'^\s*(?:export\s+)?TEST_HOSTS\s*=', text, re.M):
             raise Refusal(503, 'TEST_HOSTS is empty or invalid, set a pool or none', 'host_unconfigured')
-        if env_value_of(text, 'TEST_TARGET_DEFAULT') == 'none':
-            return {}
         if any(PROJECTS.glob('*/target.test.env')):
             raise Refusal(503, 'set TEST_HOSTS in Test settings before migrating project test targets',
                           'host_unconfigured')
+        if env_value_of(text, 'TEST_TARGET_DEFAULT') == 'none':
+            return {}
         pool = 'local'
     try:
         return parse_test_hosts(pool)
@@ -2718,6 +2718,8 @@ def create(options):
                 'egress_source': {key: egress[key] for key in ('path', 'commit', 'listed', 'denied', 'enabled')},
                 'fetch_note': '; '.join(fetch_notes) or None, 'setup': setup_version(),
                 'audit': [audit_entry('create', options.by, status=status)]}
+        if pending_memory:
+            data['queued_at_ns'] = time.time_ns()
         write_json(directory / 'session.json', data)
         if not pending_memory:
             data['worker'] = identity(detach('create-worker', f'--id={data["id"]}'))
@@ -2776,6 +2778,9 @@ def choose_host(free, probes, records, wait):
         pending = None
         try:
             session_gates(limits, creating, memory, disk)
+            if any(item['status'] == 'pending_memory' for item in resident):
+                raise Refusal(409, f'earlier sessions are waiting for memory on {name}', 'memory',
+                              available_mb=memory - reserved, needed_mb=needed + limits['TEST_SESSION_RESERVE_MB'])
         except Refusal as error:
             if wait and error.answer.get('reason') == 'memory':
                 pending = error.answer
@@ -4078,14 +4083,15 @@ def quiesce_db_containers(log, project_name):
 
 def prepare_failure(text):
     """Expose the script, error number and location, without copying SQL or row values into the API."""
-    # Use only a standalone script path logged before the first error. A rejected row may itself end in .sql.
-    context = text.partition('ERROR ')[0].replace('\r', '')
-    files = re.findall(r'(?im)^[ \t]*(?:(?:loading|importing|applying) +)?(?:[\w.-]*/)*'
-                       r'([A-Za-z0-9_][\w.-]{0,100}\.sql(?:\.gz)?)[ \t]*$', context)
-    errors = re.findall(r'\bERROR\s+(\d{3,5})(?: \(([A-Z0-9]{5})\))?(?: at line (\d{1,10}))?', text)
+    # Pair the first MySQL diagnostic with the preceding import. Later lines may contain rejected row values.
+    error = re.search(r'(?m)(?:^|\bDatabase load failed:)[ \t]*ERROR[ \t]+([0-9]{3,5})\b'
+                      r'(?: \(([A-Z0-9]{5})\))?(?: at line ([0-9]{1,10})\b)?', text)
+    context = text[:error.start()] if error else text
+    files = re.findall(r'(?im)^[ \t]*(?:(?:loading|importing|applying|SQL \([^()\r\n]+\):|Import:)[ \t]+)?(?:[\w.-]*/)*'
+                       r'([A-Za-z0-9_][\w.-]{0,100}\.sql(?:\.gz)?)[ \t]*\r?$', context)
     details = files[-1:] if files else []
-    if errors:
-        number, state, line = errors[-1]
+    if error:
+        number, state, line = error.groups()
         details.append(f'MySQL ERROR {number}' + (f' ({state})' if state else '') + (f' at line {line}' if line else ''))
     details.append('see the session log')
     return 'make test-prepare failed (' + ', '.join(details) + ')'
@@ -7676,7 +7682,7 @@ def reconcile_pending_sessions(floor):
     """Promote oldest pending_memory sessions (FIFO per host) once sufficient memory is available."""
     done, blocked_hosts = [], set()
     pending = sorted((item for item in sessions() if item.get('status') == 'pending_memory'),
-                     key=lambda item: (int(item.get('created_at') or 0), item.get('id') or ''))
+                     key=lambda item: (int(item.get('created_at') or 0), item.get('queued_at_ns', 0), item['id']))
     probes = probe_hosts({session_host(item): item.get('remote') or {} for item in pending})
     for data in pending:
         host = session_host(data)
@@ -7700,6 +7706,7 @@ def reconcile_pending_sessions(floor):
         try:
             root = build_root(data['project'])
             if deploy_running(root):
+                blocked_hosts.add(host)
                 continue
             host_limits = host_settings(host)
             memory, disk, _ = probe
@@ -7726,6 +7733,7 @@ def reconcile_pending_sessions(floor):
                 write_json(path, current)
             done.append(f'started pending {data["id"]}')
         except (Refusal, RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
+            blocked_hosts.add(host)
             done.append(f'pending {data["id"]}: {error}')
     return done
 

@@ -1722,7 +1722,7 @@ runs without SSH (below: "The server's own actions"); everything else in it chan
 
 ### Test environments (sessions, runs, snapshots)
 
-An agent gets an isolated ENV=test of a project on this server (a **session**), runs the project's Playwright tests there
+An agent gets an isolated ENV=test of a project on an automatically selected host (a **session**), runs the project's Playwright tests there
 or against the real STAGE/LIVE site (a **run**), and looks at a page without a browser of its own (a **snapshot**). The
 work is done by `bin/test-session`, which the UI runs as root through its sudo rule. As root it accepts only the public
 commands (`create`, `list`, `show`, `extend`, `destroy`, `reset-db`, `run`, `snapshot`, `run-show`, `runs`, `artifact`, `cancel`,
@@ -1824,7 +1824,8 @@ Use one canonical address per physical machine. Aliases for the same machine wou
   containers on this host only.
 - *Tests → Test settings → Check saved hosts* runs `bin/test-session check-host` across the pool.
 
-**Sessions are refused (`503 host_unconfigured`) until the operator has chosen where they run**: either
+**Local sessions.** OPS skips `local` until the operator configures isolation. If it is the only host, creation
+returns `503 host_unconfigured`. Remote hosts have their own checks above. For `local`, choose either
 `TEST_WORK_DIRECTORY` on a filesystem of its own together with `TEST_DOCKER_HOST` (another daemon) and `TEST_DOCKER_ID`
 (that daemon's `docker info --format {{.ID}}`, checked before use), or `TEST_HOST_ROLE=dedicated` – a host for test
 sessions only (*Dedicated test server* below), refused (`503 host_unconfigured`, naming what it found) while the host
@@ -1986,7 +1987,9 @@ create is running too, so a destroy or the timer stops it.
 - **Queueing a session when memory is full (`pending_memory`):** passing `"wait_for_memory": true` on `POST /test-sessions`
   (or ticking the *wait for memory if full* box in the Web UI) creates the session in `status: "pending_memory"` instead
   of failing with `409 memory`. `reconcile` automatically promotes the oldest `pending_memory` session (FIFO per host) to
-  `creating` once sufficient RAM frees up.
+  `creating` once sufficient RAM frees up. New sessions use another available host or join the back
+  of the queue if waiting was requested. A deployment of the oldest waiting project pauses promotion
+  on that host until it finishes. Other hosts continue independently.
 - **Sentinel-poisoned sessions pause the queue:** if a test run stops with `ISOLATED RUN STOPPED` (isolation sentinel
   check failure), the session is marked `poisoned: true` (with `poisoned_at`, `poisoned_by`, `poisoned_reason`) and queue
   dispatch pauses so queued runs are not burned. The Web UI shows a warning banner with *Reset DB & resume queue* and
@@ -2645,9 +2648,10 @@ with its existing isolation requirements, or `none` alone to disable new session
 to tune budgets per host. `TEST_SHARED_HOSTS` explicitly allows sharing a deployment host and its risks.
 
 **Upgrading**. Review which machines may receive code and data from **every** registered project before
-setting the pool. Without an explicit pool, old `TEST_TARGET_DEFAULT=none` remains disabled. If any
-`target.test.env` exists, OPS requires an explicit pool before admitting new sessions. Otherwise it defaults
-to `local`. With a pool configured, project test files are ignored. Remove each obsolete file with
+setting the pool. If any `target.test.env` exists, set `TEST_HOSTS` to an approved pool or `none`,
+even if the old default was disabled. Without legacy files or an explicit pool, `TEST_TARGET_DEFAULT=none`
+keeps sessions disabled and other installations default to `local`. With a pool configured, project test
+files are ignored. Remove each obsolete file with
 `sudo bin/add-project --remove-target test NAME`. Existing sessions keep their host. The old project target
 POST is retired. Clients create sessions without a host parameter.
 

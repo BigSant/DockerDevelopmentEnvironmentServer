@@ -1537,6 +1537,10 @@ class RemoteTargetTest(Base):
                                          "status": "ready"}]), ("local", False))
         self.assertEqual(place(disk=1), ("local", False))
         self.assertEqual(place(memory=1, wait=True), ("local", False))
+        waiter = {"host": "vm.example", "id": "ts-0123456789ab", "status": "pending_memory"}
+        self.assertEqual(place(memory=99000, records=[waiter], wait=True), ("local", False))
+        self.refused(409, place, other=1, records=[waiter], reason="memory")
+        self.assertEqual(place(other=1, records=[waiter], wait=True), ("vm.example", True))
         self.assertEqual(place(memory=1, other=1, wait=True), ("vm.example", True))
         self.refused(409, place, memory=1, other=1, reason="memory")
         self.refused(409, place, memory=9000, other=1, records=[
@@ -1582,11 +1586,15 @@ class RemoteTargetTest(Base):
     def test_pool_migration_and_configuration(self):
         self.config("")
         self.assertEqual(self.ts.test_hosts(), {"local": {}})
+        self.config("TEST_TARGET_DEFAULT=none\n")
+        self.assertEqual(self.ts.test_hosts(), {})
         (self.project / "target.test.env").write_text("DEPLOY_SSH=tests@old.example\nDEPLOY_PATH=/x\n")
-        self.refused(503, self.ts.create, self.options(), reason="host_unconfigured")
-        for setting in ("TEST_TARGET_DEFAULT=none", "TEST_HOSTS=none"):
+        for setting in ("", "TEST_TARGET_DEFAULT=none"):
             self.config(setting + "\n")
-            self.refused(409, self.ts.create, self.options(), reason="no_test_target")
+            refusal = self.refused(503, self.ts.create, self.options(), reason="host_unconfigured")
+            self.assertIn("set TEST_HOSTS", refusal["error"])
+        self.config("TEST_HOSTS=none\n")
+        self.refused(409, self.ts.create, self.options(), reason="no_test_target")
         self.config(self.pool + "\n")
         self.assertEqual(self.ts.create(self.options())[0]["host"], "vm.example")
         for value in ("local local", "none local", "ssh://h/a", "ssh://a@h/", "ssh://a@h/../b", "ssh://a@h/a//b",
@@ -4594,6 +4602,17 @@ class ResetDbTest(Base):
         self.assertEqual(self.ts.prepare_failure(text),
                          "make test-prepare failed (07-stock.sql, MySQL ERROR 1062 (23000) at line 12, see the session log)")
 
+    def test_setup_import_and_hook_diagnostics_keep_the_first_error_with_its_source(self):
+        for prefix, filename in (("Import:", "copy.sql.gz"), ("SQL (project):", "seed.sql"),
+                                 ("SQL (test-framework core):", "core.sql"), ("SQL (setup):", "prepare.sql")):
+            with self.subTest(prefix=prefix):
+                text = ("Import: /private/previous.sql.gz\nlogged value 'ERROR 1234' ignored\n"
+                        f"{prefix} /private/db/{filename}\r\n"
+                        "Error: Database load failed: ERROR 1054 (42S22) at line 4: private.sql\n"
+                        "SQL (project): /private/later.sql\nERROR 1062 (23000) at line 20: sensitive")
+                self.assertEqual(self.ts.prepare_failure(text),
+                                 f"make test-prepare failed ({filename}, MySQL ERROR 1054 (42S22) at line 4, see the session log)")
+
     def test_a_failure_once_the_database_was_touched_ends_the_session_with_the_reason(self):
         session = self.ready()
         self.reset(session, worker=False)
@@ -4768,18 +4787,22 @@ class ResetDbTest(Base):
         self.assertEqual(alpha_s["audit"][0]["action"], "create")
         self.assertEqual(alpha_s["audit"][0]["actor"], "token:alpha-bot")
         self.assertEqual(self.detached, [], "no create-worker detached while pending_memory")
-        # Make beta created 1s later.
-        self.ts.update_session("alpha", alpha_s["id"], created_at=int(time.time()) - 10)
         beta_opts = self.ts.parser(False).parse_args(
             ["create", "--project=beta", "--db=dataset:dev", "--by=token:beta-bot", "--wait-for-memory"])
         beta_s, _ = self.ts.create(beta_opts)
         self.assertEqual(beta_s["status"], "pending_memory")
+        first = self.ts.find_session(alpha_s["id"])
+        self.ts.update_session("beta", beta_s["id"], created_at=first["created_at"])
+        self.assertLess(first["queued_at_ns"], self.ts.find_session(beta_s["id"])["queued_at_ns"])
         # Still low memory -> reconcile leaves both pending.
         self.ts.reconcile()
         self.assertEqual(self.ts.find_session(alpha_s["id"])["status"], "pending_memory")
         self.assertEqual(self.ts.find_session(beta_s["id"])["status"], "pending_memory")
         # Enough RAM for ONE creating session (4448 + 2048 = 6496 MB; 8000 MB fits 1, not 2).
         meminfo.write_text("MemTotal: 16000000 kB\nMemAvailable: 8192000 kB\n")
+        with patch.object(self.ts, "deploy_running", side_effect=lambda root: root.name == "alpha"):
+            self.ts.reconcile_pending_sessions(None)
+        self.assertEqual(self.detached, [], "a younger waiter cannot bypass an older project during deployment")
         done = self.ts.reconcile()["reconciled"]
         self.assertIn(f"started pending {alpha_s['id']}", done)
         alpha_after = self.ts.find_session(alpha_s["id"])

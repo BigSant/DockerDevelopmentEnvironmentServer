@@ -1552,7 +1552,7 @@ class WebUiTest(Worker):
         self.assertEqual(document["paths"]["/api/v1/projects/{project}"]["get"]["parameters"][0]["name"], "project")
 
     def test_the_test_environments_api_needs_its_own_permission_and_logs_every_change(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         (self.root / "config/test-sessions.env").unlink()  # no acceptance of local sessions on this host
         reader, _ = self.new_token("reader", [self.agents_group(projects="view")])
         self.assertEqual(self.api_call("/api/v1/test-sessions", reader)[0], 403)
@@ -2159,7 +2159,7 @@ class WebUiTest(Worker):
         self.assertIn("served also as: 10.8.0.20, tests.local", result.stdout)
 
     # --- Test environments in the web UI ---
-    def testenv_fixture(self):
+    def prepare_testenv(self):
         """A trusted build root (git, origin/HEAD) and test-session's /proc, git and setup capabilities."""
         build = self.tree.projects / "alpha_shop"
         (build / "app/env/stage.env.example").write_text("DOMAIN=stage.alpha.example\n")
@@ -2200,7 +2200,7 @@ class WebUiTest(Worker):
         return directory
 
     def test_the_test_environments_pages_follow_the_section_permission(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         nobody, _ = self.user_with("nobody", overview="view")
         status, _, body = self.request("GET", "/testenv", login=nobody)
         self.assertEqual(status, 403)
@@ -2227,7 +2227,7 @@ class WebUiTest(Worker):
                                                            "original:TEST_BUILD_CACHE_GB": ""}, login=maker)[0], 403)
 
     def test_a_session_is_created_from_the_page_through_the_apis_own_request(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         # A session already occupies the remote host. The server should allocate the local host.
         self.write_session(host="vm.example", remote={"host": "vm.example", "ssh": "user@vm.example", "path": "/srv/tests"})
         self.stub("ssh", 'exit 1\n')
@@ -2270,7 +2270,7 @@ class WebUiTest(Worker):
         self.assertEqual(self.request("POST", "/run", {"csrf": self.csrf(), "pending": pending})[0], 400, "single use")
 
     def test_a_database_reset_has_its_form_its_route_and_the_errors_of_the_helper(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         self.write_session(status="creating")
         status, _, body = self.request("GET", "/testenv/project/alpha_shop")
         self.assertNotIn('value="testenv-reset-db"', body, "the form is not offered before the session is ready")
@@ -2311,7 +2311,7 @@ class WebUiTest(Worker):
                                                         {"{session}": "ts-0123456789ab"}, {}, None, "t")[0], code)
 
     def test_a_report_and_a_log_are_rendered_safely(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         hostile = '<script>alert(1)</script><img src=x onerror=alert(2)>'
         directory = self.write_run("run-0123456789ab", error=hostile, grep=hostile, created_by=hostile,
                                    errors=[hostile], artifacts=[{"name": "001-trace.zip", "size": 3, "content_type": "application/zip"}],
@@ -2350,7 +2350,7 @@ class WebUiTest(Worker):
             self.assert_board_cells_labelled(self.request("GET", path)[2])
 
     def test_runs_page_by_page_and_a_cancel_is_previewed(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         for number in range(25):
             directory = self.write_run(f"run-{number:012x}", status="running" if number == 24 else "passed")
             os.utime(directory / "run.json", (1700000000 + number, 1700000000 + number))
@@ -2377,7 +2377,7 @@ class WebUiTest(Worker):
         self.assertIn("&quot;files&quot;: [", body)
 
     def test_the_test_settings_are_an_administrators_and_checked_by_test_session(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         status, _, body = self.request("GET", "/testenv/settings")
         self.assertEqual(status, 200, body)
         for text in ('name="setting:TEST_HOSTS"', "TEST_HOST_ROLE", "TEST_BUILD_CACHE_GB", "TEST_RUN_MEMORY_MB", "TEST_URL_ALPHA_SHOP_STAGE",
@@ -2413,7 +2413,7 @@ class WebUiTest(Worker):
         return directory
 
     def test_a_sessions_page_and_its_unified_report_by_category(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         directory = self.write_session()
         results = directory / "repo/app/.generated/test/data/playwright"
         (results / "report").mkdir(parents=True)
@@ -2477,7 +2477,7 @@ class WebUiTest(Worker):
         self.assertIn("there is no session ts-00000000000f", body)
 
     def test_security_tab_shows_reported_risk_and_test_evidence_separately(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         directory = self.write_session()
         results = directory / "repo/app/.generated/test/data/playwright/report"
         results.mkdir(parents=True)
@@ -2526,7 +2526,7 @@ class WebUiTest(Worker):
         self.assertIn("CWE-9999", self.request("GET", path + "?view=security&cwes=200")[2])
 
     def test_a_failed_creates_diagnostics_are_shown_with_its_session(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         directory = self.write_session(status="failed", step="test-prepare", error="make test-prepare failed",
                                        ended_at=int(time.time()), diagnostics={
                                            "step": "test-prepare", "error": "make test-prepare failed",
@@ -2565,7 +2565,7 @@ class WebUiTest(Worker):
         self.assertEqual(answer["session"]["diagnostics"]["step"], "test-prepare")
 
     def test_a_ready_sessions_shop_logs_have_a_page_and_an_api_route_for_manage(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         (self.root / "tsbin/docker").write_text(
             "#!/bin/sh\ncase \"$1\" in ps) echo c1;; inspect) printf '/alpha-x-test-php-fpm\\trunning\\t0\\tfalse\\t0\\t2026-12-09T09:00:00Z\\n';;\n"
             "logs) echo '2026-12-09T10:05:00.000000000Z PHP Fatal error:  Uncaught <i>x</i>';; esac\n")
@@ -2636,7 +2636,7 @@ class WebUiTest(Worker):
         self.assertEqual(sorted(item["name"] for item in shown["parameters"]), ["level", "lines", "session", "since"])
 
     def test_the_run_form_has_the_shared_frameworks_fields_and_the_run_page_its_answers(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         self.write_session(framework=True, autotest_prepared_at=1700000300, setup={"commit": "a" * 40, "tag": "v10.4.0"},
                            setup_rebuilt=True, ready_at=1700000400, shop_dropped={"symlink": 2},
                            media={"set": "dev", "present": True, "created_at": "2026-12-01T10:00:00Z", "files": 42},
@@ -2695,7 +2695,7 @@ class WebUiTest(Worker):
 
     def test_every_testenv_route_and_request_field_has_a_web_counterpart(self):
         web_ui = load_web_ui()
-        self.testenv_fixture()
+        self.prepare_testenv()
         places = {"{project}": "alpha_shop", "{session}": "ts-0123456789ab", "{run}": "run-0123456789ab",
                   "{running}": "run-0123456789ac"}
         pages = {}
@@ -2765,7 +2765,7 @@ class WebUiTest(Worker):
             self.assertIn(field, requests[route]["properties"], f"API_ONLY_REQUEST_FIELDS: {route} has no field {field}")
 
     def test_poisoned_session_banner_and_resume_endpoint(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         self.write_session(poisoned=True, poisoned_at=1765274400, poisoned_by="run-0123456789ab",
                            poisoned_reason="ISOLATED RUN STOPPED: sentinel mismatch")
         for path in ("/testenv/project/alpha_shop", "/testenv/sessions/ts-0123456789ab"):
@@ -2785,7 +2785,7 @@ class WebUiTest(Worker):
         self.assertFalse(data["session"]["poisoned"])
 
     def test_project_scoped_tokens_actor_audit_and_pending_memory_ui(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         self.write_session(status="pending_memory", step="waiting for memory",
                            pending_memory_reason="not enough memory: 2000 MB available, 6496 MB needed")
         for path in ("/testenv/project/alpha_shop", "/testenv/sessions/ts-0123456789ab"):
@@ -2827,7 +2827,7 @@ class WebUiTest(Worker):
         self.assertEqual(code, 200, ok)
 
     def test_shard_form_preview_and_run_page_display(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         self.write_session()
         status, _, body = self.preview("testenv-run", project="alpha_shop", target="test", session="ts-0123456789ab",
                                        shard="2/4")
@@ -2861,7 +2861,7 @@ class WebUiTest(Worker):
         self.assertTrue(any("Docker networks are free" in item["text"] and item["level"] == "bad" for item in answer["attention"]))
 
     def test_a_snapshot_a_runs_whole_log_and_the_deploy_branch_from_the_pages(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         self.write_session()
         status, _, body = self.preview("testenv-snapshot", project="alpha_shop", target="test", session="ts-0123456789ab",
                                        path="/cart?step=2")
@@ -2895,7 +2895,7 @@ class WebUiTest(Worker):
         self.assertTrue(self.sudo_calls("add-project --check --deploy-branch release --name alpha_shop"))
 
     def test_a_busy_sessions_extensions_limit_and_queue_are_shown(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         moment = int(time.time())
         (self.root / "config/test-sessions.env").write_text("TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk\n"
                                                              "TEST_SESSION_BUSY_MAX_MINUTES=480\n")
@@ -2920,7 +2920,7 @@ class WebUiTest(Worker):
         self.assertIn("TEST_SESSION_BUSY_MAX_MINUTES", self.request("GET", "/testenv/settings")[2])
 
     def test_a_runs_timing_and_a_tests_history_are_pages(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         tests = [{"test_id": f"home.spec.ts › [CODE] HOME-{number} opens", "id": f"HOME-{number}", "file": "home.spec.ts",
                   "title": f"[CODE] HOME-{number} opens <b>", "status": "passed", "duration_ms": 1000 * (number + 1),
                   "timing": {"totalMs": 1000 * (number + 1), "lockWaitMs": 100 * number, "source": "framework",
@@ -2952,7 +2952,7 @@ class WebUiTest(Worker):
         self.assertEqual((shown["timing"]["sort"], shown["timing"]["tests"][0]["id"]), ("wait", "HOME-24"))
 
     def test_a_session_is_refused_when_the_only_host_already_has_this_project(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         self.write_session()
         status, _, body = self.preview("testenv-create", project="alpha_shop", dataset="dev")
         self.assertEqual(status, 200, body)
@@ -2981,7 +2981,7 @@ class WebUiTest(Worker):
                                                         "user:admin")[0], 404)
 
     def test_a_running_runs_failures_so_far_are_on_its_page(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         directory = self.write_session()
         (directory / "repo/app").mkdir(parents=True)
         (directory / "repo/app/Makefile").write_text("")
@@ -3005,7 +3005,7 @@ class WebUiTest(Worker):
         self.assert_board_cells_labelled(body)
 
     def test_a_stopped_run_is_continued_and_its_failures_rerun_from_its_page(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         self.write_run("run-0123456789ab", status="timed_out", not_run=3,
                        tests_counts={"failed": 1, "timedOut": 1, "interrupted": 0, "flaky": 0, "skipped": 4, "passed": 0})
         status, _, body = self.request("GET", "/testenv/runs/run-0123456789ab")
@@ -3039,7 +3039,7 @@ class WebUiTest(Worker):
                          "view: no action")
 
     def test_the_tests_pages_show_the_assigned_host_and_only_admins_can_probe_the_pool(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         directory = self.tree.root / "test-sessions/alpha_shop"
         directory.mkdir(parents=True)
         (directory / "session.json").write_text(json.dumps({
@@ -3073,7 +3073,7 @@ class WebUiTest(Worker):
         self.assert_board_cells_labelled(body)
 
     def test_parallel_sessions_are_visible_and_actions_follow_the_selected_session(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         local, remote = "ts-0123456789ab", "ts-bbbbbbbbbbbb"
         directory = self.write_session(host="local")
         sibling = directory.parent / f"alpha_shop.{remote}"
@@ -3119,7 +3119,7 @@ class WebUiTest(Worker):
         self.assertEqual(self.request("GET", f"/testenv/project/beta_docker?session={local}")[0], 404)
 
     def test_workers_and_the_outbound_list_are_shown_and_the_list_is_read_only(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         build = self.tree.projects / "alpha_shop"
         (build / "app/config/autotest").mkdir(parents=True)
         (build / "app/config/autotest/egress-allow.txt").write_text("# fonts\nfonts.googleapis.com:443\n*.gstatic.com:443\n")
@@ -3160,7 +3160,7 @@ class WebUiTest(Worker):
             self.assertIn(key, body)
 
     def test_a_projects_media_set_is_shown_and_refreshed_from_the_page(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         body = self.request("GET", "/testenv/project/alpha_shop")[2]
         self.assertIn("Media set dev", body)
         self.assertIn("none yet", body)
@@ -3195,7 +3195,7 @@ class WebUiTest(Worker):
     def test_an_environments_media_set_is_listed_and_refreshed_from_that_environment(self):
         """delta: TEST_DB_DEFAULT=backup:stage and no data set: the Tests page has the stage set's row with Refresh
         from STAGE (no dev row), a paths-only set shows its paths, and its refresh needs setup's media-set-v2."""
-        self.testenv_fixture()
+        self.prepare_testenv()
         common = self.tree.projects / "alpha_shop/app/env/common.env"
         common.write_text(common.read_text() + "TEST_DB_DEFAULT=backup:stage\n")
         body = self.request("GET", "/testenv/project/alpha_shop")[2]
@@ -3225,7 +3225,7 @@ class WebUiTest(Worker):
                       "setup without media-set-v2 cannot make an environment's set")
 
     def test_a_sessions_log_reads_through_the_api_and_its_page_with_manage_only(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         directory = self.tree.root / "test-sessions/alpha_shop"
         directory.mkdir(parents=True)
         (directory / "session.json").write_text(json.dumps({
@@ -3262,7 +3262,7 @@ class WebUiTest(Worker):
         self.assertEqual(self.request("GET", "/testenv/sessions/ts-0123456789ab/log", login=watcher)[0], 403)
 
     def test_the_build_roots_origin_tip_is_shown_fetched_and_a_newer_one_said(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         build = self.tree.projects / "alpha_shop"
         tip = subprocess.run(["git", "-C", str(build), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
         for path in ("/testenv/project/alpha_shop", "/project/alpha_shop"):
@@ -3291,7 +3291,7 @@ class WebUiTest(Worker):
         self.assertIn(f"newer commit on origin/master: <code>{tip[:12]}</code>", body)
 
     def test_a_running_runs_progress_is_on_its_page_and_each_failure_leads_to_its_log(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         status, _, body = self.request("GET", "/testenv/runs/run-0123456789ab")
         directory = self.write_run("run-0123456789ab", status="running", summary=None)
         (directory / "log").write_text("$ make e2e-install\n")
@@ -3339,7 +3339,7 @@ class WebUiTest(Worker):
         self.assertNotIn("data-refresh", body)
 
     def test_a_runs_tests_artifacts_log_and_resources_read_through_the_api_and_the_page(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         tests = ([{"test_id": f"f.spec.ts › fail {number}", "title": f"<i>fail</i> {number}", "status": "failed",
                    "artifacts": [f"{number:03d}-trace.zip"]} for number in range(85)] +
                  [{"test_id": f"s.spec.ts › skip {number}", "title": f"skip {number}", "status": "skipped", "artifacts": []}
@@ -3420,7 +3420,7 @@ class WebUiTest(Worker):
         self.assertEqual(self.sudo_calls("add-project"), [f"-n {self.library}/bin/add-project --check --tests-only {repo}"])
 
     def test_a_refreshing_page_keeps_the_readers_place_with_one_static_script(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         self.write_run("run-0123456789ab", status="running")
         status, headers, body = self.request("GET", "/testenv/runs/run-0123456789ab")
         self.assertEqual(status, 200, body)
