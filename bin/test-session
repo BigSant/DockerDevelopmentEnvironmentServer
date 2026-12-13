@@ -4539,7 +4539,8 @@ def public_run(data, full=True, positions=None):
                                             'tests_counts', 'artifacts_total', 'resources', 'note', 'warnings', 'test_kind',
                                             'selection', 'projects', 'report', 'shard', 'release_gate', 'shard_evidence', 'rerun_failed', 'rerun_not_run', 'tests_ref',
                                             'tests_source', 'specs_ref', 'specs_commit', 'specs_source', 'workers_auto', 'queue_note',
-                                            'memory_available_min_mb', 'autotest_retried', 'mock_restarted', 'not_run', 'end_reason', 'audit')}
+                                            'memory_available_min_mb', 'autotest_retried', 'mock_restarted', 'not_run', 'end_reason', 'audit',
+                                            'service_restarts', 'oom_tests')}
     shown['actor'] = data.get('actor') or data.get('created_by')
     shown['host'] = data.get('host') or 'local'
     if data.get('waiting') and data.get('status') == 'queued' and data.get('session'):
@@ -6230,12 +6231,15 @@ def run_worker(identifier):
 
         def e2e():
             update_run(identifier, ('running',), e2e_started_at=time.time())
+            before = stack_containers(f'{session_name(session)}-test') if prefix else None
             with oom_watch(identifier, directory) as watched, resource_watch(identifier, prefix) as sampled:
                 result = make(log, app, 'e2e', *arguments, timeout=limits['TEST_RUN_TIMEOUT_MINUTES'] * 60, run=identifier,
                               quota=(results, limits['TEST_RUN_DISK_MB'] * 1024 * 1024),
                               record=lambda recorded: recorded and update_run(identifier, suite_started=True),
                               fetch=('.generated/test/data/playwright/',), interrupt=True)
+            restarted[:] = restarted_services(before, stack_containers(f'{session_name(session)}-test') if prefix else None)
             return result, watched, sampled
+        restarted = []
         offset = log_size(log)
         code, killed, resources = e2e()
         def preflight_failure():
@@ -6297,7 +6301,22 @@ def run_worker(identifier):
         if data['target'] == 'test' and session.get('egress'):
             outcome['egress'] = egress_counts(session, data.get('started_at'))
         if killed():
-            outcome = out_of_memory(outcome, int(data.get('memory_mb') or playwright_memory(app, data, limits)))
+            outcome = out_of_memory(outcome, int(data.get('memory_mb') or playwright_memory(app, data, limits)),
+                                    tests_running_at(results / 'report.json', killed()))
+        if restarted:
+            say(log, 'session services that restarted while the run ran (their requests failed until they were back):')
+            for item in restarted:
+                say(log, f"  {item['name']}: restarts {item['restarts_before']} -> {item['restarts']}, OOM-killed "
+                         f"{str(item['oom']).lower()}, started {item['started']}")
+            outcome['service_restarts'] = restarted
+            outcome['warnings'] = [*(outcome.get('warnings') or []), *(restart_warning(item) for item in restarted)]
+            if session.get('tmpfs') == 'on' and any(service_of(item['name']) == 'DATABASE' for item in restarted):
+                # TEST_TMPFS=on keeps the test database in memory: a restarted database container comes back empty.
+                update_session(session['project'], session['id'], ('ready',), poisoned=True, poisoned_at=now(),
+                               poisoned_by=identifier, poisoned_reason='the database restarted during the run with '
+                               'TEST_TMPFS=on: its data is gone until reset-db')
+                say(log, f'session {session["id"]} marked poisoned (database restarted with TEST_TMPFS=on): queue paused '
+                         'until reset-db')
         if data['target'] == 'test' and outcome.get('status') == 'error' and session.get('base_name'):
             # What the session's stack looked like then (a container restarting or killed is no longer on its
             # network: the shop's host does not resolve), in the log; the shop's proxy in the error when it is not up.
@@ -6365,6 +6384,36 @@ def proxy_lines(log, containers):
 
 def unsteady(item):
     return item['status'] != 'running' or item['restarts'] not in ('0', '') or item['oom']
+
+
+# A session's service by its container's name: the setting that sizes it (TEST_<SERVICE>_MEMORY_MB).
+SERVICE_NAMES = (('mysql', 'DATABASE'), ('mariadb', 'DATABASE'), ('php-fpm', 'PHP'), ('webserver', 'WEBSERVER'),
+                 ('nginx-proxy', 'PROXY'), ('cron', 'CRON'), ('mailpit', 'MAILPIT'), ('mock', 'MOCK'))
+
+
+def service_of(name):
+    return next((service for part, service in SERVICE_NAMES if part in name.rsplit('-test-', 1)[-1]), None)
+
+
+def restarted_services(before, after):
+    """The containers of a session's stack that restarted between two looks (stack_containers): the restart count or
+    the start time changed. A container that was not there before (the run's own) is not a service; None (Docker could
+    not be read) gives nothing."""
+    if not before or not after:
+        return []
+    earlier = {item['name']: item for item in before}
+    return [{'name': item['name'], 'restarts_before': earlier[item['name']]['restarts'], 'restarts': item['restarts'],
+             'oom': item['oom'], 'started': item['started']}
+            for item in after if item['name'] in earlier
+            and (item['restarts'], item['started']) != (earlier[item['name']]['restarts'], earlier[item['name']]['started'])]
+
+
+def restart_warning(item):
+    service = service_of(item['name'])
+    advice = (f'; raise TEST_{service}_MEMORY_MB' if item['oom'] and f'TEST_{service}_MEMORY_MB' in SESSION_MEMORY_SETTINGS
+              else '')
+    return (f"{item['name']} restarted during the run{' (OOM-killed)' if item['oom'] else ''}: the shop could not reach it "
+            f"until it was back, so failures around {item['started'][:19]}Z may come from it{advice}")
 
 
 def stack_state(log, project_name):
@@ -6503,16 +6552,20 @@ def oom_watch(name, directory):
     """Docker's oom events of the run's container (named after the run) while make e2e runs: the container is removed
     when it ends (--rm), so its OOMKilled state is gone by then. The event comes also when only a browser or a worker
     inside was killed by the memory limit and Playwright itself ended on its own (exit 2, no report). Yields a callable:
-    True when one came."""
+    the times (epoch seconds) of the events that came, empty when none."""
     events = directory / 'oom.events'
     watcher = None
     with contextlib.suppress(OSError):
         with open(events, 'w') as handle:
             watcher = subprocess.Popen(['docker', 'events', '--filter', 'event=oom', '--filter', f'container={name}',
-                                        '--format', '{{.Action}}'], stdout=handle, stderr=subprocess.DEVNULL,
+                                        '--format', '{{.Action}} {{.Time}}'], stdout=handle, stderr=subprocess.DEVNULL,
                                        env=child_environment(), start_new_session=True)
+
+    def moments():
+        text = events.read_text(errors='replace') if events.is_file() else ''
+        return [int(match[1] or 0) for match in re.finditer(r'^oom(?: (\d+))?\s*$', text, re.M)]
     try:
-        yield lambda: 'oom' in (events.read_text(errors='replace') if events.is_file() else '')
+        yield moments
     finally:
         if watcher:
             time.sleep(1)  # an event of the last moment reaches the listener
@@ -6528,11 +6581,37 @@ def playwright_memory(app, data, limits):
     return int(match[1]) if match else limits['TEST_RUN_MEMORY_MB']
 
 
-def out_of_memory(outcome, megabytes):
-    """A run whose Playwright container hit its memory limit says so in error (and oom: true), whatever else ended it."""
+def tests_running_at(report, moments, slack=5):
+    """The titles of the tests of a Playwright JSON report that were running at any of moments (epoch seconds, a few
+    seconds of slack): who was in the browser when the kernel killed one. Empty when the report cannot be read."""
+    from datetime import datetime
+    try:
+        data = json.loads(report.read_text())
+    except (OSError, ValueError):
+        return []
+    found = []
+    for suite in data.get('suites') or [] if isinstance(data, dict) else []:
+        for spec, titles, _ in walk_specs(suite, [], suite.get('file') if isinstance(suite, dict) else None):
+            for test in spec.get('tests') or []:
+                for result in (test.get('results') or []) if isinstance(test, dict) else []:
+                    try:
+                        start = datetime.fromisoformat(str(result['startTime']).replace('Z', '+00:00')).timestamp()
+                        end = start + float(result.get('duration') or 0) / 1000
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    title = str(spec.get('title', ''))[:200]
+                    if any(start - slack <= moment <= end + slack for moment in moments if moment) and title not in found:
+                        found.append(title)
+    return found[:5]
+
+
+def out_of_memory(outcome, megabytes, running=()):
+    """A run whose Playwright container hit its memory limit says so in error (and oom: true), whatever else ended it,
+    with the tests that were running then (oom_tests) when the report shows them."""
     text = (f'the test container ran out of its {megabytes} MB (TEST_RUN_MEMORY_MB): the kernel killed Playwright or a '
-            'browser; run fewer workers or raise TEST_RUN_MEMORY_MB')
-    outcome = dict(outcome, oom=True)
+            'browser' + (f' while {"; ".join(running)} ran' if running else '') +
+            '; run fewer workers or raise TEST_RUN_MEMORY_MB')
+    outcome = dict(outcome, oom=True, **({'oom_tests': list(running)} if running else {}))
     if outcome.get('status') == 'passed':
         outcome['status'] = 'error'
     outcome['error'] = text + (f' ({outcome["error"]})' if outcome.get('error') else '')
