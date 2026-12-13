@@ -1009,10 +1009,10 @@ apt-get update -qq >/dev/null && apt-get install -y -qq systemd sudo python3 mak
 useradd --system --create-home --home-dir /srv/setup-server --shell /bin/bash setup
 # systemctl is a stub (no systemd in the container); the units are verified below.
 PATH=/stubs:$PATH /setup-server/bin/install-backups
-PATH=/stubs:$PATH /setup-server/bin/install-backups | grep -c unchanged
+echo REINSTALL
+PATH=/stubs:$PATH /setup-server/bin/install-backups
 # verify only warns (exit 0) about a bad setting: any output is a finding.
-systemd-analyze verify /etc/systemd/system/setup-server-backup.service /etc/systemd/system/setup-server-backup.timer \\
-    /etc/systemd/system/setup-server-backup-full.service /etc/systemd/system/setup-server-backup-full.timer >/tmp/verify.log 2>&1 || true
+systemd-analyze verify /etc/systemd/system/setup-server-backup*.{service,timer} >/tmp/verify.log 2>&1 || true
 cat /tmp/verify.log; [ ! -s /tmp/verify.log ]
 echo UNITS_VERIFIED
 visudo -cf /etc/sudoers.d/setup-server-backup && echo SUDOERS_VALID
@@ -1042,7 +1042,15 @@ zcat $app/.generated/backups/worker-prod-*.sql.gz
         result = subprocess.run([*DOCKER_RUN, "-v", f"{ROOT}:/setup-server:ro", UBUNTU, "bash", "-c", script], capture_output=True, text=True, timeout=900)
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
-        self.assertIn("\n6\n", result.stdout, "a second install changes nothing")
+        first, _, second = result.stdout.partition("\nREINSTALL\n")
+        written = [line.removeprefix("==> wrote ") for line in first.splitlines() if line.startswith("==> wrote ")]
+        unchanged = [line.removeprefix("==> ").removesuffix(": unchanged") for line in second.splitlines()
+                     if line.startswith("==> ") and line.endswith(": unchanged")]
+        for suffix in ("", "-full", "-files"):
+            for kind in ("service", "timer"):
+                self.assertIn(f"/etc/systemd/system/setup-server-backup{suffix}.{kind}", written)
+        self.assertNotIn("==> wrote ", second)
+        self.assertCountEqual(unchanged, written, "a second install changes nothing")
         self.assertIn("UNITS_VERIFIED", output)
         self.assertIn("SUDOERS_VALID", output)
         build_root = "/srv/setup-server/projects/alpha_shop"
