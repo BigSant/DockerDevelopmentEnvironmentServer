@@ -5,10 +5,14 @@ Reads OPS_URL and OPS_TOKEN from CLI flags (--url / --token), environment variab
 (OPS_URL, OPS_TOKEN), or ~/.config/setup-server/ops.env (or config.json).
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
+import secrets
 import sys
 import time
 import urllib.error
@@ -19,6 +23,7 @@ API_PREFIX = '/api/v1'
 TERMINAL = ('passed', 'failed', 'error', 'cancelled', 'done', 'timed_out')
 WAIT_CHUNK_MAX = 30
 TRANSIENT_HTTP = (502, 503, 504)
+SESSION_ID = re.compile(r'ts-[0-9a-f]{12}')
 
 
 CHECK_SELECTORS = ('area', 'module', 'suite', 'case')
@@ -104,9 +109,15 @@ def api_request(base_url, token, method, path, body=None, query=None, timeout=12
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode('utf-8', errors='replace')
-            return resp.status, json.loads(raw) if raw.strip() else {}
+            payload = json.loads(raw) if raw.strip() else {}
+            if not isinstance(payload, dict):
+                raise RuntimeError('expected a JSON object in the API response')
+            return resp.status, payload
     except urllib.error.HTTPError as err:
-        raw = err.read().decode('utf-8', errors='replace')
+        try:
+            raw = err.read().decode('utf-8', errors='replace')
+        except (OSError, http.client.HTTPException):
+            raise ApiError(err.code, f'HTTP {err.code}: incomplete API error response') from None
         try:
             payload = json.loads(raw)
         except ValueError:
@@ -115,10 +126,78 @@ def api_request(base_url, token, method, path, body=None, query=None, timeout=12
         raise ApiError(err.code, f'HTTP {err.code}: {msg}', payload) from None
     except urllib.error.URLError as err:
         raise RuntimeError(f'connection error: {err.reason}') from None
+    except (OSError, http.client.HTTPException, ValueError) as err:
+        raise RuntimeError(f'cannot read API response: {err}') from None
 
 
 def dump_json(data):
     print(json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False))
+
+
+def retry_poll(error, identifier, failures, deadline, quiet):
+    """Retry reads only. A timeout after a write may already have started work on the server."""
+    if failures >= 10 or (isinstance(error, ApiError) and error.status not in TRANSIENT_HTTP):
+        raise error
+    if not quiet:
+        print(f'{identifier}: transient {error} ({failures + 1}/10), retrying...', file=sys.stderr)
+    time.sleep(max(0, min(5, failures + 1, deadline - time.monotonic())))
+    return failures + 1
+
+
+def cmd_session_change(url, token, options):
+    creating = options.command == 'create'
+    if creating:
+        body = {key: getattr(options, key) for key in ('project', 'db', 'env_ref', 'shop_ref', 'ttl_minutes')
+                if getattr(options, key) is not None}
+        body['client_run_id'] = options.client_run_id if options.client_run_id is not None else 'ops-' + secrets.token_hex(12)
+        if options.wait_for_memory:
+            body['wait_for_memory'] = True
+        _, data = api_request(url, token, 'POST', '/test-sessions', body=body)
+    else:
+        if not SESSION_ID.fullmatch(options.sid):
+            raise RuntimeError('expected a session id (ts-...)')
+        _, data = api_request(url, token, 'DELETE', f'/test-sessions/{options.sid}')
+    session = data.get('session') or {}
+    sid = session.get('id')
+    if not SESSION_ID.fullmatch(sid or '') or (not creating and sid != options.sid):
+        raise RuntimeError('unexpected session in the API response')
+    waiting = ('creating', 'pending_memory') if creating else ('destroying',)
+    deadline = time.monotonic() + options.timeout
+    previous = None
+    failures = 0
+    while options.wait and session.get('status') in waiting:
+        status = session['status']
+        if not options.json and status != previous:
+            print(f'{sid}: {status}  host={session.get("host")}', file=sys.stderr)
+            previous = status
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            _, current = api_request(url, token, 'GET', f'/test-sessions/{sid}', timeout=min(120, remaining))
+            failures = 0
+        except RuntimeError as err:
+            failures = retry_poll(err, sid, failures, deadline, options.json)
+            continue
+        session = current.get('session') or {}
+        if session.get('id') != sid:
+            raise RuntimeError(f'unexpected session while waiting for {sid}')
+        if session.get('status') in waiting:
+            time.sleep(max(0, min(2, deadline - time.monotonic())))
+    status = session.get('status')
+    if options.json:
+        dump_json({**data, 'session': session})
+    else:
+        print(f'{sid}  status={status}  host={session.get("host")}')
+        if session.get('error'):
+            print(f'Error: {session["error"]}', file=sys.stderr)
+    if status in waiting:
+        if options.wait:
+            print(f'Timed out waiting for {sid}', file=sys.stderr)
+            return 2
+        return 0
+    complete = ('ready',) if creating else ('destroyed', 'expired', 'failed')
+    return 0 if status in complete else 1
 
 
 def cmd_sessions(url, token, options):
@@ -176,79 +255,72 @@ def cmd_status(url, token, options):
     return 0
 
 
-def wait_for_run(url, token, rid, total_timeout=3600, chunk=WAIT_CHUNK_MAX, as_json=False):
+def poll_run(url, token, rid, total_timeout, chunk=WAIT_CHUNK_MAX, quiet=False):
     """Long-poll GET /runs/{rid}?wait=<chunk> until terminal status or local timeout (no sleep loops)."""
     deadline = time.monotonic() + max(1, int(total_timeout))
     last = {}
     transient_errors = 0
     while True:
-        remaining = int(deadline - time.monotonic())
+        remaining = math.ceil(deadline - time.monotonic())
         if remaining <= 0:
-            if as_json:
-                dump_json(last)
-            else:
-                print(f'Timed out waiting for {rid} (last status: {(last.get("run") or {}).get("status", "?")})',
-                      file=sys.stderr)
-            return 2
+            return last
         wait_s = max(1, min(int(chunk), remaining, 600))
         try:
             _, last = api_request(url, token, 'GET', f'/runs/{urllib.parse.quote(rid)}',
                                   query={'wait': wait_s}, timeout=wait_s + 30)
             transient_errors = 0
-        except ApiError as err:
-            if err.status in TRANSIENT_HTTP and transient_errors < 10:
-                transient_errors += 1
-                if not as_json:
-                    print(f'{rid}: transient HTTP {err.status} ({transient_errors}/10), retrying...', file=sys.stderr)
-                time.sleep(min(5, transient_errors))
-                continue
-            raise
         except RuntimeError as err:
-            if transient_errors < 10:
-                transient_errors += 1
-                if not as_json:
-                    print(f'{rid}: transient {err} ({transient_errors}/10), retrying...', file=sys.stderr)
-                time.sleep(min(5, transient_errors))
-                continue
-            raise
-        run = last.get('run') or {}
+            transient_errors = retry_poll(err, rid, transient_errors, deadline, quiet)
+            continue
+        run = last.get('run')
+        if not isinstance(run, dict):
+            raise RuntimeError('invalid run in polling response')
         status = run.get('status')
         if status in TERMINAL:
-            if as_json:
-                dump_json(last)
-            else:
-                summary = run.get('summary') or {}
-                detail = (f'passed={summary.get("passed", 0)} failed={summary.get("failed", 0)} '
-                          f'flaky={summary.get("flaky", 0)} skipped={summary.get("skipped", 0)}') if summary else ''
-                print(f'{rid}: {status}' + (f' ({detail})' if detail else ''))
-                if run.get('release_gate'):
-                    print(f'Release gate: {run["release_gate"]}')
-                if run.get('error'):
-                    print(f'Error: {run["error"]}')
-                if run.get('note'):
-                    print(f'Note:  {run["note"]}')
-            return 0 if status in ('passed', 'done') else 1
-        if not as_json:
+            return last
+        if not quiet:
             prog = run.get('progress') or {}
             done_n, total_n = prog.get('done'), prog.get('total')
             prog_text = f' {done_n}/{total_n}' if total_n else ''
             print(f'{rid}: {status}{prog_text}...', file=sys.stderr)
 
 
-def cmd_run(url, token, options):
-    body = {'target': options.target, 'session': options.sid}
-    if options.project:
-        body['project'] = options.project
-    if options.grep:
-        body['grep'] = options.grep
-    if options.grep_invert:
-        body['grep_invert'] = options.grep_invert
-    if options.files:
-        body['files'] = options.files
-    if options.projects:
-        body['projects'] = options.projects
+def wait_for_run(url, token, rid, total_timeout=3600, chunk=WAIT_CHUNK_MAX, as_json=False):
+    last = poll_run(url, token, rid, total_timeout, chunk, quiet=as_json)
+    run = last.get('run') or {}
+    status = run.get('status')
+    if as_json:
+        dump_json(last)
+    elif status not in TERMINAL:
+        print(f'Timed out waiting for {rid} (last status: {status or "?"})', file=sys.stderr)
+    else:
+        summary = run.get('summary') or {}
+        detail = (f'passed={summary.get("passed", 0)} failed={summary.get("failed", 0)} '
+                  f'flaky={summary.get("flaky", 0)} skipped={summary.get("skipped", 0)}') if summary else ''
+        print(f'{rid}: {status}' + (f' ({detail})' if detail else ''))
+        if run.get('release_gate'):
+            print(f'Release gate: {run["release_gate"]}')
+        if run.get('error'):
+            print(f'Error: {run["error"]}')
+        if run.get('note'):
+            print(f'Note:  {run["note"]}')
+    if status not in TERMINAL:
+        return 2
+    return 0 if status in ('passed', 'done') else 1
+
+
+def playwright_body(options):
+    body = {key: getattr(options, key) for key in ('grep', 'grep_invert', 'files', 'projects', 'report', 'tests_ref', 'specs_ref')
+            if getattr(options, key)}
     if options.workers is not None:
         body['workers'] = 'auto' if options.workers == 'auto' else int(options.workers)
+    return body
+
+
+def cmd_run(url, token, options):
+    body = {'target': options.target, 'session': options.sid, **playwright_body(options)}
+    if options.project:
+        body['project'] = options.project
     if options.shard:
         body['shard'] = options.shard
     if options.kind:
@@ -256,12 +328,6 @@ def cmd_run(url, token, options):
     for key in CHECK_SELECTORS:
         if getattr(options, key):
             body[key] = getattr(options, key)
-    if options.report:
-        body['report'] = options.report
-    if options.tests_ref:
-        body['tests_ref'] = options.tests_ref
-    if options.specs_ref:
-        body['specs_ref'] = options.specs_ref
     if options.rerun_failed:
         body['rerun_failed'] = options.rerun_failed
     if options.rerun_not_run:
@@ -284,6 +350,159 @@ def cmd_run(url, token, options):
     if run.get('note'):
         print(f'Note: {run["note"]}')
     return 0
+
+
+def session_commits(session):
+    return {'env': session.get('env_commit'), 'shop': session.get('shop_commit'),
+            'specs': session.get('tests_commit'), 'framework': session.get('framework_commit'),
+            'setup': (session.get('setup') or {}).get('commit')}
+
+
+def valid_commits(commits):
+    return all(isinstance(value, str) and re.fullmatch('[0-9a-f]{40}', value) for value in commits.values())
+
+
+def parallel_sessions(url, token, ids):
+    """Validate all inputs before submitting any work. The server assigns the hosts at create time."""
+    if not 2 <= len(ids) <= 64 or len(set(ids)) != len(ids) or not all(SESSION_ID.fullmatch(sid) for sid in ids):
+        raise RuntimeError('parallel needs 2–64 distinct session ids (ts-...)')
+    _, data = api_request(url, token, 'GET', '/test-sessions')
+    available = {item['id']: item for item in data.get('sessions') or []}
+    sessions, hosts = [], set()
+    for sid in ids:
+        item = available.get(sid) or {}
+        queue = item.get('queue') or {}
+        if (item.get('status') != 'ready' or item.get('poisoned') or item.get('step') == 'reset-db'
+                or item.get('active_run') or queue.get('running') or queue.get('queued')):
+            raise RuntimeError(f'{sid} must be ready, idle and unpoisoned')
+        host = (item.get('host') or '').lower().rstrip('.')
+        if not host or host in hosts:
+            raise RuntimeError(f'{sid}: parallel sessions must be on distinct hosts')
+        hosts.add(host)
+        commits = session_commits(item)
+        if not valid_commits(commits):
+            raise RuntimeError(f'{sid}: missing environment, shop, specs, framework or setup commit')
+        if not item.get('project') or not item.get('db') or (item['db'].startswith('backup:') and not item.get('db_backup')):
+            raise RuntimeError(f'{sid}: missing project or database source')
+        if sessions:
+            first = sessions[0]
+            for key in ('project', 'db', 'db_backup', 'media', 'egress', 'shop_dropped'):
+                if item.get(key) != first.get(key):
+                    raise RuntimeError(f'{sid}: {key} differs from {first["id"]}')
+            if commits != session_commits(first):
+                raise RuntimeError(f'{sid}: session commits differ from {first["id"]}')
+        sessions.append(item)
+    return sessions
+
+
+def verify_shard(run, body, session):
+    """Use the attempt recorded for this run. A session's current report may already belong to a later run."""
+    identity = {'kind': 'run', 'target': 'test', 'test_kind': 'e2e', 'host': session['host'],
+                'project': session['project'], 'env_commit': session['env_commit'], 'shop_commit': session['shop_commit']}
+    for key in ('session', 'client_run_id', 'shard', 'report', 'files', 'projects', 'tests_ref', 'specs_ref',
+                'patch_sha256', 'rerun_failed', 'rerun_not_run', 'deploy_check'):
+        identity[key] = body.get(key)
+    if body.get('grep'):
+        identity['grep'] = f'^(?=.*(?:{body["grep"]}))'
+    else:
+        identity['grep'] = None
+    identity['grep_invert'] = f'(?:{body["grep_invert"]})' if body.get('grep_invert') else None
+    for key, expected in identity.items():
+        if run.get(key) != expected:
+            raise RuntimeError(f'unexpected {key} in shard result')
+    evidence = run.get('shard_evidence')
+    if (not isinstance(evidence, dict) or evidence.get('shard') != body['shard'] or evidence.get('complete') is not True
+            or evidence.get('passed') is not True or run.get('release_gate') not in ('pass', 'fail')
+            or type(evidence.get('results')) is not int or evidence['results'] < 1):
+        raise RuntimeError('missing or incomplete shard evidence')
+    if not ((run.get('executed') is True and evidence.get('not_applicable') is False)
+            or (run.get('executed') is False and evidence.get('not_applicable') is True)):
+        raise RuntimeError('no execution or confirmed inapplicable shard')
+    hashes = evidence.get('case_hashes')
+    if (not re.fullmatch(r'[a-f0-9]{64}', str(evidence.get('selection'))) or not isinstance(hashes, list)
+            or len(hashes) != evidence['results'] or not all(isinstance(item, str) and re.fullmatch(r'[a-f0-9]{32}', item)
+                                                             for item in hashes)):
+        raise RuntimeError('missing or inconsistent shard plan')
+    expected = session_commits(session)
+    if body.get('tests_ref'):
+        expected['framework'] = run.get('tests_commit')
+    if body.get('specs_ref'):
+        expected['specs'] = run.get('specs_commit')
+    if evidence.get('commits') != expected or run.get('specs_commit') != expected['specs'] or not valid_commits(expected):
+        raise RuntimeError('shard revisions do not match the recorded inputs')
+
+
+def cmd_parallel(url, token, options):
+    sessions = parallel_sessions(url, token, options.sessions)
+    common = {'target': 'test', 'report': 'add', **playwright_body(options)}
+    batch = 'ops-' + secrets.token_hex(12)
+
+    def run_part(pair):
+        index, session = pair
+        row = {'session': session['id'], 'shard': f'{index}/{len(sessions)}', 'client_run_id': f'{batch}-{index}'}
+        body = {**common, **row}
+        row['host'] = session['host']
+        try:
+            _, data = api_request(url, token, 'POST', '/runs', body=body)
+            if not isinstance(data.get('run'), dict):
+                raise RuntimeError('invalid run in submission response')
+            rid = data['run'].get('id')
+            if not re.fullmatch('run-[0-9a-f]{12}', rid or '') or data.get('created') is False:
+                raise RuntimeError('expected a new run for this shard')
+            row['id'] = rid
+            if not options.json:
+                print(f'{row["shard"]}  {row["session"]}  {rid}  host={row["host"]}', file=sys.stderr)
+            run = poll_run(url, token, rid, options.timeout, quiet=True).get('run') or {}
+            for key in ('status', 'summary', 'error', 'note', 'executed', 'release_gate', 'shard_evidence'):
+                if key in run:
+                    row[key] = run[key]
+            if run.get('status') not in TERMINAL:
+                row['timeout'] = True
+                raise RuntimeError(f'timed out waiting for {rid}')
+            if run.get('id') != rid:
+                raise RuntimeError('unexpected run id in shard result')
+            if run['status'] == 'passed':
+                verify_shard(run, body, session)
+        except (RuntimeError, OSError, http.client.HTTPException, ValueError) as err:
+            row['error'] = str(err) or type(err).__name__
+        return row
+
+    with ThreadPoolExecutor(max_workers=len(sessions)) as pool:
+        rows = list(pool.map(run_part, enumerate(sessions, 1)))
+    result = {'shards': rows, 'all_passed': False, 'release_gate': None}
+    if all(row.get('status') == 'passed' and not row.get('error') for row in rows):
+        if len({row['id'] for row in rows}) != len(rows):
+            result['error'] = 'duplicate run ids across shards'
+        elif not all(row['shard_evidence']['commits'] == rows[0]['shard_evidence']['commits'] for row in rows):
+            result['error'] = 'resolved revisions differ across shards'
+        elif len({row['shard_evidence']['selection'] for row in rows}) != 1:
+            result['error'] = 'selected tests differ across shards'
+        elif len({case for row in rows for case in row['shard_evidence']['case_hashes']}) != sum(
+                row['shard_evidence']['results'] for row in rows):
+            result['error'] = 'overlapping cases across shards'
+        elif not any(row.get('executed') is True for row in rows):
+            result['error'] = 'no shard executed any tests'
+        else:
+            result['all_passed'] = True
+    for row in rows:
+        if isinstance(row.get('shard_evidence'), dict):
+            row['shard_evidence'].pop('case_hashes', None)
+    if options.json:
+        dump_json(result)
+    else:
+        for row in rows:
+            print(f'{row["shard"]}  {row["session"]}  {row.get("id", "-")}  {row.get("status", "-")}  '
+                  f'session gate={row.get("release_gate", "-")}')
+            for key in ('error', 'note'):
+                if row.get(key):
+                    print(f'  {row[key]}')
+        if result.get('error'):
+            print(result['error'], file=sys.stderr)
+        print('All shards passed.' if result['all_passed'] else 'Shard verification failed.')
+        print('Each session has a separate report. No combined release gate was evaluated.')
+    if any(row.get('timeout') for row in rows):
+        return 2
+    return 0 if result['all_passed'] else 1
 
 
 def cmd_report(url, token, options):
@@ -395,6 +614,17 @@ def cmd_resume(url, token, options):
     return 0
 
 
+def add_playwright_options(parser):
+    parser.add_argument('--grep', help='Playwright grep pattern')
+    parser.add_argument('--grep-invert', help='Playwright grep-invert pattern')
+    parser.add_argument('--files', action='extend', nargs='+', help='Spec file paths')
+    parser.add_argument('--projects', nargs='+', help='Playwright project names')
+    parser.add_argument('--workers', choices=('1', '2', '3', '4', '5', '6', '7', '8', 'auto'))
+    parser.add_argument('--report', choices=('add', 'new'), help='Append by default. new replaces each session report.')
+    parser.add_argument('--tests-ref', help='Test framework ref')
+    parser.add_argument('--specs-ref', help='Environment repo ref for project specs (tests/playwright, config/playwright)')
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog='ops-cli', description='Thin CLI for the Server OPS test-environment API.')
     p.add_argument('--url', help='OPS base URL (default: $OPS_URL or ~/.config/setup-server/ops.env)')
@@ -407,6 +637,21 @@ def build_parser():
     s.add_argument('--project', help='Filter by project name')
     s.set_defaults(func=cmd_sessions)
 
+    create = sub.add_parser('create', help='Create a test session on an automatically selected host')
+    create.add_argument('project')
+    create.add_argument('--db', help='dataset:NAME or backup:ENV (default: project setting)')
+    create.add_argument('--env-ref', help='Environment branch, tag or commit')
+    create.add_argument('--shop-ref', help='Shop branch, tag or commit')
+    create.add_argument('--ttl-minutes', type=int, help='Session lifetime in minutes')
+    create.add_argument('--client-run-id', help='Idempotency key (default: generate a fresh key)')
+    create.add_argument('--wait-for-memory', action='store_true', help='Queue the session if RAM is full')
+    destroy = sub.add_parser('destroy', help='Destroy a session, cancelling its pending and active runs')
+    destroy.add_argument('sid', help='Session id (ts-...)')
+    for change in (create, destroy):
+        change.add_argument('--wait', action='store_true', help='Wait for the session operation to finish')
+        change.add_argument('--timeout', type=int, default=3600, help='Wait timeout in seconds (with --wait)')
+        change.set_defaults(func=cmd_session_change)
+
     st = sub.add_parser('status', help='Show one test session and its runs')
     st.add_argument('sid', help='Session id (ts-...)')
     st.set_defaults(func=cmd_status)
@@ -415,18 +660,11 @@ def build_parser():
     r.add_argument('sid', help='Session id (ts-...)')
     r.add_argument('--project', help='Project name (optional; inferred from session)')
     r.add_argument('--target', default='test', choices=('test', 'stage', 'live'))
-    r.add_argument('--grep', help='Playwright grep pattern')
-    r.add_argument('--grep-invert', help='Playwright grep-invert pattern')
-    r.add_argument('--files', action='extend', nargs='+', help='Spec file paths')
-    r.add_argument('--projects', nargs='+', help='Playwright project names')
-    r.add_argument('--workers', help='1-8 or auto')
+    add_playwright_options(r)
     r.add_argument('--shard', help='Playwright shard i/N (e.g. 1/4)')
     r.add_argument('--kind', help='e2e or a check kind')
     for key in CHECK_SELECTORS:
         r.add_argument('--' + key, help='check-kind selector, validated by the session')
-    r.add_argument('--report', choices=('add', 'new'))
-    r.add_argument('--tests-ref', help='Test framework ref')
-    r.add_argument('--specs-ref', help='Environment repo ref for project specs (tests/playwright, config/playwright)')
     r.add_argument('--rerun-failed', help='Run id to rerun failed tests from')
     r.add_argument('--rerun-not-run', help='Run id to run not-run tests from')
     r.add_argument('--deploy-check', action='store_true')
@@ -435,6 +673,14 @@ def build_parser():
     r.add_argument('--wait', action='store_true', help='Long-poll until the run finishes')
     r.add_argument('--timeout', type=int, default=3600, help='Total wait timeout in seconds (with --wait)')
     r.set_defaults(func=cmd_run)
+
+    parallel = sub.add_parser('parallel', help='Run one Playwright shard per session and wait for every result',
+                              description='Verify Playwright shards across 2–64 idle sessions of one project. '
+                                          'Each session keeps its own release gate.')
+    parallel.add_argument('sessions', nargs='+', metavar='SID', help='Ready session ids in shard order')
+    add_playwright_options(parallel)
+    parallel.add_argument('--timeout', type=int, default=3600, help='Wait timeout per shard in seconds')
+    parallel.set_defaults(func=cmd_parallel)
 
     save = sub.add_parser('report', help='Save the closed session report as DIR/report.json')
     save.add_argument('sid')

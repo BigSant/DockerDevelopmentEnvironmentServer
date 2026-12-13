@@ -22,7 +22,7 @@ sends an API token (Authorization: Bearer ops_…; made on the Users page, shown
 accounts.json) or Basic auth of a user; the token's groups decide what it reads, as a user's do. No cookie counts
 there; nothing is changed through it but the test environments (sessions, runs, snapshots through bin/test-session,
 "Test environments: manage") and the server's own actions an agent needs for them (admin_request: setup to a tag or a ref,
-Server OPS itself, a project's test target and deploy branch; "Update" / "Projects: manage", each --check first, then the
+Server OPS itself, a project's deploy branch; "Update" / "Projects: manage", each --check first, then the
 pages' job); any other method elsewhere: 405. Every request is a line of
 $STATE_DIRECTORY/api-access.log (never the token). /api/v1/deploys journals the deploys it has seen in
 $STATE_DIRECTORY/deploy-journal.json, so a poller's cursor gives only what is new or changed since, across restarts.
@@ -124,16 +124,6 @@ TARGET = re.compile(r'(?:(?!local=|test=)[a-z][a-z0-9]{1,15}=)?(?:' + TARGET_PLA
 TARGET_HINT = 'local, local:/PATH or ssh://USER@SERVER/PATH; files: in front for files only'
 # The target types a form offers: a Docker stack (the project's containers run there) or files only (only the code goes there).
 TARGET_MODES = (('docker', 'Docker stack'), ('files', 'Files only'))
-# Where a project's test sessions run (bin/add-project --target test=…): this host, or a Docker host over SSH.
-TEST_TARGET = re.compile(r'local|ssh://(?:[a-z_][a-z0-9_.-]{0,31}@)?[A-Za-z0-9.-]+/[A-Za-z0-9._/-]+')
-TEST_TARGET_HINT = 'local (this host) or ssh://USER@HOST/PATH (a Docker 28.2+ host with rsync, make, python3, git)'
-
-
-def test_target_place(form, key, required=False):
-    text = value(form, key, label='test (where test sessions run)', required=required, limit=200)
-    if text and (not TEST_TARGET.fullmatch(text) or '..' in text.split('/')):
-        raise Invalid(f'Invalid test target: {text[:80]} ({TEST_TARGET_HINT}).')
-    return text
 REF = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,99}')
 RUNNER_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
 KEY_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._@-]{0,63}')
@@ -865,14 +855,18 @@ def plan_add_project(form, status):
         targets.append(line)
     if len(targets) > 10:
         raise Invalid('At most ten targets.')
-    test = test_target_place(form, 'target_test')
-    if test:
-        targets.append(f'test={test}')
+    if 'target_test' in form:
+        raise Invalid('Test hosts are set for all projects in Test settings.')
+    tests_only = flag(form, 'tests_only')
+    if tests_only and targets:
+        raise Invalid('Leave deployment targets empty for a tests-only project.')
     scopes = [target_scope(target) for target in targets]
     for scope in scopes:
         if scopes.count(scope) > 1:
             raise Invalid(f'Two targets for {scope or "every environment"}: give one.')
     arguments = (['--shared-key'] if flag(form, 'shared_key') else []) + (['--monorepo'] if monorepo else [])
+    if tests_only:
+        arguments.append('--tests-only')
     arguments += [part for target in targets for part in ('--target', target)]
     arguments += ([name] if name else []) + [env_repo] + ([code_repo] if code_repo else [])
     plan = Plan('add-project', 'Add a project', *command('add-project', arguments), timeout=1800)
@@ -905,8 +899,6 @@ def plan_project_target(form, status):
     name, entry = project_entry(form, status)
     if any((state or {}).get('development') for state in (entry.get('environments') or {}).values()):
         raise Invalid(f'{name} is a development checkout: it has no deploy target.')
-    if form.get('environment', '').strip() == 'test':
-        return plan_test_target(form, name, entry)
     environment = value(form, 'environment', ENVIRONMENT, 'Environment', required=True, limit=16)
     operation = form.get('operation', 'set')
     if operation == 'remove':
@@ -931,34 +923,6 @@ def plan_project_target(form, status):
         plan = Plan('project-target', title, *command('add-project', arguments), timeout=1800,
                     danger='The next prod deploy goes to the new target; the old one keeps running until it is stopped.'
                     if environment == 'prod' and known else None)
-    else:
-        raise Invalid('Unknown operation: set or remove.')
-    plan.back = (f'/project/{quote(name)}#settings', 'projects')
-    plan.project = name  # its job is the project's (GET /api/v1/projects/NAME/targets/{job})
-    return plan
-
-
-def plan_test_target(form, name, entry):
-    """Where the project's test sessions run (target.test.env): set it (bin/add-project --target test=…, a rerun with its
-    repositories) or remove it (--remove-target test; then TEST_TARGET_DEFAULT applies)."""
-    operation = form.get('operation', 'set')
-    if operation == 'remove':
-        if not entry.get('test_target'):
-            raise Invalid(f'{name} has no test target to remove.')
-        plan = Plan('project-target', f'Remove the test target of {name}',
-                    *command('add-project', ['--remove-target', 'test', '--name', name]),
-                    danger='Its next test session runs where TEST_TARGET_DEFAULT says (this host, or none).')
-    elif operation == 'set':
-        place = test_target_place(form, 'target', required=True)
-        repository = status_url(entry, 'repository', 'The environment repo')
-        if not repository:
-            raise Invalid(f'The status names no environment repo of {name}: run bin/add-project by hand.')
-        code = '' if entry.get('monorepo') else status_url(entry, 'code_repository', 'The code repo')
-        arguments = (['--monorepo'] if entry.get('monorepo') else []) + ['--target', f'test={place}', name, repository]
-        arguments += [code] if code else []
-        plan = Plan('project-target', f'Set the test target of {name}: {place}', *command('add-project', arguments),
-                    timeout=1800, danger='A session that runs now stays where it is; the next one runs there.'
-                    if entry.get('test_target') else None)
     else:
         raise Invalid('Unknown operation: set or remove.')
     plan.back = (f'/project/{quote(name)}#settings', 'projects')
@@ -1594,8 +1558,8 @@ TESTENV_SELECTOR = re.compile(r'[A-Za-z0-9][A-Za-z0-9._#:@/^~-]{0,199}')
 TESTENV_PLAYWRIGHT_PROJECT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,39}')
 
 
-def testenv_project_back(project):
-    return f'/testenv/project/{quote(project)}'
+def testenv_project_back(project, session=None):
+    return f'/testenv/project/{quote(project)}' + (f'?session={quote(session)}' if session else '')
 
 
 def env_project_tokens():
@@ -1633,6 +1597,8 @@ def match_env_token(secret):
 
 
 def plan_testenv_create(form, status):
+    if 'host' in form or 'target' in form:
+        raise Invalid('The server selects a test host automatically.')
     project = value(form, 'project', NAME, 'Project', required=True)
     database = value(form, 'db', TESTENV_DB, 'Database')
     dataset = value(form, 'dataset', TESTENV_DATASET, 'Data set')
@@ -1740,7 +1706,8 @@ def plan_testenv_run(form, status):
     where = f'session {body["session"]}' if target == 'test' else target
     what = ('Run the tests that did not run of ' + body['rerun_not_run'] if body.get('rerun_not_run') else
             'Rerun the failed tests of ' + body['rerun_failed'] if body.get('rerun_failed') else f'Run the suite of {project}')
-    return TestenvPlan('testenv-run', f'{what} on {where}', 'POST', '/runs', {}, body, testenv_project_back(project), danger)
+    return TestenvPlan('testenv-run', f'{what} on {where}', 'POST', '/runs', {}, body,
+                       testenv_project_back(project, body.get('session')), danger)
 
 
 TESTENV_PAGE_PATH = re.compile(r'/(?![/\\])[A-Za-z0-9._~%/?&=+,;:@!$*()-]{0,999}')  # bin/test-session's PAGE_PATH
@@ -1757,7 +1724,7 @@ def plan_testenv_snapshot(form, status):
         session = value(form, 'session', re.compile(TESTENV_SESSION), 'Session', required=True)
         return TestenvPlan('testenv-snapshot', f'A snapshot of {path} in session {session}', 'POST',
                            '/test-sessions/{session}/snapshot', {'{session}': session}, {'path': path},
-                           testenv_project_back(project))
+                           testenv_project_back(project, session))
     if target not in ('stage', 'live'):
         raise Invalid('Target: test (the session), stage or live.')
     return TestenvPlan('testenv-snapshot', f'A snapshot of {path} on {target} of {project}', 'POST', '/snapshots', {},
@@ -1778,14 +1745,14 @@ def plan_testenv_extend(form, status):
     minutes = value(form, 'minutes', re.compile(r'[0-9]{1,3}'), 'Minutes') or '120'
     return TestenvPlan('testenv-extend', f'Extend the session {session} by {minutes} min', 'POST',
                        '/test-sessions/{session}/extend', {'{session}': session}, {'minutes': int(minutes)},
-                       testenv_project_back(project))
+                       testenv_project_back(project, session))
 
 
 def plan_testenv_reset_db(form, status):
     session = value(form, 'session', re.compile(TESTENV_SESSION), 'Session', required=True)
     project = value(form, 'project', NAME, 'Project', required=True)
     return TestenvPlan('testenv-reset-db', f'Reset the database of the session {session}', 'POST',
-                       '/test-sessions/{session}/reset-db', {'{session}': session}, {}, testenv_project_back(project),
+                       '/test-sessions/{session}/reset-db', {'{session}': session}, {}, testenv_project_back(project, session),
                        'The database is loaded again from what the session was created with and the after-import steps run '
                        'again (minutes); no run may be running, queued runs start after it (clearing any poisoned queue pause). '
                        'If it fails the session ends.')
@@ -1795,7 +1762,7 @@ def plan_testenv_resume(form, status):
     session = value(form, 'session', re.compile(TESTENV_SESSION), 'Session', required=True)
     project = value(form, 'project', NAME, 'Project', required=True)
     return TestenvPlan('testenv-resume', f'Resume the paused queue of session {session}', 'POST',
-                       '/test-sessions/{session}/resume', {'{session}': session}, {}, testenv_project_back(project),
+                       '/test-sessions/{session}/resume', {'{session}': session}, {}, testenv_project_back(project, session),
                        'Clears the poisoned state without resetting the database and resumes dispatching queued runs.')
 
 
@@ -1803,7 +1770,7 @@ def plan_testenv_destroy(form, status):
     session = value(form, 'session', re.compile(TESTENV_SESSION), 'Session', required=True)
     project = value(form, 'project', NAME, 'Project', required=True)
     return TestenvPlan('testenv-destroy', f'Destroy the session {session}', 'DELETE', '/test-sessions/{session}',
-                       {'{session}': session}, {}, testenv_project_back(project),
+                       {'{session}': session}, {}, testenv_project_back(project, session),
                        'Its run is cancelled; its containers, database and copies are removed.')
 
 
@@ -1831,9 +1798,15 @@ def plan_testenv_settings(form, status):
         if not re.fullmatch(r'TEST_[A-Z0-9_]{1,80}', name):
             raise Invalid(f'Not a setting: {name[:80]}')
         given = given.strip()
-        if len(given) > 500 or '\n' in given:
+        original = form.get(f'original:{name}', '').strip()
+        if name == 'TEST_HOSTS':
+            given = ' '.join(given.split())
+            original = ' '.join(original.split())
+            if len(given) > 16384:
+                raise Invalid('TEST_HOSTS accepts up to 16384 characters.')
+        elif len(given) > 500 or '\n' in given:
             raise Invalid(f'{name}: one line of text.')
-        if given != form.get(f'original:{name}', '').strip():
+        if given != original:
             changes[name] = given
     if not changes:
         raise Invalid('Nothing changed: edit a value first.')
@@ -4310,7 +4283,7 @@ class Page:
                  '<b>code repo</b> into app/public/. A <b>monorepo</b> holds both (app/ and app/public/).</li>'
                  '<li>Bitbucket: the account\'s key reads the repos (add it to each, read-only). GitHub: each repo gets a deploy key of '
                  'its own; the preview shows it when GitHub does not accept it yet.</li>'
-                 f'<li>Name where it deploys: <b>a target</b> for every environment, or one per environment ({e(TARGET_HINT)}). '
+                 f'<li>Choose <b>Tests only</b> or set a deploy target for all environments or one per environment ({e(TARGET_HINT)}). '
                  'A remote server must be prepared first: <a href="/instructions">Instructions</a>.</li>'
                  '<li>Its type: <b>Docker stack</b> – the project\'s containers run there; <b>Files only</b> – a server without '
                  'Docker: a deploy copies only the code, straight into PATH, the shop\'s code root (the directory its web server '
@@ -4323,19 +4296,20 @@ class Page:
                   'app/ and app/public/ (--monorepo; no code repo, a target per environment, not local)</label>'
                   '<label class="check"><input type="checkbox" name="shared_key" value="yes"> GitHub: the account key instead of a '
                   'deploy key per repo (--shared-key)</label>'
-                  '<p class="block-label">Targets</p>' +
+                  '<p class="block-label">Deploy targets</p>'
+                  '<label class="check"><input type="checkbox" name="tests_only" value="yes"> Tests only — register the '
+                  'repositories without a deploy target (--tests-only). Leave the targets below empty.</label>' +
                   typed('target_all', 'mode_all', 'Every environment', 'local, local:/PATH or ssh://USER@HOST/PATH', given['all'],
                         modes['all']) +
                   typed('target_prod', 'mode_prod', 'prod (its own)', 'e.g. ssh://deploy@shop.example/home/deploy/prod', given['prod'],
                         modes['prod']) +
                   typed('target_stage', 'mode_stage', 'stage (its own)', 'e.g. local:/home/shop/stage', given['stage'], modes['stage']) +
-                  text('target_test', 'test (where test sessions run; optional)', 'local or ssh://tests@test-host/srv/tests') +
                   '<label><span>Other environments (ENV=target, one per line)</span><textarea name="targets" autocomplete="off" '
                   f'spellcheck="false" placeholder="demo=local:/home/shop/demo">{e(given["more"])}</textarea></label>')
         body = steps + '<div class="deck">' + self.form(
             'add-project', 'Add a project', fields,
-            note='A new project needs a target: local – this server, the build root; local:/PATH – this server, another '
-                 'directory; ssh://USER@HOST/PATH – another server. Files only: no Docker there, PATH is the shop\'s code root '
+            note='Deploy targets use local for the build root on this server, local:/PATH for another '
+                 'directory and ssh://USER@HOST/PATH for another server. Files only: no Docker there, PATH is the shop\'s code root '
                  '(the code goes straight into it), it must exist or be creatable and writable for USER, and rsync installed '
                  '(files:ssh://… or files:local:/PATH in the other lines). An '
                  'environment\'s own target wins over the shared one. For an existing project the fields left empty keep its targets.',
@@ -4375,9 +4349,7 @@ class Page:
             body += ('<div class="scroll"><table class="board"><thead><tr><th scope="col">Environment</th><th scope="col">Target</th>'
                      '<th scope="col">Target file</th></tr></thead><tbody>' + ''.join(rows) + '</tbody></table></div>')
         else:
-            body += ('<div class="empty">No deploy environment and no deploy target yet' +
-                     (' – a project for test sessions only' if entry.get('test_target') else '') +
-                     '. Add a stage or prod target below to deploy it from this host.</div>')
+            body += ('<div class="empty">No deploy target yet. Add a stage or prod target below to deploy from this host.</div>')
         hidden = f'<input type="hidden" name="project" value="{e(name)}"><input type="hidden" name="operation" value="set">'
         target_field = self.target_field('target', 'mode', 'Target', 'local:/PATH or ssh://USER@HOST/PATH')
         rerun = f'bin/add-project {"--monorepo " if entry.get("monorepo") else ""}--target ENV=TARGET {name} ENV_REPO_URL' + \
@@ -4400,12 +4372,7 @@ class Page:
                            note='Not local or test. Besides stage and prod an environment deploys once the project lists it in '
                                 'STAGE_ENVIRONMENTS (env/common.env) and has env/ENV.env. Files only: a server without Docker.' + monorepo,
                            command=rerun)
-        # Where its test sessions run: target.test.env (never a deploy).
-        test = entry.get('test_target')
-        shown = ('<span class="muted">not set: TEST_TARGET_DEFAULT (this host unless set to none)</span>' if not test else
-                 'this host' if test.get('mode') == 'local' else f'<code>ssh://{e(test.get("ssh"))}{e(test.get("path"))}</code>')
-        rows = [('Test target', shown + ' <span class="muted">· where its test sessions run '
-                                        f'(<a href="/testenv/project/{e(name)}">Tests</a>)</span>')]
+        rows = []
         if isinstance(self.origin, dict) and not self.origin.get('error'):
             rows.append(('Origin tip', f'origin/{e(self.origin.get("branch") or "?")} '
                                        f'<code>{e(str(self.origin.get("commit") or "?")[:12])}</code> <span class="muted">fetched '
@@ -4415,21 +4382,8 @@ class Page:
         if isinstance(self.egress, dict):
             rows.append(('Test outbound hosts', f'<span class="bad">{e(self.egress["error"])}</span>' if self.egress.get('error')
                          else self.testenv_egress(self.egress.get('entries'), self.egress)))
-        body += facts(rows)
-        test_hidden = (f'<input type="hidden" name="project" value="{e(name)}"><input type="hidden" name="environment" value="test">')
-        forms += self.form('project-target', 'Set the test target',
-                           test_hidden + '<input type="hidden" name="operation" value="set">' +
-                           self.text_field('target', 'test (where test sessions run)', 'local or ssh://tests@test-host/srv/tests',
-                                           'local' if test and test.get('mode') == 'local' else
-                                           f'ssh://{test.get("ssh")}{test.get("path")}' if test else ''),
-                           note=f'{e(TEST_TARGET_HINT)}. A remote one is checked (login with the account\'s key, Docker, the '
-                                'tools, the directory) before it is written; it is never a deploy.',
-                           command=f'bin/add-project --target test=… {name} ENV_REPO_URL')
-        if test:
-            forms += self.form('project-target', 'Remove the test target',
-                               test_hidden + '<input type="hidden" name="operation" value="remove">',
-                               note='Deletes target.test.env: the next session runs where TEST_TARGET_DEFAULT says.',
-                               command=f'bin/add-project --remove-target test --name {name}', danger=True)
+        if rows:
+            body += facts(rows)
         if removable:
             forms += self.form('project-target', 'Remove an environment\'s own target',
                                f'<input type="hidden" name="project" value="{e(name)}"><input type="hidden" name="operation" value="remove">'
@@ -4459,6 +4413,8 @@ class Page:
                       ('Code repo', e(entry.get('code_repository') or '—')),
                       ('Build directory', f'{e(data.get("root", ""))}/projects/{e(name)}/{e(entry.get("layout") or "")}'),
                       ('PROJECT_NAME', e(entry.get('project_name')))])
+        if self.can('testenv', 'view'):
+            body += f'<p><a class="btn" href="{e(testenv_project_back(name))}">Test sessions and runs</a></p>'
         for environment, state in entry.get('environments', {}).items():
             body += f'<h2 id="env-{e(environment)}"><span class="sign {e(environment)}">{e(environment)}</span> environment</h2>'
             # A files-only target: no Docker there (no containers, secret store or context); its database is dumped there
@@ -6272,25 +6228,31 @@ class Page:
             body += '<p><a class="btn" href="/testenv/settings">Test settings</a></p>'
         if error:
             body += f'<div class="callout bad"><p>{e(error)}</p></div>'
-        latest = {}
+        by_project = {}
         for session in sessions:
             if isinstance(session, dict) and session.get('project'):
-                latest.setdefault(session['project'], session)
+                by_project.setdefault(session['project'], []).append(session)
         grouped = {}
         for run in runs:
             if isinstance(run, dict) and run.get('project'):
                 grouped.setdefault(run['project'], []).append(run)
-        names = sorted({*projects, *latest, *grouped})
+        names = sorted({*projects, *by_project, *grouped})
         if not names:
             body += '<div class="empty">No project yet.</div>'
         for name in names:
             if not NAME.fullmatch(name):
                 continue
-            session = latest.get(name)
-            state = badge(session.get('status'), self.testenv_kind(session.get('status'))) if session else badge('no session', 'muted')
+            listed = by_project.get(name, [])
+            live = [item for item in listed if self.testenv_live(item)]
+            if len(live) > 1:
+                state = f'<span class="muted">{len(live)} live sessions</span>'
+                details = self.testenv_sessions_table(live)
+            else:
+                status = (live or listed)[0].get('status') if listed else None
+                state = badge(status, self.testenv_kind(status)) if status else badge('no session', 'muted')
+                details = self.testenv_session_facts(live[0]) if live else ''
             body += (f'<h2 id="p-{e(name)}"><a href="{e(testenv_project_back(name))}">{e(name)}</a> {state}</h2>' +
-                     (self.testenv_session_facts(session) if self.testenv_live(session) else '') +
-                     self.testenv_runs_table(grouped.get(name, [])[:5]) +
+                     details + self.testenv_runs_table(grouped.get(name, [])[:5]) +
                      f'<p><a class="btn" href="{e(testenv_project_back(name))}">All runs and actions →</a></p>')
         return self.layout('Test environments', body, section='testenv')
 
@@ -6314,40 +6276,34 @@ class Page:
                 f'stopped on an isolation sentinel check{reason}. Queued runs will not burn until the database is reset '
                 f'or the queue is resumed.</p>' + (f'<div class="controls">{actions}</div>' if actions else '') + '</div>')
 
-    def testenv_project(self, name, session, runs, more, page_number, error):
+    def testenv_project(self, name, session, runs, more, page_number, error, filtered=False):
         body = f'<p><a href="/testenv">← Test environments</a> · <a href="/project/{e(name)}">project {e(name)}</a></p>'
         if error:
             body += f'<div class="callout bad"><p>{e(error)}</p></div>'
-        body += self.testenv_poisoned_banner(session)
         body += self.testenv_origin(name, testenv_project_back(name))
         body += self.testenv_media(name)
-        body += '<h2>Session</h2>' + self.testenv_session_facts(session)
         listed = self.sessions or []
         if len(listed) > 1 or (listed and not self.testenv_live(session)):
-            body += '<h3>Sessions</h3>' + self.testenv_sessions_table(listed)
+            body += '<h2>Sessions</h2>' + self.testenv_sessions_table(listed, session)
+        body += '<h2 id="session">Session</h2>' + self.testenv_poisoned_banner(session) + self.testenv_session_facts(session)
         if isinstance(self.egress, dict):
             found = self.egress
             body += facts([('Outbound (next session)', f'<span class="bad">{e(found["error"])}</span>' if found.get('error') else
                             self.testenv_egress(found.get('entries'), found))])
-        if self.can('testenv', 'manage'):
-            body += (f'<p><a class="btn" href="/testenv/project/{e(name)}/check">Check the test server</a> <span class="muted">'
-                     'where this project\'s sessions run (its test target): reachable, Docker 28.2+, tools, disk, memory</span></p>')
         live = self.testenv_live(session)
-        forms = ''
         hidden = f'<input type="hidden" name="project" value="{e(name)}">'
-        if not live:
-            forms += self.form('testenv-create', 'Create a session',
-                               hidden + self.text_field('db', 'Database (optional)',
-                                                        'backup:stage, backup:prod or dataset:dev; empty = the project\'s TEST_DB_DEFAULT') +
-                               self.text_field('env_ref', 'Environment ref (optional)', 'the deploy branch') +
-                               self.text_field('shop_ref', 'Shop ref (optional)', 'the code repository\'s current branch') +
-                               self.text_field('ttl', 'TTL in minutes (optional)', '120') +
-                               '<label class="check"><input type="checkbox" name="wait_for_memory" value="yes"> wait for '
-                               'memory if full (queue as pending_memory instead of 409)</label>',
-                               note='The host side is always a trusted commit; an untrusted environment ref gives only its '
-                                    'specs. The first build of a project takes minutes.',
-                               command='POST /api/v1/test-sessions')
-        else:
+        forms = self.form('testenv-create', 'Create another session' if live else 'Create a session',
+                          hidden + self.text_field('db', 'Database (optional)',
+                                                   'backup:stage, backup:prod or dataset:dev; empty = the project\'s TEST_DB_DEFAULT') +
+                          self.text_field('env_ref', 'Environment ref (optional)', 'the deploy branch') +
+                          self.text_field('shop_ref', 'Shop ref (optional)', 'the code repository\'s current branch') +
+                          self.text_field('ttl', 'TTL in minutes (optional)', '120') +
+                          '<label class="check"><input type="checkbox" name="wait_for_memory" value="yes"> wait for '
+                          'memory if full (queue as pending_memory instead of 409)</label>',
+                          note='Server OPS selects an available host automatically. Parallel sessions for this project '
+                               'run on different hosts. An untrusted environment ref supplies only the specs.',
+                          command='POST /api/v1/test-sessions')
+        if live:
             sid = f'<input type="hidden" name="session" value="{e(session.get("id"))}">'
             forms += self.form('testenv-extend', 'Extend the session', hidden + sid +
                                self.text_field('minutes', 'Minutes', '120'),
@@ -6424,12 +6380,18 @@ class Page:
                            command='POST /api/v1/test-sessions/{session}/snapshot · POST /api/v1/snapshots')
         if forms:
             body += '<div class="deck">' + forms + '</div>'
-        body += '<h2>Runs</h2>' + self.testenv_runs_table(runs)
+        if filtered:
+            body += (f'<h2>Runs in {e(session["id"])}</h2>'
+                     f'<p><a href="{e(testenv_project_back(name))}">All project runs</a></p>')
+        else:
+            body += '<h2>Runs</h2>'
+        body += self.testenv_runs_table(runs)
         pager = []
+        selected = f'&amp;session={e(session["id"])}' if filtered else ''
         if page_number > 0:
-            pager.append(f'<a class="btn" href="?page={page_number - 1}">← Newer</a>')
+            pager.append(f'<a class="btn" href="?page={page_number - 1}{selected}">← Newer</a>')
         if more:
-            pager.append(f'<a class="btn" href="?page={page_number + 1}">Older →</a>')
+            pager.append(f'<a class="btn" href="?page={page_number + 1}{selected}">Older →</a>')
         if pager:
             body += '<p>' + ' '.join(pager) + f' <span class="muted">page {page_number + 1}</span></p>'
         return self.layout(f'Tests: {name}', body, refresh=10 if session and session.get('status') in
@@ -6718,24 +6680,27 @@ class Page:
         return ('<div class="continue">' + ''.join(buttons) + '<p class="note">A new run in the same session, '
                 'added to its unified report: the spec files and exact ids of those tests (previewed first).</p></div>')
 
-    def testenv_check(self, name, data, error):
-        body = f'<p><a href="{e(testenv_project_back(name))}">← Tests: {e(name)}</a></p>'
-        if error or not isinstance(data, dict):
-            return self.layout(f'Test server of {name}', body + f'<div class="callout bad"><p>{e(error or "no answer")}</p></div>',
+    def testenv_check(self, data, error):
+        body = '<p><a href="/testenv/settings">← Test settings</a></p>'
+        if error or not isinstance(data, dict) or not isinstance(data.get('hosts'), list):
+            return self.layout('Test hosts', body + f'<div class="callout bad"><p>{e(error or "No pool information returned.")}</p></div>',
                                section='testenv')
-        where = 'this host' if data.get('host') == 'local' else f'ssh://{data.get("ssh") or ""}{data.get("path") or ""}'
-        body += facts([('Test target', e(where))])
-        rows = ''.join(f'<tr class="is-{"ok" if item.get("ok") else "bad"}"><td data-label="Check">{e(item.get("name"))}</td>'
-                       f'<td data-label="State">{badge("ok" if item.get("ok") else "failed", "ok" if item.get("ok") else "bad")}</td>'
-                       f'<td data-label="Detail">{e(item.get("detail") or "")}</td></tr>'
-                       for item in data.get('checks') or [] if isinstance(item, dict))
-        body += ('<div class="scroll"><table class="board"><thead><tr><th scope="col">Check</th><th scope="col">State</th>'
-                 '<th scope="col">Detail</th></tr></thead><tbody>' + rows + '</tbody></table></div>')
-        body += ('<p class="note">A remote test server needs: Docker Engine 28.2+ with the login user in the docker group, '
-                 'rsync, make, python3 and git, the directory writable, and the key of this server\'s account in its '
-                 'authorized_keys (bin/add-project --target test=ssh://… checks and records it). Sessions are refused there '
-                 'while it is also a deploy target, unless TEST_SHARED_HOSTS names it (Test settings).</p>')
-        return self.layout(f'Test server of {name}', body, section='testenv')
+        if not data['hosts']:
+            body += '<div class="empty">No test hosts enabled. Edit TEST_HOSTS in Test settings to enable sessions.</div>'
+        for host in data['hosts']:
+            if not isinstance(host, dict):
+                continue
+            body += f'<h2>{e(host.get("host") or "?")}</h2>'
+            rows = ''.join(f'<tr class="is-{"ok" if item.get("ok") else "bad"}"><td data-label="Check">{e(item.get("name"))}</td>'
+                           f'<td data-label="State">{badge("ok" if item.get("ok") else "failed", "ok" if item.get("ok") else "bad")}</td>'
+                           f'<td data-label="Detail">{e(item.get("detail") or "")}</td></tr>'
+                           for item in host.get('checks') or [] if isinstance(item, dict))
+            body += ('<div class="scroll"><table class="board"><thead><tr><th scope="col">Check</th><th scope="col">State</th>'
+                     '<th scope="col">Detail</th></tr></thead><tbody>' + rows + '</tbody></table></div>')
+        body += ('<p class="note">Remote hosts need Docker Engine 28.2+, rsync, make, python3 and git. The SSH account needs '
+                 'Docker access and a writable directory. Only list a deploy host in TEST_SHARED_HOSTS if you accept '
+                 'running test code there.</p>')
+        return self.layout('Test hosts', body, section='testenv')
 
     def testenv_test_pager(self, identifier, run):
         """The heading of a run's tests: counts per status (each a filter), which ones are shown, and paging."""
@@ -6927,15 +6892,21 @@ class Page:
             body += '<div class="empty">No log to read yet.</div>'
         return self.layout(f'Session {identifier}: shop logs', body, section='testenv')
 
-    def testenv_sessions_table(self, sessions):
-        """A project's sessions, newest first: the live one and the ended ones still readable (24 h), each to its page."""
+    def testenv_sessions_table(self, sessions, selected=None):
+        """Link each session to its details and let the user choose which live session the forms act on."""
         rows = []
         for item in sessions:
             if not isinstance(item, dict) or not re.fullmatch(TESTENV_SESSION, str(item.get('id') or '')):
                 continue
             kind = self.testenv_kind(item.get('status'))
+            choice = ''
+            if self.testenv_live(item) and NAME.fullmatch(str(item.get('project') or '')):
+                url = testenv_project_back(item['project'], item['id'])
+                choice = (' <span class="muted">selected</span>' if item is selected else
+                          f' <a class="btn" href="{e(url)}#session" aria-label="Select {e(item["id"])}">Select</a>')
             rows.append(f'<tr class="is-{kind}"><td data-label="Session"><a href="/testenv/sessions/{e(item["id"])}">'
-                        f'{e(item["id"])}</a></td>'
+                        f'{e(item["id"])}</a>{choice}</td>'
+                        f'<td data-label="Host">{e(item.get("host") or "local")}</td>'
                         f'<td data-label="State">{badge(item.get("status") or "?", kind)}'
                         + (f' <span class="muted">at {e(item["step"])}</span>' if item.get('status') == 'failed' and item.get('step') else '')
                         + f'</td><td data-label="Database">{e(item.get("db") or "—")}</td>'
@@ -6944,7 +6915,8 @@ class Page:
                         f'<td data-label="Report"><a href="/testenv/sessions/{e(item["id"])}/report">unified report</a></td></tr>')
         if not rows:
             return ''
-        return ('<div class="scroll"><table class="board"><thead><tr><th scope="col">Session</th><th scope="col">State</th>'
+        return ('<div class="scroll"><table class="board"><thead><tr><th scope="col">Session</th><th scope="col">Host</th>'
+                '<th scope="col">State</th>'
                 '<th scope="col">Database</th><th scope="col">Created</th><th scope="col">Ended</th><th scope="col">Report</th>'
                 '</tr></thead><tbody>' + ''.join(rows) + '</tbody></table></div>')
 
@@ -6955,8 +6927,8 @@ class Page:
             return self.layout('Session', f'<div class="callout bad"><p>{e(error or "no such session")}</p></div>'
                                           '<p><a href="/testenv">← Test environments</a></p>', section='testenv')
         identifier, project = session['id'], str(session.get('project') or '')
-        body = (f'<p><a href="{e(testenv_project_back(project)) if NAME.fullmatch(project) else "/testenv"}">← Tests: '
-                f'{e(project or "?")}</a></p>')
+        back = testenv_project_back(project, identifier if self.testenv_live(session) else None)
+        body = f'<p><a href="{e(back) if NAME.fullmatch(project) else "/testenv"}">← Tests: {e(project or "?")}</a></p>'
         body += self.testenv_poisoned_banner(session)
         body += self.testenv_session_facts(session)
         body += (f'<p><a class="btn" href="/testenv/sessions/{e(identifier)}/report">Unified report</a> '
@@ -7232,7 +7204,8 @@ class Page:
         if error or not isinstance(view, dict):
             return self.layout('Test settings', body + f'<div class="callout bad"><p>{e(error or "no answer")}</p></div>',
                                section='testenv')
-        rows, fields = [], ''
+        pool = ''
+        rows = []
         for row in view.get('settings') or []:
             if not isinstance(row, dict) or not re.fullmatch(r'TEST_[A-Z0-9_]{1,80}', str(row.get('key', ''))):
                 continue
@@ -7243,6 +7216,24 @@ class Page:
             where = f' <span class="muted">{e(row.get("project"))}{" " + e(row["environment"]) if row.get("environment") else ""}</span>' \
                 if row.get('project') else ''
             problem = f'<br><span class="bad">ignored: {e(row["problem"])}</span>' if row.get('problem') else ''
+            if key == 'TEST_HOSTS':
+                if not current and effective:
+                    problem = f' With this field empty the current setting is <code>{e(effective)}</code>.'
+                if row.get('problem'):
+                    problem = f'<br><span class="bad">{e(row["problem"])}</span>'
+                hosts = '\n'.join(current.split())
+                pool = ('<label><span>Test hosts<br><code>TEST_HOSTS</code></span>'
+                        '<textarea name="setting:TEST_HOSTS" rows="4" autocomplete="off" spellcheck="false" '
+                        f'placeholder="local&#10;ssh://user@vm.example/test">{e(hosts)}</textarea></label>'
+                        f'<input type="hidden" name="original:TEST_HOSTS" value="{e(current)}">'
+                        '<p class="note">Server OPS selects a host for each session from this list. Enter '
+                        '<code>local</code> or <code>ssh://USER@HOST/PATH</code> on separate lines or separated by spaces. '
+                        f'Use <code>none</code> to disable new sessions.{problem}</p>')
+                if self.may('testenv-settings'):
+                    pool += ('<div class="form-foot"><p class="note"><a class="btn" href="/testenv/settings/check">'
+                             'Check saved hosts</a></p><button>Preview the changes</button></div>'
+                             '<p class="block-label">Other settings</p>')
+                continue
             rows.append(f'<tr class="is-{"ok" if given is not None else "idle"}"><td data-label="Setting"><code>{e(key)}</code>{where}'
                         f'<br><span class="muted">{e(row.get("description") or "")}</span>{problem}</td>'
                         f'<td data-label="Value in the file"><input type="text" name="setting:{e(key)}" value="{e(current)}" '
@@ -7257,12 +7248,12 @@ class Page:
             table += f'<p class="note">Also in the file, read by nothing: {e(", ".join(str(item) for item in unknown))}.</p>'
         body += facts([('File', f'<code>{e(view.get("file") or "")}</code> <span class="muted">(root, 0644; written by '
                                 f'bin/test-session settings-set)</span>')])
-        body += self.form('testenv-settings', 'Test settings', table, button='Preview the changes',
+        body += self.form('testenv-settings', 'Test settings', pool + table, button='Preview the changes',
                           note='Only the values you change are written; an emptied field removes its line. Each value is '
                                'checked by bin/test-session before the file is written.',
                           command='bin/test-session settings-set')
         if not self.may('testenv-settings'):
-            body += table.replace('<input type="text"', '<input type="text" disabled')
+            body += pool.replace('<textarea ', '<textarea disabled ') + table.replace('<input type="text"', '<input type="text" disabled')
         allowed, memory = interface
         body += ('<h2>UI install options</h2>' + facts([
             ('UI_ALLOWED_HOSTS', e(allowed or '—') + ' <span class="muted">· the names a reverse proxy serves the UI under</span>'),
@@ -7313,10 +7304,7 @@ class Page:
             rows = [('Reason', e(data['reason']))]
             found = str(data.get('session') or '')
             if re.fullmatch(TESTENV_SESSION, found):
-                # session_exists: the session to use (or destroy first); cleanup_pending: the one still being removed.
-                rows.append(('Session', f'<a href="/testenv/sessions/{e(found)}">{e(found)}</a>'
-                                        + (' <span class="muted">one live session per project: run in it, or destroy it '
-                                           'first</span>' if data['reason'] == 'session_exists' else '')))
+                rows.append(('Session', f'<a href="/testenv/sessions/{e(found)}">{e(found)}</a>'))
             if data.get('capacity'):
                 rows.append(('Retry', 'no room now: try again later'))
             body += facts(rows)
@@ -7867,7 +7855,7 @@ def api_openapi():
             'info': {'title': 'Server OPS API', 'version': '1',
                      'description': 'The status of the worker (deploys, backups, pipelines, pull requests, alarms; read-only), '
                                     'its test environments (sessions, Playwright runs, page snapshots) and the actions they '
-                                    'need (setup and Server OPS updates, a project\'s test target and deploy branch). Timestamps are '
+                                    'need (setup and Server OPS updates, a project\'s deploy branch). Timestamps are '
                                     'ISO 8601 UTC; ages are seconds. No secret is ever returned.'},
             'servers': [{'url': '/'}],
             'security': [{'bearer': []}, {'basic': []}],
@@ -7896,8 +7884,8 @@ def api_answer(path, query, kind, name, permissions):
                                     >= PERMISSION_LEVELS.index(level),
                                     'description': text} for method, route, level, text, _ in TESTENV_ROUTES],
                      'notes': 'Read-only, except the test environments (testenv: manage), the updates of setup and Server OPS (POST '
-                              '/setup/update, /server/update; update: manage) and a project\'s test target and deploy branch '
-                              '(POST /projects/{project}/targets, /branch; projects: manage): each runs its --check first, then '
+                              '/setup/update, /server/update; update: manage) and a project\'s deploy branch '
+                              '(POST /projects/{project}/branch; projects: manage): each runs its --check first, then '
                               'the same job the pages run, and is a line of ui-actions.log. Timestamps are ISO 8601 UTC, ages in seconds; "ui" fields are paths of the web UI. '
                               'state: ok, bad (problems lists why) or idle (not deployed from here). ?fresh=1 reads again now '
                               '(the status is cached for a few seconds, Bitbucket for a minute).'}
@@ -7947,14 +7935,17 @@ TESTENV_STATUSES = (400, 403, 404, 409, 413, 503)
 TESTENV_ANSWER_LIMIT = 128 * 1024 * 1024
 # (method, path, level, what it does, its answers): the dispatcher, the index and the OpenAPI document come from this list.
 TESTENV_ROUTES = (
-    ('GET', '/test-sessions', 'view', 'Every test session (an isolated ENV=test of a project in its own clone on this server).',
+    ('GET', '/test-sessions', 'view', 'Every test session and its assigned host. A project can have live sessions on different hosts.',
      (200, 503)),
     ('POST', '/test-sessions', 'manage', 'Create a test session: {project, db?: "dataset:<name>" | "backup:<env>" (default: the project\'s TEST_DB_DEFAULT), env_ref?, shop_ref?, '
-                                          'ttl_minutes?, client_run_id?} → 202 {session} (status creating; poll it). The host-side '
+                                          'ttl_minutes?, client_run_id?, wait_for_memory?} → 202 {session}. The server chooses '
+                                          'a host from TEST_HOSTS automatically. A project can run one live session per host. The host-side '
                                           'tree is always a trusted commit (env_ref when trusted, else the deploy branch); an '
                                           'untrusted env_ref gives only its tests/playwright and config/playwright. 409 with '
-                                          'reason memory, disk or deploy_locked (capacity: retry later), session_exists or '
-                                          'cancelled (no capacity). The same client_run_id again: 200 with the session it '
+                                          'reason memory, disk or deploy_locked (capacity: retry later), session_exists '
+                                          '(all hosts already have a session of this project), pool_changed (retry), '
+                                          'no_test_target (sessions disabled) or cancelled. A 503 no_test_host means no '
+                                          'host is available. The same client_run_id again: 200 with the session it '
                                           'made ("created": false). With setup session-autotest-v1 a project with the shared '
                                           'test framework is ready only after make autotest-prepare; after a change of setup '
                                           'the create builds its images first (make build ENV=test).',
@@ -8115,20 +8106,10 @@ TESTENV_ROUTES = (
                                             'exit, started_at, finished_at, output, retry_after (while running)}, server_ops: '
                                             '{installed, checkout, commit}}. Poll it until running is false.',
      (200, 400, 404)),
-    ('GET', '/projects/{project}/targets', 'view', 'A project\'s targets: {project, targets: [{environment ("all": the shared '
-                                                   'target.env), file, mode, remote, ssh, path, docker_context}], test: '
-                                                   '{target, mode, ssh, path} | null (where its test sessions run), branch}.',
+    ('GET', '/projects/{project}/targets', 'view', 'A project\'s deploy targets: {project, targets: [{environment ("all": '
+                                                   'the shared target.env), file, mode, remote, ssh, path, docker_context}], branch}.',
      (200, 400, 404, 503)),
-    ('POST', '/projects/{project}/targets', 'manage', 'Set where a project\'s test sessions run: {environment: "test", target: '
-                                                      '"local" | "ssh://USER@HOST/PATH", check?: true} → bin/add-project '
-                                                      '--target test=… as the project page runs it: its --check first (a '
-                                                      'refusal: 400/409 with add-project\'s message, nothing run; check: '
-                                                      'true stops there, 200), then the change (a remote host is reached: '
-                                                      'Docker 28.2+, rsync, make, python3, git) → 200 {job, targets} when it '
-                                                      'ended within 45 s (a refusal then: 409 refused with its message), else '
-                                                      '202 {job} (poll GET /projects/{project}/targets/{job}).',
-     (200, 202, 400, 404, 409, 500, 503)),
-    ('GET', '/projects/{project}/targets/{job}', 'view', 'A target change started through the API: {job, targets}.',
+    ('GET', '/projects/{project}/targets/{job}', 'view', 'A deploy target change started from the project page: {job, targets}.',
      (200, 400, 404, 503)),
     ('POST', '/projects/{project}/branch', 'manage', 'Move a project\'s deploy branch (its build root\'s origin/HEAD, which '
                                                      'test sessions trust and deploys default to): {branch, check?: true} → '
@@ -8310,6 +8291,8 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
     if not isinstance(body, dict):
         return 400, {'error': 'the body must be a JSON object (Content-Type: application/json)', 'status': 400}, None
     if route == '/test-sessions':
+        if any(key in body or key in query for key in ('host', 'test_host', 'target', 'test_target', 'target_test')):
+            return 400, {'error': 'the server selects a test host automatically', 'status': 400}, None
         arguments = ['create', ('--by', caller)]
         for key, option in (('project', '--project'), ('db', '--db'), ('env_ref', '--env-ref'), ('shop_ref', '--shop-ref'),
                             ('client_run_id', '--client-run-id')):
@@ -8381,7 +8364,7 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
 
 
 SETUP_TAG = re.compile(r'v[0-9]+\.[0-9]+\.[0-9]+')
-# The server's own actions through the API (ROUTE_SECTIONS): how long a project's target or branch change is waited for
+# The server's own actions through the API (ROUTE_SECTIONS): how long a project's branch change is waited for
 # before the answer is 202 (a reverse proxy gives up on an answer after 60 s), and when to poll a running job again.
 ADMIN_WAIT = 45
 ADMIN_RETRY_AFTER = {'update': 15, 'update-setup': 10}
@@ -8487,7 +8470,7 @@ def admin_wait(directory, seconds):
 
 
 def api_targets(entry):
-    """A project's targets for the API: every target file (target.env as "all", target.<env>.env) and the test target."""
+    """A project's deploy targets for the API: target.env as "all" and each environment's target.<env>.env."""
     targets = []
     for scope, values in sorted((entry.get('targets') or {}).items(), key=lambda item: (item[0] != 'all', item[0])):
         files = values.get('DEPLOY_MODE') == 'files'
@@ -8495,11 +8478,7 @@ def api_targets(entry):
                         'mode': 'files' if files else 'docker', 'remote': remote_target(values),
                         'ssh': values.get('DEPLOY_SSH') or None, 'path': values.get('DEPLOY_PATH') or None,
                         'docker_context': None if files else (values.get('DEPLOY_CONTEXT') or None)})
-    test = entry.get('test_target')
-    shown = None if not test else {
-        'target': f'ssh://{test["ssh"]}{test.get("path") or ""}' if test.get('ssh') else 'local', 'file': 'target.test.env',
-        'mode': test.get('mode'), 'ssh': test.get('ssh'), 'path': test.get('path')}
-    return {'project': entry['name'], 'targets': targets, 'test': shown, 'branch': entry.get('branch'),
+    return {'project': entry['name'], 'targets': targets, 'branch': entry.get('branch'),
             'ui': f'/project/{quote(entry["name"])}#settings'}
 
 
@@ -8517,7 +8496,7 @@ def admin_project(name, fresh=False):
 def admin_request(method, route, places, query, body, caller, client):
     """(HTTP status, JSON, audit text or None) of the server's own actions through the API (ROUTE_SECTIONS): setup to a
     tag (bin/update-setup) or a ref (bin/update --setup-ref), Server OPS itself (bin/update --server-ref), a project's
-    test target and its deploy branch (bin/add-project). The same plans the pages preview and run: the --check first,
+    deploy branch (bin/add-project). The same plans the pages preview and run: the --check first,
     then the job, one action at a time; every step a line of ui-actions.log. No secret is in these commands' output."""
     project = places.get('{project}')
     if method == 'GET' and route in ADMIN_JOBS:
@@ -8578,23 +8557,11 @@ def admin_request(method, route, places, query, body, caller, client):
             entry, failed = admin_project(project)
             if failed:
                 return (*failed, None)
-            if route == '/projects/{project}/targets':
-                environment, target = body.get('environment'), body.get('target')
-                if environment != 'test':
-                    raise Invalid('environment: "test" (where the project\'s test sessions run); a deploy target is changed '
-                                  'on the project page')
-                if not isinstance(target, str):
-                    raise Invalid(f'target: {TEST_TARGET_HINT}')
-                plan = plan_project_target({'project': project, 'environment': 'test', 'operation': 'set',
-                                            'target': target}, data)
-                what, poll = f'project-target project={project} environment=test target={target}', \
-                    '/projects/{project}/targets/{job}'
-            else:
-                branch = body.get('branch')
-                if not isinstance(branch, str):
-                    raise Invalid('branch: a branch of origin, e.g. master')
-                plan = plan_project_branch({'project': project, 'branch': branch}, data)
-                what, poll = f'project-branch project={project} branch={branch}', '/projects/{project}/branch/{job}'
+            branch = body.get('branch')
+            if not isinstance(branch, str):
+                raise Invalid('branch: a branch of origin, e.g. master')
+            plan = plan_project_branch({'project': project, 'branch': branch}, data)
+            what, poll = f'project-branch project={project} branch={branch}', '/projects/{project}/branch/{job}'
     except Invalid as error:
         return 400, {'error': str(error), 'status': 400}, None
     except Unavailable as error:
@@ -8623,7 +8590,7 @@ def admin_request(method, route, places, query, body, caller, client):
     elif not running:
         entry, failed = admin_project(project)
         if entry is not None:
-            answer.update(api_targets(entry) if route.endswith('/targets') else {'project': project, 'branch': entry.get('branch')})
+            answer.update(project=project, branch=entry.get('branch'))
     return code, answer, f'{what} job={directory.name} status={code}'
 
 
@@ -8705,7 +8672,8 @@ TESTENV_SCHEMAS = {
                                               'session_not_ready', 'session_ended', 'storage_state_missing',
                                               'storage_state_expired', 'gate_unknown', 'cancelled', 'cleanup_pending',
                                               'content_too_large', 'client_run_id_conflict', 'tombstones_full',
-                                              'host_unconfigured', 'project_unconfigured', 'no_test_target',
+                                              'host_unconfigured', 'project_unconfigured', 'no_test_host', 'no_test_target',
+                                              'pool_changed',
                                               'storage_state_unsupported', 'egress_invalid', 'fetch_failed', 'job_running',
                                               'refused', 'session_ending', 'project_scope'],
                    'description': 'a 409/503 the client can act on'},
@@ -8730,7 +8698,7 @@ TESTENV_SCHEMAS = {
         'created_at': {'type': 'string', 'format': 'date-time'}, 'expires_at': {'type': 'string', 'format': 'date-time'},
         'max_expires_at': {'type': 'string', 'format': 'date-time'}, 'active_run': {'type': ['string', 'null']},
         'client_run_id': {'type': ['string', 'null']},
-        'host': {'type': 'string', 'description': 'where it runs: local (this host) or the project\'s remote test host'},
+        'host': {'type': 'string', 'description': 'the host allocated to this session: local or a remote host name'},
         'php_memory_mb': {'type': ['integer', 'null'], 'description': 'PHP container memory limit (MB) applied to this session'},
         'php_cpus': {'type': ['number', 'null'], 'description': 'PHP container CPU limit applied to this session'},
         'cache_mode': {'type': ['string', 'null'], 'enum': ['on', 'off', None], 'description': 'CACHE_MODE written to env/test.env'},
@@ -8810,6 +8778,13 @@ TESTENV_SCHEMAS = {
         'selection': {'type': ['object', 'null'], 'description': 'a check kind\'s area, module, asana, changed, suite, case'},
         'projects': {'type': 'array', 'items': {'type': 'string'}, 'description': 'Playwright projects'},
         'shard': {'type': 'string', 'pattern': '^[1-9][0-9]{0,2}/[1-9][0-9]{0,2}$', 'description': 'Playwright shard (i/N)'},
+        'release_gate': {'type': 'string', 'enum': ['open', 'pass', 'fail'], 'description': 'This session’s cumulative verdict.'},
+        'shard_evidence': {'type': 'object', 'description': 'Fresh framework attempt for this part. Verified plans include the '
+                           'session-independent selection digest and truncated case ID hashes for overlap checks.',
+                           'properties': {'shard': {'type': 'string'}, 'complete': {'type': 'boolean'},
+                                          'passed': {'type': 'boolean'}, 'not_applicable': {'type': 'boolean'},
+                                          'results': {'type': ['integer', 'null']}, 'commits': {'type': 'object'},
+                                          'selection': {'type': 'string'}, 'case_hashes': {'type': 'array', 'items': {'type': 'string'}}}},
         'warnings': {'type': 'array', 'items': {'type': 'string'}, 'description': 'non-fatal selection warnings'},
         'report': {'type': 'string', 'enum': ['add', 'new'], 'description': 'how it wrote the session\'s unified report'},
         'rerun_failed': {'type': 'string', 'description': 'the run whose failed tests it runs again'},
@@ -8841,7 +8816,7 @@ TESTENV_SCHEMAS = {
                                                             'failures [{id, title, file, line, project, status, attempts, '
                                                             'error, step, annotations, attachments}]} from the framework\'s '
                                                             'reporter (inbox/e2e/<n>.json); null without it or on a remote '
-                                                            'test target'},
+                                                            'test host'},
         'progress': {'type': 'object', 'description': 'from Playwright\'s list reporter in its log, while it runs and after: '
                                                       'phases [{total, workers, done, passed, failed, skipped, flaky, finished, '
                                                       'eta_s, running}], total, done, failed, eta_s, last and failures '
@@ -8914,15 +8889,13 @@ TESTENV_SCHEMAS = {
         'poll': {'type': 'string', 'description': 'the API path to ask again'},
         'retry_after': {'type': 'integer', 'description': 'while running: seconds until it is worth asking again'},
         'ui': {'type': 'string'}}},
-    'Targets': {'type': 'object', 'required': ['project', 'targets', 'test'], 'properties': {
+    'Targets': {'type': 'object', 'required': ['project', 'targets'], 'properties': {
         'project': {'type': 'string'}, 'branch': {'type': ['string', 'null']},
         'targets': {'type': 'array', 'items': {'type': 'object', 'properties': {
             'environment': {'type': 'string', 'description': 'all (the shared target.env) or one environment'},
             'file': {'type': 'string'}, 'mode': {'enum': ['docker', 'files']}, 'remote': {'type': 'boolean'},
             'ssh': {'type': ['string', 'null']}, 'path': {'type': ['string', 'null']},
-            'docker_context': {'type': ['string', 'null']}}}},
-        'test': {'type': ['object', 'null'], 'description': 'where test sessions run: target (local or ssh://USER@HOST/PATH), '
-                                                            'file, mode (local, ssh), ssh, path'}}},
+            'docker_context': {'type': ['string', 'null']}}}}}},
 }
 # The request body of each POST of TESTENV_ROUTES (the server's own actions: ADMIN_BODIES): the OpenAPI document's and
 # what the web UI's parity test (tests/test_ui.py) holds each form against.
@@ -8944,9 +8917,6 @@ ADMIN_BODIES = {
         'check': {'type': 'boolean', 'description': 'only the --check'}}},
     '/server/update': {'type': 'object', 'properties': {
         'ref': {'type': 'string', 'default': 'origin/master'}, 'check': {'type': 'boolean'}}},
-    '/projects/{project}/targets': {'type': 'object', 'required': ['environment', 'target'], 'properties': {
-        'environment': {'const': 'test'}, 'target': {'type': 'string', 'pattern': f'^(?:{TEST_TARGET.pattern})$'},
-        'check': {'type': 'boolean'}}},
     '/projects/{project}/branch': {'type': 'object', 'required': ['branch'], 'properties': {
         'branch': {'type': 'string', 'pattern': f'^{REF.pattern}$'}, 'check': {'type': 'boolean'}}},
 }
@@ -9010,7 +8980,7 @@ def testenv_openapi():
                    {'server_ops': {'type': ['object', 'null'], 'description': 'installed, checkout, commit, tag'},
                     'note': {'type': 'string'}} if route.startswith('/server/') else
                    {'branch': {'type': ['string', 'null'], 'description': 'the deploy branch (origin/HEAD)'}}
-                   if '/branch' in route else {'targets': {'type': 'array'}, 'test': {'type': ['object', 'null']}})}}}}
+                   if '/branch' in route else {'targets': {'type': 'array'}})}}}}
         elif route.endswith(('/log', '/diagnostics')):
             ok = {'application/json': {'schema': {'type': 'object', 'required': ['log', 'offset', 'next_offset', 'size', 'eof'],
                                                   'properties': {'log': {'type': 'string'}, 'offset': {'type': 'integer'},
@@ -9989,11 +9959,14 @@ def handler(accounts):
                 error = None if code == 200 and found == 200 else (listed.get('error') if code != 200 else recent.get('error'))
                 return self.reply(200, page.testenv_page(projects, listed.get('sessions') or [] if code == 200 else [],
                                                          recent.get('runs') or [] if found == 200 else [], error))
-            if path == '/testenv/settings':
+            if path in ('/testenv/settings', '/testenv/settings/check'):
                 if not page.admin:
                     return self.reply(403, page.layout('No permission', '<div class="callout bad"><p>The test settings are '
                                                        'the administrators\' (the group Administrators).</p></div>',
                                                        section='testenv'))
+                if path == '/testenv/settings/check':
+                    code, data = test_session_helper(['check-host'])
+                    return self.reply(code, page.testenv_check(data, data.get('error')))
                 code, view = test_session_helper(['settings'])
                 memory = subprocess.run(['systemctl', 'show', '-p', 'MemoryMax', '--value', 'setup_server_tests.slice'],
                                         capture_output=True, text=True, timeout=20, env=child_environment()).stdout.strip() \
@@ -10011,13 +9984,6 @@ def handler(accounts):
                 code, data = test_session_helper(['test-history', ('--project', match[1]), ('--test-id', wanted), *manage])
                 return self.reply(200 if code == 200 else code, page.testenv_test_history(
                     match[1], wanted, data if code == 200 else None, data.get('error') if code != 200 else None))
-            match = re.fullmatch(r'/testenv/project/(' + NAME.pattern + ')/check', path)
-            if match:
-                if not self.allowed(page, 'testenv', 'manage'):
-                    return
-                code, data = test_session_helper(['check-host', ('--project', match[1])])
-                return self.reply(200 if code == 200 else code,
-                                  page.testenv_check(match[1], data if code == 200 else None, data.get('error') if code != 200 else None))
             match = re.fullmatch(r'/testenv/project/(' + NAME.pattern + ')', path)
             if match:
                 number = query.get('page', ['0'])[0]
@@ -10025,16 +9991,26 @@ def handler(accounts):
                 code, listed = test_session_helper(['list', ('--project', match[1])])
                 page.sessions = [item for item in (listed.get('sessions') or []) if isinstance(item, dict)
                                  and item.get('project') == match[1]] if code == 200 else []
-                session = next(iter(page.sessions), None)  # newest first: the project's record
+                wanted = query.get('session', [''])[0]
+                if wanted and code == 200:
+                    session = next((item for item in page.sessions if item.get('id') == wanted), None)
+                    if session is None:
+                        return self.reply(404, page.layout('Session not found',
+                            f'<p><a href="{e(testenv_project_back(match[1]))}">See sessions for {e(match[1])}</a></p>',
+                            section='testenv'))
+                else:
+                    # The newest item may be an ended session from another host.
+                    session = next((item for item in page.sessions if page.testenv_live(item)), next(iter(page.sessions), None))
                 page.egress = test_session_helper(['egress', ('--project', match[1])])[1]
                 page.origin = test_session_helper(['origin', ('--project', match[1])])[1]
                 page.media = test_session_helper(['media', ('--project', match[1])])[1]
-                found, data = test_session_helper(['runs', ('--project', match[1]),
+                scope = [('--session', wanted)] if wanted and session else []
+                found, data = test_session_helper(['runs', ('--project', match[1]), *scope,
                                                    ('--offset', str(number * Page.TESTENV_PAGE_RUNS)),
                                                    ('--limit', str(Page.TESTENV_PAGE_RUNS)), *manage])
                 error = None if code == 200 and found == 200 else (listed.get('error') if code != 200 else data.get('error'))
                 return self.reply(200, page.testenv_project(match[1], session, data.get('runs') or [] if found == 200 else [],
-                                                            bool(data.get('more')) if found == 200 else False, number, error))
+                                                            bool(data.get('more')) if found == 200 else False, number, error, bool(scope)))
             match = re.fullmatch(r'/testenv/runs/(' + TESTENV_RUN + r')/artifacts/(' + TESTENV_ARTIFACT + ')', unquote(path))
             if match:
                 return self.api_artifact('user', name, match[1], match[2], bool(manage))
@@ -10153,6 +10129,10 @@ def handler(accounts):
                 with contextlib.suppress(OSError):
                     record(caller, self.client(), 'testenv', audit)
             if code in (200, 202):
+                if plan.action == 'testenv-create' and isinstance(data.get('session'), dict):
+                    sid = data['session'].get('id')
+                    if re.fullmatch(TESTENV_SESSION, str(sid or '')):
+                        return self.redirect(testenv_project_back(plan.body['project'], sid))
                 made = (data.get('run') or {}).get('id') if isinstance(data, dict) else None
                 if plan.action in ('testenv-run', 'testenv-snapshot') and made and re.fullmatch(TESTENV_RUN, made):
                     return self.redirect(f'/testenv/runs/{made}')

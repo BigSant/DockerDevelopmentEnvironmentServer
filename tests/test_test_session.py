@@ -10,6 +10,8 @@ machine with Docker (README: Test environments).
 
 import hermetic  # noqa: F401  first: no test touches the installed server (tests/hermetic.py)
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -678,13 +680,13 @@ class GateTest(Base):
         written = sum(int(value) for value in re.findall(r"^[A-Z]+_MEMORY=(\d+)m$", text, re.M))
         self.assertEqual(self.ts.session_memory_mb(limits), written + 512, "the gate counts what is written")
         self.assertEqual(self.ts.session_budget(limits)[0], written + 512, "and so does the final model's check")
-        answer = self.refused(409, self.ts.session_gates, limits, 0, reason="memory")
+        answer = self.refused(409, self.ts.session_gates, limits, [], reason="memory")
         self.assertIn(f"{self.ts.session_memory_mb(limits)} MB of container limits", answer["error"])
         self.config("TEST_DATABASE_MEMORY_MB=10\n")
         self.assertIn("DATABASE_MEMORY=64m\n", self.ts.session_env(self.ts.settings(), self.root / "content"),
                       "never below 64 MB, whatever the file says")
         self.config("")
-        self.ts.session_gates(self.ts.settings(), 0)
+        self.ts.session_gates(self.ts.settings(), [])
         for bad in ("63", "65537", "1.5", "512m", ""):
             self.assertIsNotNone(self.ts.setting_problem("TEST_MAILPIT_MEMORY_MB", bad), bad)
         self.assertIsNone(self.ts.setting_problem("TEST_MOCK_MEMORY_MB", "512"))
@@ -1252,6 +1254,17 @@ host=$1; shift
 [ ! -f "$here/ssh.down" ] || { echo "ssh: connect to host $host port 22: Connection refused" >&2; exit 255; }
 # The remote host's memory and disk are the test's, never this machine's.
 case "$*" in
+  "set -e
+export LC_ALL=C
+dir="*)
+    [ ! -f "$here/$host.down" ] || exit 255
+    # Keep the actual probe's Docker, path, tools, load and output checks.
+    df() {
+        free=$(cat "$here/disk_free_mb" 2>/dev/null || echo 100000)
+        printf 'header\na 1 1 %s\nb 1 1 %s\n' "$free" "$free"
+    }
+    eval "$(printf '%s' "$*" | sed "s|/proc/meminfo|$here/../proc/meminfo|")"
+    exit $?;;
   "cat /proc/meminfo") exec cat "$here/../proc/meminfo";;
   "df -Pm "*) printf 'Filesystem 1048576-blocks Used Available Capacity Mounted on\n/dev/fake 1000000 1000 %s 1%% /\n' \
                 "$(cat "$here/disk_free_mb" 2>/dev/null || echo 100000)"; exit 0;;
@@ -1291,8 +1304,8 @@ class RemoteTargetTest(Base):
         (self.root / "remotebin/make").chmod(0o755)
         (self.ts.ROOT / "setup/docker").mkdir(parents=True)
         (self.ts.ROOT / "setup/docker/project.mk").write_text("# setup\n")
-        (self.project / "target.test.env").write_text(f"DEPLOY_CONTEXT=setup-alpha-test\nDEPLOY_SSH=tests@vm.example\n"
-                                                      f"DEPLOY_PATH={self.remote}\n")
+        self.pool = f"TEST_HOSTS=ssh://tests@vm.example{self.remote}"
+        self.config(self.pool + "\n")
 
     def hosts(self):
         path = self.root / "fakebin/docker.hosts"
@@ -1421,9 +1434,9 @@ class RemoteTargetTest(Base):
         answer = self.refused(503, self.ts.create, self.options(), reason="host_unconfigured")
         self.assertIn("vm.example is also a deploy target (beta prod)", answer["error"])
         self.assertFalse(self.ts.check_host("alpha")["ok"])
-        self.config("TEST_SHARED_HOSTS=vm.example\n")
+        self.config(self.pool + "\nTEST_SHARED_HOSTS=vm.example\n")
         self.assertEqual(self.ts.create(self.options())[0]["host"], "vm.example")
-        checks = {item["name"]: item for item in self.ts.check_host("alpha")["checks"]}
+        checks = {item["name"]: item for item in self.ts.check_host()["hosts"][0]["checks"]}
         self.assertTrue(checks["ssh"]["ok"] and checks["separation"]["ok"] and checks["docker"]["ok"], checks)
         self.assertEqual(self.ts.deploy_signals(), ["beta has a deploy target (target.prod.env)"],
                          "alpha's test target is never a deploy signal")
@@ -1434,28 +1447,153 @@ class RemoteTargetTest(Base):
         (self.root / "proc/meminfo").write_text("MemTotal: 1048576 kB\nMemAvailable: 524288 kB\n")
         answer = self.refused(409, self.ts.create, self.options(), reason="memory")
         self.assertIn("512 MB available", answer["error"], "the remote's MemAvailable is the injected one")
-        local = self.project / "target.test.env"
-        text = local.read_text()
-        local.unlink()
+        self.config("TEST_HOSTS=local\n")
         self.assertIn("512 MB available", self.refused(409, self.ts.create, self.options(), reason="memory")["error"])
         (self.root / "proc/meminfo").write_text("MemTotal: 268435456 kB\nMemAvailable: 268435456 kB\n")
         with patch.dict(os.environ, {"SETUP_SERVER_DISK_FREE_MB": "10"}):
             self.assertIn("10 MB", self.refused(409, self.ts.create, self.options(), reason="disk")["error"])
-        local.write_text(text)
+        self.config(self.pool + "\n")
         (self.root / "fakebin/disk_free_mb").write_text("10")
         self.assertIn("10 MB", self.refused(409, self.ts.create, self.options(), reason="disk")["error"])
         (self.root / "fakebin/disk_free_mb").unlink()
         self.assertEqual(self.ts.create(self.options())[0]["status"], "creating", "plenty injected: it passes anywhere")
 
-    def test_without_a_test_target_the_default_decides(self):
-        (self.project / "target.test.env").unlink()
-        self.assertEqual(self.ts.test_target(self.project), {}, "unset: this host (TEST_TARGET_DEFAULT=local)")
-        self.config("TEST_TARGET_DEFAULT=none\n")
-        self.refused(409, self.ts.create, self.options(), reason="no_test_target")
-        (self.project / "target.test.env").write_text("DEPLOY_CONTEXT=default\nDEPLOY_SSH=\nDEPLOY_PATH=/x\n")
-        self.assertEqual(self.ts.test_target(self.project), {}, "test=local")
-        (self.project / "target.test.env").write_text("DEPLOY_SSH=tests@vm.example\nDEPLOY_PATH=relative\n")
-        self.refused(503, self.ts.test_target, self.project, reason="project_unconfigured")
+    def test_two_creates_racing_for_the_same_hosts_get_isolated_sessions_and_run_slots(self):
+        second = self.root / "other"
+        self.config(self.pool + f" ssh://tests@second.example{second}\n")
+        barrier = Barrier(2)
+        def simultaneous(hosts):
+            barrier.wait(timeout=10)
+            return {name: (16000, 64000, 0) for name in hosts}
+
+        def create(client):
+            return self.ts.create(self.options(client_run_id=client))[0]
+
+        newer = FreshBuildRootTest.push_master(self, "app/tests/playwright/new.spec.ts", "// newer\n")
+        with patch.object(self.ts, "probe_hosts", simultaneous), ThreadPoolExecutor(max_workers=2) as workers:
+            made = list(workers.map(create, ("first", "second")))
+        self.assertEqual({s["host"] for s in made}, {"vm.example", "second.example"})
+        self.assertEqual({s["env_commit"] for s in made}, {newer})
+        self.assertEqual(create("second")["id"], made[1]["id"])
+        self.refused(409, create, "third", reason="session_exists")
+        locations = {"vm.example": self.remote, "second.example": second}
+        sessions, runs, copies = [], [], []
+        for record in made:
+            sid = record["id"]
+            with self.ts.on_host({}):
+                self.ts.create_worker(sid)
+            session = self.ts.find_session(sid)
+            self.assertEqual(session["status"], "ready", session.get("error"))
+            sessions.append(session)
+            directory = self.ts.session_dir("alpha", sid)
+            copies.append(locations[session["host"]] / "test-sessions" / directory.name)
+            self.assertIn(str(copies[-1]), (self.ts.session_app(session) / "env/test.env").read_text())
+            run, _ = self.ts.start_run({"target": "test", "session": sid, "client_run_id": "job-" + sid}, "t", True, {})
+            self.assertEqual(self.ts.slot_holder(sid)["id"], run["id"])
+            runs.append(run)
+        self.assertNotEqual(self.ts.session_app(sessions[0]), self.ts.session_app(sessions[1]))
+        self.assertNotEqual(self.ts.session_name(sessions[0]), self.ts.session_name(sessions[1]))
+        a, b = [s["id"] for s in sessions]
+        self.refused(409, self.ts.start_run, {"target": "test", "session": b, "client_run_id": "job-" + a},
+                     "t", True, {}, reason="client_run_id_conflict")
+        for run in runs:
+            with self.ts.on_host({}):
+                self.ts.run_worker(run["id"])
+            self.assertEqual(self.ts.find_run(run["id"])["status"], "passed")
+        self.config("TEST_HOSTS=local\n")
+        import fcntl
+        with open(self.ts.SESSIONS / ".alpha.destroy.lock", "a") as legacy, \
+                open(self.ts.session_dir("alpha", b) / ".destroy.lock", "a") as sibling:
+            for handle in (legacy, sibling):
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            self.ts.destroy(a, "t", wait=True)
+        self.assertFalse(copies[0].exists())
+        self.assertTrue(copies[1].exists())
+        self.assertEqual(self.ts.find_session(b)["status"], "ready")
+        self.assertTrue(self.ts.session_app(sessions[1]).exists())
+        self.ts.destroy(b, "t", wait=True)
+        self.assertFalse(copies[1].exists())
+
+    def test_host_load_is_normalized_by_cpu_count_and_disk_by_the_tighter_filesystem(self):
+        remote = self.ts.test_hosts()["vm.example"]
+        response = subprocess.CompletedProcess([], 0, stdout="28.2.0\n9000\n40000\n16000\n4.0\n8\n")
+        with patch.object(self.ts.subprocess, "run", return_value=response):
+            self.assertEqual(self.ts.probe_host(remote), (9000, 16000, 0.5))
+        with patch.object(os, "getloadavg", return_value=(2, 0, 0)), patch.object(os, "cpu_count", return_value=4):
+            self.assertEqual(self.ts.probe_host({})[2], 0.5)
+
+    def test_placement_balances_load_and_admits_waiters_only_as_a_last_resort(self):
+        self.config(self.pool + " local\n")
+        free = self.ts.test_hosts()
+        def place(cpu=0, disk=90000, memory=18000, records=(), other=18000, wait=False):
+            probes = {"vm.example": (memory, disk, cpu), "local": (other, 90000, 0.3)}
+            remote, _, pending = self.ts.choose_host(free, probes, records, wait)
+            return remote.get("host", "local"), bool(pending)
+
+        self.refused(409, self.ts.choose_host, free, {}, [], False, reason="pool_changed")
+        self.assertEqual(place(), ("vm.example", False))
+        self.assertEqual(place(cpu=3), ("local", False))
+        self.assertEqual(place(records=[{"host": "vm.example", "id": "ts-0123456789ab", "active_run": "busy",
+                                         "status": "ready"}]), ("local", False))
+        self.assertEqual(place(disk=1), ("local", False))
+        self.assertEqual(place(memory=1, wait=True), ("local", False))
+        self.assertEqual(place(memory=1, other=1, wait=True), ("vm.example", True))
+        self.refused(409, place, memory=1, other=1, reason="memory")
+        self.refused(409, place, memory=9000, other=1, records=[
+            {"host": "vm.example", "memory_mb": 8500, "status": "creating"}], reason="memory")
+
+    def test_unreachable_hosts_are_skipped_and_never_rerouted_outside_the_pool(self):
+        self.config(self.pool + f" ssh://tests@second.example{self.root}/second\n")
+        (self.root / "fakebin/tests@vm.example.down").touch()
+        checks = self.ts.check_host()
+        self.assertEqual([host["ok"] for host in checks["hosts"]], [False, True])
+        self.assertEqual(self.ts.create(self.options())[0]["host"], "second.example")
+        self.refused(503, self.ts.create, self.options(), reason="gate_unknown")
+
+    def test_pending_sessions_share_one_probe_and_show_host_failures_until_recovery(self):
+        shutil.copytree(self.project, self.ts.PROJECTS / "beta")
+        memory = self.root / "proc/meminfo"
+        memory.write_text("MemAvailable: 1000000 kB\n")
+        ids = [self.ts.create(self.options(project=name, wait_for_memory=True))[0]["id"] for name in ("alpha", "beta")]
+        (self.root / "fakebin/ssh.down").touch()
+        with patch.object(self.ts, "probe_host", wraps=self.ts.probe_host) as probe:
+            self.ts.reconcile_pending_sessions(None)
+            self.assertEqual(probe.call_count, 1)
+        for sid in ids:
+            session = self.ts.find_session(sid)
+            self.assertIn("vm.example", session["pending_memory_reason"])
+            self.assertEqual(session["status"], "pending_memory")
+        (self.root / "fakebin/ssh.down").unlink()
+        memory.write_text("MemAvailable: 30000000 kB\n")
+        self.ts.reconcile_pending_sessions(None)
+        for sid in ids:
+            self.assertEqual(self.ts.find_session(sid)["status"], "creating")
+            self.assertIsNone(self.ts.find_session(sid).get("host_problem"))
+
+    def test_a_pool_change_preserves_the_original_session_directory(self):
+        first = self.ts.create(self.options())[0]
+        self.config("TEST_HOSTS=local\n")
+        second = self.ts.create(self.options())[0]
+        self.assertEqual(second["host"], "local")
+        self.assertNotEqual(self.ts.session_dir("alpha", first["id"]), self.ts.session_dir("alpha", second["id"]))
+        self.assertEqual(self.ts.find_session(first["id"])["host"], "vm.example")
+        self.assertEqual(len(self.ts.sessions()), 2)
+
+    def test_pool_migration_and_configuration(self):
+        self.config("")
+        self.assertEqual(self.ts.test_hosts(), {"local": {}})
+        (self.project / "target.test.env").write_text("DEPLOY_SSH=tests@old.example\nDEPLOY_PATH=/x\n")
+        self.refused(503, self.ts.create, self.options(), reason="host_unconfigured")
+        for setting in ("TEST_TARGET_DEFAULT=none", "TEST_HOSTS=none"):
+            self.config(setting + "\n")
+            self.refused(409, self.ts.create, self.options(), reason="no_test_target")
+        self.config(self.pool + "\n")
+        self.assertEqual(self.ts.create(self.options())[0]["host"], "vm.example")
+        for value in ("local local", "none local", "ssh://h/a", "ssh://a@h/", "ssh://a@h/../b", "ssh://a@h/a//b",
+                      "ssh://a@h/a ssh://a@H/b", "ssh://a@h/a;ls", "ssh://a@local/path"):
+            self.assertTrue(self.ts.setting_problem("TEST_HOSTS", value), value)
+            self.config(f"TEST_HOSTS={value}\n")
+            self.refused(503, self.ts.test_hosts, reason="host_unconfigured")
 
 
 EGRESS_FILE = "app/config/autotest/egress-allow.txt"
@@ -2318,6 +2456,47 @@ class DigestTest(Base):
             self.assertFalse(outcome["executed"])
             for full in (True, False):
                 self.assertEqual(self.ts.public_run(dict(outcome, roles=["user"]), full=full)["release_gate"], "fail")
+
+    def test_parallel_evidence_must_match_a_fresh_attempt_and_only_lists_revisions(self):
+        attempt = {"number": 1, "complete": True, "passed": True, "shard": "2/2", "results": 3}
+        commits = {"env": "a" * 40, "shop": "sensitive", "other": "b" * 40}
+        report = {"run": {"id": "sample", "commits": commits}, "gate": {"verdict": "fail"},
+                  "kinds": {"e2e": {"ended": "now", "exitCode": 0, "attempt": attempt}}}
+        for previous, shard in ((("sample", 1), "2/2"), (None, "1/2"), (None, None)):
+            outcome = {"status": "passed"}
+            self.ts.reconcile_attempt(outcome, report, previous, 0, shard)
+            self.assertNotIn("shard_evidence", outcome)
+        outcome = {"status": "passed", "roles": ["user"]}
+        self.ts.reconcile_attempt(outcome, report, None, 0, "2/2")
+        for full in (False, True):
+            evidence = self.ts.public_run(outcome, full=full)["shard_evidence"]
+            self.assertEqual(evidence, {"shard": "2/2", "results": 3, "commits": {"env": "a" * 40},
+                                        "passed": True, "complete": True, "not_applicable": False})
+
+    def test_session_scoped_framework_shard_plans_prove_equal_selection_across_distinct_copies(self):
+        commits = {"env": "1" * 40, "shop": "2" * 40, "framework": "3" * 40, "setup": "4" * 40, "specs": "5" * 40}
+        request = {"project": "alpha", "grep": "^(?=.*(?:cart))", "grep_invert": "(?:slow)",
+                   "files": ["alpha.spec.ts"], "projects": ["candidate"]}
+        selection = ["--grep=^(?=.*(?:cart))", "--grep-invert=(?:slow)", "alpha.spec.ts", "--project=candidate"]
+        revisions = [arg for key in sorted(commits) for arg in ("--commit", key + "=" + commits[key])]
+        proofs = []
+        for part in (1, 2):
+            name = "shop-" + str(part) * 12
+            shard = f"{part}/2"
+            signature = hashlib.sha256(json.dumps([name, selection, revisions]).encode()).hexdigest()
+            plan = {"selection": signature, "total": 2, "finished": [part]}
+            attempt = {"shard": shard, "number": 1, "complete": True, "passed": True, "results": 1}
+            kind = {"attempt": attempt, "shards": plan, "ended": "now", "exitCode": 0}
+            report = {"run": {"project": name, "commits": commits, "id": name}, "kinds": {"e2e": kind},
+                      "cases": [{"id": f"alpha#{part}", "kind": "e2e"}], "gate": {"verdict": "fail"}}
+            outcome = {"status": "passed"}
+            self.ts.reconcile_attempt(outcome, report, None, 0, shard, request, name)
+            proofs.append(outcome["shard_evidence"])
+            for change in ({"selection": "0" * 64}, {"total": 3}, {"finished": []}):
+                altered = dict(kind, shards={**plan, **change})
+                self.assertEqual(self.ts.shard_plan(report, altered, attempt, request, name, commits), {})
+        self.assertEqual(proofs[0]["selection"], proofs[1]["selection"])
+        self.assertNotEqual(proofs[0]["case_hashes"], proofs[1]["case_hashes"])
 
     def test_current_attempt_and_cumulative_gate_are_separate(self):
         attempt = {"number": 2, "complete": True, "passed": True}
@@ -3881,6 +4060,23 @@ class AutotestRunsTest(Base):
         self.assertEqual([item[0] for item in self.made], ["e2e-install", "e2e", "autotest-prepare", "e2e"])
         self.assertEqual((run["status"], run["autotest_retried"]), ("failed", True))
 
+    def test_mock_failure_preserves_a_partial_run_and_skips_retry(self):
+        session = self.ready()
+        def partial(log, directory, target, *args, **kwargs):
+            if target == "e2e":
+                self.made.append(target)
+                self.ts.say(log, "the mock service does not answer")
+                results = directory / ".generated/test/data/playwright"
+                results.mkdir(parents=True, exist_ok=True)
+                playwright_report(results)
+                return 1
+            return 0
+        with patch.object(self.ts.time, "sleep"):
+            run = self.run_one(session, partial)
+        self.assertEqual(self.made, ["e2e"])
+        self.assertFalse(run.get("mock_restarted"))
+        self.assertEqual(run["status"], "failed")
+
     def test_unresponsive_mock_restarts_mock_container_and_retries_once(self):
         session = self.ready()
         restarted = []
@@ -4392,6 +4588,11 @@ class ResetDbTest(Base):
             self.ts.reset_db_worker(session["id"])
         self.assertEqual(self.detached[-1], ("run-worker", f"--id={queued['id']}"), "the queue resumed")
         self.assertNotIn("waiting", self.ts.find_run(queued["id"]))
+
+    def test_reset_failure_only_exposes_the_sql_file_and_mysql_error_location(self):
+        text = "/data/fixtures/07-stock.sql\r\nERROR 1062 (23000) at line 12: Duplicate entry 'sensitive.sql' for key 'name'"
+        self.assertEqual(self.ts.prepare_failure(text),
+                         "make test-prepare failed (07-stock.sql, MySQL ERROR 1062 (23000) at line 12, see the session log)")
 
     def test_a_failure_once_the_database_was_touched_ends_the_session_with_the_reason(self):
         session = self.ready()

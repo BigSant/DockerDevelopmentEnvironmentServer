@@ -690,14 +690,23 @@ class InstallGitHubRunnerRootTest(ScriptTest):
 
 
 class AddProjectTest(ScriptTest):
-    def test_tests_only_is_the_old_name_of_a_local_test_target(self):
+    def test_tests_only_plans_the_repositories_without_any_target(self):
         result = self.run_script("add-project", "--tests-only", "--check", "beta_docker",
-                                 "git@bitbucket.org:ws/beta_docker.git", "git@bitbucket.org:ws/beta.git")
+                                 "git@bitbucket.org:example-team/beta_docker.git", "git@bitbucket.org:example-team/beta.git")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"would write {self.root}/srv/projects/beta_docker/target.test.env:", result.stdout)
-        self.assertNotIn("target.env:", result.stdout.replace("target.test.env:", ""), "no deploy target")
-        plain = self.run_script("add-project", "--check", "beta", "git@bitbucket.org:ws/beta.git")
-        self.assertEqual(plain.returncode, 64, "without any target (a test one counts) nothing is planned")
+        self.assertIn(f"{self.root}/srv/projects/beta_docker/app/public", result.stdout)
+        self.assertNotIn("target.", result.stdout)
+        self.assertIn("TEST_HOSTS", result.stdout)
+        url = "git@bitbucket.org:example-team/beta.git"
+        self.assertEqual(self.run_script("add-project", "--check", url).returncode, 64)
+        for conflict in (("--target", "local"), ("--remove-target", "test"), ("--deploy-branch", "main")):
+            with self.subTest(conflict=conflict):
+                refused = self.run_script("add-project", "--check", "--tests-only", *conflict, url)
+                self.assertEqual(refused.returncode, 64)
+                self.assertIn("--tests-only cannot be combined", refused.stderr)
+        mono = self.run_script("add-project", "--check", "--monorepo", "--tests-only", url)
+        self.assertEqual(mono.returncode, 0, mono.stderr)
+        self.assertNotIn("target.", mono.stdout)
 
     def test_check_plans_the_build_root(self):
         result = self.run_script("add-project", "--target", "local", "--check", "alpha", "git@bitbucket.org:ws/alpha_shop.git")
@@ -794,14 +803,10 @@ class AddProjectTargetTest(ScriptTest):
         self.assertEqual(demo.returncode, 0, demo.stdout + demo.stderr)
         self.assertIn(f"would write {build_root}/target.demo.env:", demo.stdout)
         self.assertIn("DEPLOY_CONTEXT=setup-alpha_shop-demo\n", demo.stdout)
-        # test: where its test sessions run (never a deploy): this host or an ssh:// Docker host, nothing else.
-        test = self.run_script("add-project", "--check", "--target", "test=local", "git@bitbucket.org:example-team/alpha_shop.git")
-        self.assertEqual(test.returncode, 0, test.stdout + test.stderr)
-        self.assertIn(f"would write {build_root}/target.test.env:", test.stdout)
-        for spec in ("test=files:local:/srv/x", "test=local:/srv/x", "test=files:ssh://u@h/srv/x"):
+        for spec in ("test=local", "test=ssh://user@vm.example/srv/tests", "test=files:local:/srv/x", "test=local:/srv/x"):
             refused = self.run_script("add-project", "--check", "--target", spec, "git@bitbucket.org:example-team/alpha_shop.git")
             self.assertEqual(refused.returncode, 64, spec)
-            self.assertIn("a test target is local (this host) or ssh://USER@HOST/PATH", refused.stderr)
+            self.assertIn("TEST_HOSTS", refused.stderr)
         reserved = self.run_script("add-project", "--check", "--target", "local=local", "git@bitbucket.org:example-team/alpha_shop.git")
         self.assertEqual(reserved.returncode, 64)
         self.assertIn("local is not a deploy environment", reserved.stderr)
@@ -824,31 +829,42 @@ class AddProjectTargetTest(ScriptTest):
         self.assertIn(f"deploy target kept: {target} (change it with --target)", again.stdout)
         self.assertTrue(target.read_text().endswith("# edited\n"))
 
-    def test_a_remote_test_target_is_checked_as_a_test_host_and_never_deploys(self):
+    def test_registration_for_tests_and_removal_of_an_obsolete_target(self):
         url = "git@bitbucket.org:example-team/alpha_shop.git"
-        spec = "test=ssh://tests@vm.example/srv/tests"
-        for answer, message in (("1012\n1013\n27.3.1\nwritable\n\n", "needs Docker Engine 28.2 or newer"),
-                                ("1012\n1013\n29.0.0\nwritable\nrsync make \n", "needs rsync make"),
-                                ("1012\n1013\n29.0.0\nnot-writable\n\n", "not writable")):
-            with self.subTest(message=message):
-                refused = self.run_add("--target", spec, url, FAKE_SSH_ANSWER=answer)
-                self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
-                self.assertIn(message, refused.stderr)
-                self.assertFalse((self.root / "srv/projects/alpha_shop/target.test.env").exists())
-        made = self.run_add("--target", spec, url, FAKE_SSH_ANSWER="1012\n1013\n29.0.0\nwritable\n\n")
+        build = self.root / "srv/projects/alpha_shop"
+        refused = self.run_add("--target", "prod=ssh://deploy@vm.example/srv/prod", "--target", "test=local", url)
+        self.assertEqual(refused.returncode, 64)
+        self.assertFalse(build.exists())
+        made = self.run_add("--tests-only", url)
         self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
-        text = (self.root / "srv/projects/alpha_shop/target.test.env").read_text()
-        self.assertIn("DEPLOY_SSH=tests@vm.example\nDEPLOY_PATH=/srv/tests\n", text)
-        self.assertFalse((self.root / "srv/projects/alpha_shop/target.env").exists(), "a project may have only a test target")
+        self.assertTrue((build / "app/.git").is_dir())
+        self.assertEqual(list(build.glob("target*.env")), [])
+        stale = build / "target.test.env"
+        stale.write_text("DEPLOY_CONTEXT=setup-alpha_shop-test\nDEPLOY_SSH=user@vm.example\nDEPLOY_PATH=/srv/tests\n")
+        self.assertEqual(self.run_add(url).returncode, 64, "the old file is no deploy target")
+        self.assertEqual(self.run_add("--tests-only", url).returncode, 0)
+        check = self.run_add("--check", "--remove-target", "test", "alpha_shop")
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertIn("would remove the obsolete", check.stdout)
+        self.assertNotIn("deploy", check.stdout)
+        self.assertTrue(stale.is_file())
         removed = self.run_add("--remove-target", "test", "alpha_shop")
         self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
-        self.assertFalse((self.root / "srv/projects/alpha_shop/target.test.env").exists(), "no shared target.env is needed")
+        self.assertFalse(stale.exists(), "no shared target.env is needed")
+        self.assertFalse(self.ssh_log.exists())
+        self.assertFalse(self.docker_log.exists())
+        self.assertEqual(self.run_add("--target", "local", url).returncode, 0)
+        shared = build / "target.env"
+        stale.symlink_to(shared)
+        self.assertEqual(self.run_add("--remove-target", "test", "alpha_shop").returncode, 65)
+        self.assertTrue(stale.is_symlink())
+        self.assertTrue(shared.is_file())
 
     def test_the_first_contact_warning_of_ssh_is_never_read_as_the_hosts_answer(self):
         """A new host: ssh says "Permanently added … to the list of known hosts" on the first contact only. The probe reads
         the remote script's own output (from its marker), so the first run passes, not only the second."""
         url = "git@bitbucket.org:example-team/alpha_shop.git"
-        for spec, answer, written in (("test=ssh://tests@192.0.2.10/srv/tests", "1001\n1001\n29.10.1\nwritable\n\n", "target.test.env"),
+        for spec, answer, written in (("stage=ssh://deploy@192.0.2.10/srv/stage", "1001\n1001\n29.10.1\nwritable\n", "target.stage.env"),
                                       ("prod=files:ssh://deploy@192.0.2.11/srv/shop", "rsync\nwritable\n", "target.prod.env")):
             for stdout in ("", "1"):
                 with self.subTest(spec=spec, warning_on_stdout=bool(stdout)):

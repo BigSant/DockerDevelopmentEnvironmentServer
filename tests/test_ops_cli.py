@@ -208,5 +208,233 @@ class OpsCliTest(unittest.TestCase):
             self.assertEqual(len(data["sessions"]), 2)
 
 
+class SessionWorkflowTest(unittest.TestCase):
+    def setUp(self):
+        self.cli = load_cli()
+        self.ids = ["ts-aaaaaaaaaaaa", "ts-bbbbbbbbbbbb"]
+        self.sessions = [{
+            "id": sid, "project": "alpha", "host": host, "status": "ready", "db": "dataset:dev",
+            "env_commit": "a" * 40, "shop_commit": "b" * 40, "tests_commit": "c" * 40,
+            "framework_commit": "d" * 40, "setup": {"commit": "e" * 40},
+        } for sid, host in zip(self.ids, ["local", "test-host.example"])]
+        self.runs = {}
+        self.requests = []
+
+    def invoke(self, *args, api=None):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(self.cli, "resolve_connection", return_value=(None, None)), \
+                patch.object(self.cli, "api_request", side_effect=api or self.api), \
+                patch("sys.stdout", out), patch("sys.stderr", err):
+            code = self.cli.main(list(args))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_create_wait_polls_pending_memory_and_preserves_create_result(self):
+        session = self.sessions[0]
+        responses = [(202, {"session": dict(session, status="pending_memory"), "created": True}),
+                     (200, {"session": dict(session, status="creating")}),
+                     (200, {"session": session, "runs": []})]
+
+        def respond(url, token, method, path, body=None, timeout=None):
+            self.requests.append((method, path, body))
+            return responses.pop(0)
+
+        with patch.object(self.cli.time, "sleep"):
+            code, out, err = self.invoke("--json", "create", "alpha", "--db", "dataset:dev", "--env-ref", "main",
+                                         "--shop-ref", "beta", "--ttl-minutes", "90", "--client-run-id", "demo-1",
+                                         "--wait-for-memory", "--wait", api=respond)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {"session": session, "created": True})
+        self.assertEqual(self.requests, [("POST", "/test-sessions", {"project": "alpha", "db": "dataset:dev",
+                                         "env_ref": "main", "shop_ref": "beta", "ttl_minutes": 90,
+                                         "client_run_id": "demo-1", "wait_for_memory": True}),
+                                        ("GET", f"/test-sessions/{self.ids[0]}", None),
+                                        ("GET", f"/test-sessions/{self.ids[0]}", None)])
+
+    def test_session_wait_retries_only_the_status_read_after_a_bad_gateway(self):
+        for command, sid, state, final in (("create", "alpha", "creating", "ready"),
+                                            ("destroy", self.ids[0], "destroying", "destroyed")):
+            methods = []
+            def reply(url, token, method, path, **kwargs):
+                methods.append(method)
+                if len(methods) == 2:
+                    raise self.cli.ApiError(502, "gateway unavailable")
+                return 200, {"session": dict(self.sessions[0], status=state if len(methods) == 1 else final)}
+            with patch.object(self.cli.time, "sleep"):
+                code, out, _ = self.invoke("--json", command, sid, "--wait", api=reply)
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)["session"]["status"], final)
+            self.assertEqual(methods, ["POST" if command == "create" else "DELETE", "GET", "GET"])
+
+    def test_create_keys_are_unique_and_wait_does_not_destroy_on_failure_or_timeout(self):
+        def respond(url, token, method, path, body=None):
+            self.requests.append((method, body))
+            return 202, {"session": dict(self.sessions[0], status="creating" if len(self.requests) == 1 else "failed")}
+
+        code, out, err = self.invoke("create", "alpha", "--wait", "--timeout", "0", api=respond)
+        self.assertEqual(code, 2)
+        self.assertIn(self.ids[0], out)
+        self.assertIn("Timed out", err)
+        self.assertEqual(self.invoke("create", "alpha", "--wait", api=respond)[0], 1)
+        self.assertEqual([method for method, _ in self.requests], ["POST", "POST"])
+        self.assertEqual(len({body["client_run_id"] for _, body in self.requests}), 2)
+        self.assertEqual(set(self.requests[0][1]), {"project", "client_run_id"})
+
+    def test_destroy_wait_uses_only_the_named_session(self):
+        def respond(url, token, method, path, body=None, timeout=None):
+            self.requests.append((method, path, body))
+            return 202, {"session": dict(self.sessions[0], status="destroying" if method == "DELETE" else "destroyed")}
+
+        with patch.object(self.cli.time, "sleep"):
+            code, out, err = self.invoke("destroy", self.ids[0], "--wait", api=respond)
+        self.assertEqual(code, 0, err)
+        self.assertIn("destroyed", out)
+        self.assertEqual(self.requests, [(method, f"/test-sessions/{self.ids[0]}", None) for method in ("DELETE", "GET")])
+
+    def api(self, url, token, method, path, body=None, query=None, timeout=None):
+        self.requests.append((method, path, body))
+        if (method, path) == ("GET", "/test-sessions"):
+            return 200, {"sessions": self.sessions}
+        if (method, path) == ("POST", "/runs"):
+            session = self.sessions[self.ids.index(body["session"])]
+            rid = "run-" + session["id"][3:]
+            commits = {"env": "a" * 40, "shop": "b" * 40, "specs": "c" * 40, "framework": "d" * 40, "setup": "e" * 40}
+            if body.get("tests_ref"):
+                commits["framework"] = "1" * 40
+            if body.get("specs_ref"):
+                commits["specs"] = "2" * 40
+            self.runs[rid] = {
+                **body, "id": rid, "host": session["host"], "project": "alpha", "kind": "run", "test_kind": "e2e",
+                "status": "passed", "executed": True, "release_gate": "fail", "env_commit": commits["env"],
+                "shop_commit": commits["shop"], "tests_commit": commits["framework"] if body.get("tests_ref") else "c" * 40,
+                "specs_commit": commits["specs"], "summary": {"passed": 1},
+                "shard_evidence": {"shard": body["shard"], "complete": True, "passed": True, "not_applicable": False,
+                                   "results": 1, "commits": commits, "selection": "e" * 64, "case_hashes": [rid[-1] * 32]},
+            }
+            return 202, {"run": {"id": rid, "status": "queued"}, "created": True}
+        self.assertEqual(method, "GET")
+        self.assertIn("wait", query)
+        return 200, {"run": self.runs[path.split("/")[-1]]}
+
+    def test_parallel_runs_and_waits_concurrently_without_merging_release_gates(self):
+        both_started, both_polling = threading.Barrier(2, timeout=5), threading.Barrier(2, timeout=5)
+
+        def overlap(url, token, method, path, **kwargs):
+            if method == "POST":
+                both_started.wait()
+            elif path.startswith("/runs/"):
+                both_polling.wait()
+            return self.api(url, token, method, path, **kwargs)
+
+        code, out, err = self.invoke("--json", "parallel", *reversed(self.ids), "--workers", "2",
+                                     "--files", "specs/x.spec.ts", "--projects", "candidate",
+                                     "--tests-ref", "beta", "--specs-ref", "main", api=overlap)
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertTrue(result["all_passed"])
+        self.assertIsNone(result["release_gate"])
+        self.assertEqual([row["release_gate"] for row in result["shards"]], ["fail", "fail"])
+        keys = set()
+        for index, row in enumerate(result["shards"], 1):
+            keys.add(row["client_run_id"])
+            self.assertEqual(self.runs[row["id"]]["session"], self.ids[-index])
+            body = next(body for method, _, body in self.requests if method == "POST" and body["session"] == row["session"])
+            self.assertEqual(body, {"target": "test", "session": self.ids[-index], "shard": f"{index}/2",
+                                    "client_run_id": row["client_run_id"], "workers": 2, "report": "add",
+                                    "files": ["specs/x.spec.ts"], "projects": ["candidate"],
+                                    "tests_ref": "beta", "specs_ref": "main"})
+        self.assertEqual(len(keys), 2)
+
+    def test_parallel_validates_every_session_before_any_post(self):
+        other = self.sessions[1]
+        for change in ({"project": "beta"}, {"host": "local"}, {"status": "creating"}, {"poisoned": True},
+                       {"active_run": "run-aaaaaaaaaaaa"}, {"queue": {"queued": 1}}, {"step": "reset-db"},
+                       {"db": "dataset:beta"}, {"db_backup": {"file": "beta"}}, {"media": {"present": True}},
+                       {"tests_commit": "1" * 40},
+                       {"shop_commit": "2" * 40}, {"framework_commit": None}, {"setup": {"commit": "3" * 40}}):
+            with self.subTest(change=change):
+                self.sessions[1] = {**other, **change}
+                self.assertNotEqual(self.invoke("parallel", *self.ids)[0], 0)
+        for ids in ((self.ids[0],), (self.ids[0], self.ids[0])):
+            self.assertNotEqual(self.invoke("parallel", *ids)[0], 0)
+        self.assertTrue(all(method == "GET" for method, _, _ in self.requests))
+
+    def test_parallel_preserves_sibling_when_submission_fails(self):
+        def refuse(url, token, method, path, **kwargs):
+            if method == "POST" and kwargs["body"]["session"] == self.ids[0]:
+                raise self.cli.ApiError(409, "queue full")
+            return self.api(url, token, method, path, **kwargs)
+
+        code, out, _ = self.invoke("--json", "parallel", *self.ids, "--report", "new", api=refuse)
+        self.assertEqual(code, 1)
+        result = json.loads(out)
+        self.assertFalse(result["all_passed"])
+        self.assertEqual(result["shards"][0]["error"], "queue full")
+        self.assertEqual(result["shards"][1]["status"], "passed")
+        self.assertEqual(next(iter(self.runs.values()))["report"], "new")
+        self.assertFalse(any(method == "DELETE" for method, _, _ in self.requests))
+
+    def test_a_transport_failure_after_submission_keeps_both_ids_and_the_sibling_result(self):
+        def partial(url, token, method, path, **kwargs):
+            if method == "GET" and path.endswith("run-aaaaaaaaaaaa"):
+                raise problem
+            return self.api(url, token, method, path, **kwargs)
+
+        for problem in (TimeoutError("timeout"), self.cli.http.client.IncompleteRead(b""),
+                        json.JSONDecodeError("invalid", "", 0)):
+            code, out, _ = self.invoke("--json", "parallel", *self.ids, api=partial)
+            self.assertEqual(code, 1)
+            rows = json.loads(out)["shards"]
+            self.assertEqual([row["id"] for row in rows], ["run-aaaaaaaaaaaa", "run-bbbbbbbbbbbb"])
+            self.assertTrue(rows[0]["error"])
+            self.assertEqual(rows[1]["status"], "passed")
+
+    def test_local_timeout_keeps_the_accepted_run_ids_and_reports_no_combined_gate(self):
+        def partial(url, token, rid, timeout, quiet):
+            return {"run": {"id": rid, "status": "running"} if rid.endswith("a") else self.runs[rid]}
+
+        with patch.object(self.cli, "poll_run", side_effect=partial):
+            code, out, _ = self.invoke("parallel", *self.ids, "--timeout", "1")
+        self.assertEqual(code, 2)
+        self.assertIn("timed out waiting for run-aaaaaaaaaaaa", out)
+        self.assertIn("run-bbbbbbbbbbbb  passed", out)
+        self.assertIn("No combined release gate", out)
+        self.assertNotIn("All shards passed", out)
+        self.assertEqual(sum(method == "POST" for method, _, _ in self.requests), 2)
+
+    def test_parallel_requires_all_parts_on_matching_revisions_and_some_execution(self):
+        def altered(url, token, method, path, **kwargs):
+            status, data = self.api(url, token, method, path, **kwargs)
+            if method == "GET" and path.startswith("/runs/"):
+                run = data["run"]
+                if mode == "none executed" or (mode == "inapplicable" and run["shard"] == "1/2"):
+                    run.update(executed=False, summary={"skipped": 1})
+                    run["shard_evidence"]["not_applicable"] = True
+                elif run["shard"] == "2/2":
+                    if mode == "different revision":
+                        run["specs_commit"] = run["shard_evidence"]["commits"]["specs"] = "3" * 40
+                    elif mode == "missing evidence":
+                        del run["shard_evidence"]
+                    elif mode == "incomplete":
+                        run["shard_evidence"]["complete"] = False
+                    elif mode == "wrong shard":
+                        run["shard_evidence"]["shard"] = "1/2"
+                    elif mode == "overlap":
+                        run["shard_evidence"]["case_hashes"] = ["a" * 32]
+                    elif mode == "other selection":
+                        run["shard_evidence"]["selection"] = "2" * 64
+                    elif mode == "grep changed":
+                        run["grep"] = "unrelated"
+                    elif mode == "failed":
+                        run.update(status="failed", release_gate="pass")
+            return status, data
+
+        for mode in ("none executed", "different revision", "missing evidence", "incomplete", "wrong shard", "failed",
+                     "other selection", "grep changed", "overlap", "inapplicable"):
+            with self.subTest(mode=mode):
+                code, out, _ = self.invoke("--json", "parallel", *self.ids, "--specs-ref", "main", api=altered)
+                self.assertEqual(code, 0 if mode == "inapplicable" else 1, out)
+                self.assertEqual(json.loads(out)["all_passed"], mode == "inapplicable")
+
+
 if __name__ == "__main__":
     unittest.main()
