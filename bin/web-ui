@@ -8680,7 +8680,9 @@ TESTENV_SCHEMAS = {
         'capacity': {'type': 'boolean', 'description': 'true: no room now (memory, disk, run_active, deploy_locked); retry '
                                                        'later. Absent otherwise: retrying the same request does not help.'},
         'run': {'type': 'string'}, 'session': {'type': 'string'}, 'needed_mb': {'type': 'integer'},
-        'available_mb': {'type': 'integer'}}},
+        'available_mb': {'type': 'integer'},
+        'waiting_sessions': {'type': 'integer', 'minimum': 1,
+                             'description': 'Earlier sessions on this host when queue priority alone causes 409 memory.'}}},
     'Session': {'type': 'object', 'required': ['id', 'project', 'status'], 'properties': {
         'id': {'type': 'string', 'pattern': f'^{TESTENV_SESSION}$'}, 'project': {'type': 'string'},
         'status': {'type': 'string', 'enum': ['pending_memory', 'creating', 'ready', 'failed', 'destroying', 'destroyed', 'expired'],

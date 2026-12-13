@@ -2778,9 +2778,10 @@ def choose_host(free, probes, records, wait):
         pending = None
         try:
             session_gates(limits, creating, memory, disk)
-            if any(item['status'] == 'pending_memory' for item in resident):
+            waiting = sum(item['status'] == 'pending_memory' for item in resident)
+            if waiting:
                 raise Refusal(409, f'earlier sessions are waiting for memory on {name}', 'memory',
-                              available_mb=memory - reserved, needed_mb=needed + limits['TEST_SESSION_RESERVE_MB'])
+                              waiting_sessions=waiting)
         except Refusal as error:
             if wait and error.answer.get('reason') == 'memory':
                 pending = error.answer
@@ -4083,16 +4084,28 @@ def quiesce_db_containers(log, project_name):
 
 def prepare_failure(text):
     """Expose the script, error number and location, without copying SQL or row values into the API."""
-    # Pair the first MySQL diagnostic with the preceding import. Later lines may contain rejected row values.
-    error = re.search(r'(?m)(?:^|\bDatabase load failed:)[ \t]*ERROR[ \t]+([0-9]{3,5})\b'
-                      r'(?: \(([A-Z0-9]{5})\))?(?: at line ([0-9]{1,10})\b)?', text)
-    context = text[:error.start()] if error else text
-    files = re.findall(r'(?im)^[ \t]*(?:(?:loading|importing|applying|SQL \([^()\r\n]+\):|Import:)[ \t]+)?(?:[\w.-]*/)*'
-                       r'([A-Za-z0-9_][\w.-]{0,100}\.sql(?:\.gz)?)[ \t]*\r?$', context)
-    details = files[-1:] if files else []
-    if error:
-        number, state, line = error.groups()
+    # Only the import immediately preceding a load error is evidence. Migrations use a separate write client.
+    script = re.compile(r'(?i)(?:(?:loading|importing|applying|SQL \([^()]+\):|Import:)[ \t]+)?(?:[\w.-]*/)*'
+                        r'([A-Za-z0-9_][\w.-]{0,100}\.sql(?:\.gz)?)')
+    diagnostic = re.compile(r'(?:^|\b(Database (?:load|write|dump) failed|Cannot read the database|'
+                            r'The database is not ready):[ \t]*)ERROR[ \t]+([0-9]{4,5})\b'
+                            r'(?: \(([A-Z0-9]{5})\))?(?: at line ([0-9]{1,10})\b)?')
+    details = []
+    previous = ''
+    for entry in text.splitlines():
+        entry = entry.strip()
+        if not entry:
+            continue
+        error = diagnostic.search(entry)
+        if not error:
+            previous = entry
+            continue
+        operation, number, state, line = error.groups()
+        source = script.fullmatch(previous)
+        if source and operation in (None, 'Database load failed'):
+            details.append(source[1])
         details.append(f'MySQL ERROR {number}' + (f' ({state})' if state else '') + (f' at line {line}' if line else ''))
+        break
     details.append('see the session log')
     return 'make test-prepare failed (' + ', '.join(details) + ')'
 
@@ -7706,6 +7719,9 @@ def reconcile_pending_sessions(floor):
         try:
             root = build_root(data['project'])
             if deploy_running(root):
+                message = 'waiting for deployment to finish'
+                if data.get('pending_memory_reason') != message:
+                    try_update_session(data['project'], data['id'], ('pending_memory',), pending_memory_reason=message)
                 blocked_hosts.add(host)
                 continue
             host_limits = host_settings(host)

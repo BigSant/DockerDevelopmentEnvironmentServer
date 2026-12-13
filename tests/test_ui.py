@@ -1538,6 +1538,7 @@ class WebUiTest(Worker):
                 if "test-sessions" in path or "/runs" in path or "snapshots" in path:
                     self.assertIn("403", operation["responses"], f"{method} {path}")
         self.assertEqual(schemas["Error"]["properties"]["capacity"]["type"], "boolean")
+        self.assertEqual(schemas["Error"]["properties"]["waiting_sessions"]["minimum"], 1)
         self.assertEqual(schemas["Run"]["properties"]["executed"]["type"], "boolean")
         self.assertIn("status", schemas["Run"]["required"])
         cancel = document["paths"]["/api/v1/runs/{run}/cancel"]["post"]

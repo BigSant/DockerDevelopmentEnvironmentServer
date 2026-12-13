@@ -1989,7 +1989,9 @@ create is running too, so a destroy or the timer stops it.
   of failing with `409 memory`. `reconcile` automatically promotes the oldest `pending_memory` session (FIFO per host) to
   `creating` once sufficient RAM frees up. New sessions use another available host or join the back
   of the queue if waiting was requested. A deployment of the oldest waiting project pauses promotion
-  on that host until it finishes. Other hosts continue independently.
+  on that host until it finishes. Other hosts continue independently. Without waiting, a queue can
+  still cause `409 memory` after RAM frees up. In that case `waiting_sessions` gives the number
+  ahead instead of a memory shortfall.
 - **Sentinel-poisoned sessions pause the queue:** if a test run stops with `ISOLATED RUN STOPPED` (isolation sentinel
   check failure), the session is marked `poisoned: true` (with `poisoned_at`, `poisoned_by`, `poisoned_reason`) and queue
   dispatch pauses so queued runs are not burned. The Web UI shows a warning banner with *Reset DB & resume queue* and

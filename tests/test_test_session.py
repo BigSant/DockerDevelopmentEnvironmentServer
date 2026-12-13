@@ -1539,7 +1539,9 @@ class RemoteTargetTest(Base):
         self.assertEqual(place(memory=1, wait=True), ("local", False))
         waiter = {"host": "vm.example", "id": "ts-0123456789ab", "status": "pending_memory"}
         self.assertEqual(place(memory=99000, records=[waiter], wait=True), ("local", False))
-        self.refused(409, place, other=1, records=[waiter], reason="memory")
+        refusal = self.refused(409, place, other=1, records=[waiter], reason="memory")
+        self.assertEqual(refusal["waiting_sessions"], 1)
+        self.assertNotIn("available_mb", refusal)
         self.assertEqual(place(other=1, records=[waiter], wait=True), ("vm.example", True))
         self.assertEqual(place(memory=1, other=1, wait=True), ("vm.example", True))
         self.refused(409, place, memory=1, other=1, reason="memory")
@@ -4613,6 +4615,20 @@ class ResetDbTest(Base):
                 self.assertEqual(self.ts.prepare_failure(text),
                                  f"make test-prepare failed ({filename}, MySQL ERROR 1054 (42S22) at line 4, see the session log)")
 
+    def test_completed_imports_are_not_blamed_for_later_failures(self):
+        seed = "SQL (project): /private/seed.sql\n"
+        for operation in ("Database write failed", "Database dump failed", "Cannot read the database",
+                          "The database is not ready"):
+            message = self.ts.prepare_failure(seed + f"Error: {operation}: ERROR 1146 (42S02) at line 1: private")
+            self.assertEqual(message, "make test-prepare failed (MySQL ERROR 1146 (42S02) at line 1, see the session log)")
+        for stage in ("SQL fixtures completed.", "Dump and after-import SQL completed.", "Data set demo: 2 files",
+                      "==> after-load: private.php", "Import: /private/new.dump"):
+            with self.subTest(stage=stage):
+                self.assertEqual(self.ts.prepare_failure(seed + stage + "\nERROR 500: script failed"),
+                                 "make test-prepare failed (see the session log)")
+                self.assertNotIn("seed.sql", self.ts.prepare_failure(seed + stage + "\nERROR 1062 (23000) at line 4"))
+        self.assertEqual(self.ts.prepare_failure(seed), "make test-prepare failed (see the session log)")
+
     def test_a_failure_once_the_database_was_touched_ends_the_session_with_the_reason(self):
         session = self.ready()
         self.reset(session, worker=False)
@@ -4780,7 +4796,8 @@ class ResetDbTest(Base):
         # With --wait-for-memory: queued as pending_memory with actor & audit.
         alpha_opts = self.ts.parser(False).parse_args(
             ["create", "--project=alpha", "--db=dataset:dev", "--by=token:alpha-bot", "--wait-for-memory"])
-        alpha_s, created = self.ts.create(alpha_opts)
+        with patch.object(self.ts.secrets, "token_hex", return_value="ffffffffffff"):
+            alpha_s, created = self.ts.create(alpha_opts)
         self.assertTrue(created)
         self.assertEqual(alpha_s["status"], "pending_memory")
         self.assertEqual(alpha_s["actor"], "token:alpha-bot")
@@ -4789,7 +4806,9 @@ class ResetDbTest(Base):
         self.assertEqual(self.detached, [], "no create-worker detached while pending_memory")
         beta_opts = self.ts.parser(False).parse_args(
             ["create", "--project=beta", "--db=dataset:dev", "--by=token:beta-bot", "--wait-for-memory"])
-        beta_s, _ = self.ts.create(beta_opts)
+        with patch.object(self.ts.secrets, "token_hex", return_value="000000000000"):
+            beta_s, _ = self.ts.create(beta_opts)
+        self.assertLess(beta_s["id"], alpha_s["id"], "sorting by id would promote the younger session")
         self.assertEqual(beta_s["status"], "pending_memory")
         first = self.ts.find_session(alpha_s["id"])
         self.ts.update_session("beta", beta_s["id"], created_at=first["created_at"])
@@ -4803,6 +4822,7 @@ class ResetDbTest(Base):
         with patch.object(self.ts, "deploy_running", side_effect=lambda root: root.name == "alpha"):
             self.ts.reconcile_pending_sessions(None)
         self.assertEqual(self.detached, [], "a younger waiter cannot bypass an older project during deployment")
+        self.assertEqual(self.ts.find_session(alpha_s["id"])["pending_memory_reason"], "waiting for deployment to finish")
         done = self.ts.reconcile()["reconciled"]
         self.assertIn(f"started pending {alpha_s['id']}", done)
         alpha_after = self.ts.find_session(alpha_s["id"])
