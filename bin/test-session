@@ -166,7 +166,8 @@ REPORT_ZIP_LIMIT = 1024 * 1024 * 1024  # GET /test-sessions/{id}/report.zip: the
 INCOMPRESSIBLE_SUFFIXES = frozenset({'.png', '.jpg', '.jpeg', '.webp', '.webm', '.mp4', '.zip', '.gz', '.woff', '.woff2'})
 CODE_ID = re.compile(r'\[CODE\] ([A-Za-z0-9][A-Za-z0-9._:-]{0,99})')  # a test's id in its title ("[CODE] SHOP-12")
 PATTERN_LIMIT = 1000
-DEFAULTS = {'TEST_SESSION_RESERVE_MB': 2048, 'TEST_SESSION_DISK_MB': 5120, 'TEST_SESSION_TTL_MINUTES': 120,
+DEFAULTS = {'TEST_DATABASE_QUERY_RESERVE_MB': 1280,
+            'TEST_SESSION_RESERVE_MB': 2048, 'TEST_SESSION_DISK_MB': 5120, 'TEST_SESSION_TTL_MINUTES': 120,
             'TEST_SESSION_MAX_MINUTES': 360, 'TEST_RUN_TIMEOUT_MINUTES': 60, 'TEST_RUN_MEMORY_MB': 1024, 'TEST_RUN_CPUS': 2,
             'TEST_RUN_CPUS_MAX': 8,
             'TEST_RUN_DISK_MB': 1024, 'TEST_RUN_ARTIFACTS_MB': 200, 'TEST_RUNS_TOTAL_MB': 2048, 'TEST_RUN_KEEP_DAYS': 7,
@@ -301,6 +302,9 @@ SETTING_TEXTS = {
     'TEST_MAILPIT_CPUS': 'CPUs of a session\'s mailpit container (0.05–64); a session takes the value at its create.',
     'TEST_MOCK_CPUS': 'CPUs of a session\'s mock (WireMock) container (0.05–64); a session takes the value at its create.',
     'TEST_PHP_MEMORY_MB': 'Memory (MB) of a session\'s php-fpm container (64–65536); the memory gate counts it.',
+    'TEST_DATABASE_QUERY_RESERVE_MB': 'Target space in the database container for queries, temporary tables and '
+                                      'connections (MB, default 1280). The buffer pool uses at most half the limit. '
+                                      'Set 0 to use the half limit without an extra reserve.',
     'TEST_DATABASE_MEMORY_MB': 'Memory (MB) of a session\'s database container (64–65536); the memory gate counts it.',
     'TEST_WEBSERVER_MEMORY_MB': 'Memory (MB) of a session\'s web server container (64–65536); the memory gate counts it.',
     'TEST_PROXY_MEMORY_MB': 'Memory (MB) of a session\'s proxy container (64–65536); the memory gate counts it.',
@@ -2856,9 +2860,11 @@ def session_env(limits, content, data=None):
     memory = session_memory(limits)
     # Leave room for concurrent imports, temporary tables and connections. InnoDB rounds up to
     # 128 MB chunks, in groups of eight for pools of at least 1 GB.
-    half = memory['DATABASE'] // 2
-    chunk = 1024 if half >= 1024 else 128
-    pool = max(64, half // chunk * chunk)
+    database = memory['DATABASE']
+    reserve = limits['TEST_DATABASE_QUERY_RESERVE_MB']
+    target = min(database // 2, max(256, database - reserve))
+    chunk = 1024 if target >= 1024 else 128
+    pool = max(64, target // chunk * chunk)
     lines = ['TEST_TLS=self-signed', 'TEST_HOST_ROUTE=off', 'CRON_SCHEDULE=off', f'CACHE_MODE={cache_mode(limits)}',
              f'DATABASE_BUFFER_POOL={pool}M',
              *[f'{name}_MEMORY={size}m' for name, size in memory.items() if name != 'DOCTRINE'],

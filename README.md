@@ -1935,9 +1935,12 @@ from the build root's own copies (else their remotes), and `content/`. Its `env/
 mailpit 256 MB (it keeps a run's mails: at 64 MB a long run restarted it 16 times), mock 1024 MB (WireMock's request
 journal grows with a run, and 512 MB with half a CPU restarted it under a design-matrix run); the other optional services 64–128 MB, fixed; Playwright `TEST_RUN_MEMORY_MB` (1024): 4960
 MB in all with the defaults and setup's 512 MB Doctrine runner. The memory gate and the check of the final model count
-the configured values. New sessions set `DATABASE_BUFFER_POOL` to half of the database limit, rounded down to
-128 MB chunks below 1 GB or whole GB above it, with a 64 MB minimum. This leaves space for concurrent queries,
-temporary tables and connections within the existing limit. A project's database configuration can override it.
+the configured values. For new sessions, `TEST_DATABASE_QUERY_RESERVE_MB` (default 1280) leaves room inside the
+database limit for temporary tables, queries and connections. The runner subtracts this target from the limit,
+keeps at least 256 MB for the pool when space allows and caps the result at half the limit. It rounds
+`DATABASE_BUFFER_POOL` down to 128 MB chunks below 1 GB or whole GB above it, with a 64 MB minimum.
+For example, a 1664 MB database gets a 384 MB pool. Set the reserve to 0 for the previous half-limit policy.
+The container limit and host admission budget stay the same. A project's database configuration can override the pool.
 CPUs, each a Test setting `TEST_<SERVICE>_CPUS`: PHP `TEST_PHP_CPUS` (1) and database
 `TEST_DATABASE_CPUS` (1) in whole CPUs (1–64), web server 0.5, proxy, cron and mailpit 0.25, mock 1 (0.05–64); the
 rest 0.25 each, fixed; Playwright `TEST_RUN_CPUS` (2, scaled per run to `workers + 1` up to `TEST_RUN_CPUS_MAX`, default

@@ -660,13 +660,25 @@ class GateTest(Base):
     """9, 13: limits that agree, gates that fail closed and run before every run."""
 
     def test_test_database_reserves_room_for_queries_without_increasing_the_container_limit(self):
-        for memory, pool in ((768, 384), (1408, 640), (1664, 768), (2048, 1024), (3072, 1024), (4096, 2048)):
+        for memory, pool in ((64, 64), (256, 128), (768, 256), (1408, 256), (1664, 384),
+                             (2048, 768), (2304, 1024), (3072, 1024), (4096, 2048)):
             with self.subTest(memory=memory):
                 limits = dict(self.ts.settings(), TEST_DATABASE_MEMORY_MB=memory)
                 text = self.ts.session_env(limits, self.root / "content")
                 self.assertIn(f"DATABASE_MEMORY={memory}m\n", text)
                 self.assertIn(f"DATABASE_BUFFER_POOL={pool}M\n", text)
                 self.assertEqual(self.ts.session_memory_mb(limits), 4960 - 768 + memory)
+
+    def test_query_reserve_is_configurable_and_cannot_exhaust_a_small_database(self):
+        for reserve, expected in ((0, 768), (896, 768), (1100, 512), (65536, 256)):
+            with self.subTest(reserve=reserve):
+                self.config(f"TEST_DATABASE_MEMORY_MB=1664\nTEST_DATABASE_QUERY_RESERVE_MB={reserve}\n")
+                limits = self.ts.settings()
+                text = self.ts.session_env(limits, self.root / "content")
+                self.assertIn(f"DATABASE_BUFFER_POOL={expected}M\n", text)
+                self.assertIn("DATABASE_MEMORY=1664m\n", text)
+                self.assertEqual(self.ts.session_memory_mb(limits), 4960 - 768 + 1664)
+        self.assertIsNotNone(self.ts.setting_problem("TEST_DATABASE_QUERY_RESERVE_MB", "-1"))
 
     def test_the_session_estimate_is_the_sum_of_the_limits_it_writes(self):
         limits = self.ts.settings()
