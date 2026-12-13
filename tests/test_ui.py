@@ -333,6 +333,7 @@ class ServerStatusTest(Worker):
 
     def test_the_overview_comes_from_the_build_roots_docker_and_systemd(self):
         self.library.mkdir()
+        (self.tree.projects / "alpha_shop/target.test.env").write_text("DEPLOY_SSH=user@vm.example\n")
         (self.library / "install.env").write_text(f"VERSION=v0.4.0\nCHECKOUT={ROOT}\nADMIN={getpass.getuser()}\n")
         result = self.status()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -343,6 +344,9 @@ class ServerStatusTest(Worker):
         self.assertEqual((alpha["repository"], alpha["branch"], alpha["project_name"]),
                          ("git@bitbucket.org:example-team/alpha_shop.git", "main", "alpha"))
         self.assertEqual(alpha["targets"]["all"]["DEPLOY_CONTEXT"], "default")
+        self.assertNotIn("test_target", alpha)
+        self.assertNotIn("test", alpha["targets"])
+        self.assertNotIn("test", alpha["target_files"])
         prod = alpha["environments"]["prod"]
         self.assertEqual(prod["deploys"]["last"], {"ref": "v1.0.0", "commit": "a" * 12, "at": 1791275400,
                                                    "rollback": True, "failed": None, "branch": None})
@@ -939,7 +943,6 @@ API_ONLY_REQUEST_FIELDS = {
     ('/runs', 'target'): None, ('/runs', 'project'): None, ('/runs', 'session'): None,  # replaced below: hidden fields
     ('/setup/update', 'check'): 'the web previews every action with its --check before Run',
     ('/server/update', 'check'): 'the web previews every action with its --check before Run',
-    ('/projects/{project}/targets', 'check'): 'the web previews every action with its --check before Run',
     ('/projects/{project}/branch', 'check'): 'the web previews every action with its --check before Run',
 }
 for _key in [key for key, why in API_ONLY_REQUEST_FIELDS.items() if why is None]:
@@ -949,7 +952,7 @@ for _key in [key for key, why in API_ONLY_REQUEST_FIELDS.items() if why is None]
 # action run from the web. {session}, {run}, {project} and {job} are the fixture's.
 WEB_COUNTERPARTS = {
     ('GET', '/test-sessions'): ('page', '/testenv'),
-    ('POST', '/test-sessions'): ('action', '/testenv/project/{project}?none', 'testenv-create'),
+    ('POST', '/test-sessions'): ('action', '/testenv/project/{project}', 'testenv-create'),
     ('GET', '/test-sessions/{session}'): ('page', '/testenv/sessions/{session}'),
     ('GET', '/test-sessions/{session}/report'): ('page', '/testenv/sessions/{session}/report'),
     ('GET', '/test-sessions/{session}/report.zip'): ('link', '/testenv/sessions/{session}', '/testenv/sessions/{session}/report.zip'),
@@ -974,8 +977,7 @@ WEB_COUNTERPARTS = {
     ('GET', '/setup/update/{job}'): ('job', '/job/{job}'),
     ('POST', '/server/update'): ('action', '/update', 'update'),
     ('GET', '/server/update/{job}'): ('job', '/job/{job}'),
-    ('GET', '/projects/{project}/targets'): ('link', '/project/{project}', 'Set the test target'),
-    ('POST', '/projects/{project}/targets'): ('action', '/project/{project}', 'project-target'),
+    ('GET', '/projects/{project}/targets'): ('link', '/project/{project}', 'Target file'),
     ('GET', '/projects/{project}/targets/{job}'): ('job', '/job/{job}'),
     ('POST', '/projects/{project}/branch'): ('action', '/project/{project}', 'project-branch'),
     ('GET', '/projects/{project}/branch/{job}'): ('job', '/job/{job}'),
@@ -1522,6 +1524,12 @@ class WebUiTest(Worker):
         self.assertEqual(sorted(document["paths"]), sorted({"/api/v1" + route for route in routes} | {"/api/v1" + route for _, route in writes}))
         self.assertEqual(sorted(document["paths"]["/api/v1/test-sessions/{session}"]), ["delete", "get"])
         schemas = document["components"]["schemas"]
+        self.assertEqual(list(document["paths"]["/api/v1/projects/{project}/targets"]), ["get"])
+        self.assertNotIn("test", schemas["Targets"]["properties"])
+        self.assertNotIn("test", schemas["Targets"]["required"])
+        self.assertNotIn("host", schemas["SessionRequest"]["properties"])
+        self.assertIn("host", schemas["Session"]["properties"])
+        self.assertIn("no_test_host", schemas["Error"]["properties"]["reason"]["enum"])
         self.assertTrue({"cancelled", "deploy_locked", "client_run_id_conflict", "tombstones_full"} <=
                         set(schemas["Error"]["properties"]["reason"]["enum"]))
         self.assertIn("cancelling", schemas["Run"]["properties"]["status"]["enum"])
@@ -1530,6 +1538,7 @@ class WebUiTest(Worker):
                 if "test-sessions" in path or "/runs" in path or "snapshots" in path:
                     self.assertIn("403", operation["responses"], f"{method} {path}")
         self.assertEqual(schemas["Error"]["properties"]["capacity"]["type"], "boolean")
+        self.assertEqual(schemas["Error"]["properties"]["waiting_sessions"]["minimum"], 1)
         self.assertEqual(schemas["Run"]["properties"]["executed"]["type"], "boolean")
         self.assertIn("status", schemas["Run"]["required"])
         cancel = document["paths"]["/api/v1/runs/{run}/cancel"]["post"]
@@ -1544,18 +1553,8 @@ class WebUiTest(Worker):
         self.assertEqual(document["paths"]["/api/v1/projects/{project}"]["get"]["parameters"][0]["name"], "project")
 
     def test_the_test_environments_api_needs_its_own_permission_and_logs_every_change(self):
-        build = self.tree.projects / "alpha_shop"
-        (build / "app/env/stage.env.example").write_text("DOMAIN=stage.alpha.example\n")  # of the trusted commit
-        for arguments in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "x"],
-                          ["update-ref", "refs/remotes/origin/master", "HEAD"],
-                          ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master"],
-                          ["remote", "add", "origin", str(build)]):  # a build root's origin (a session's create fetches it)
-            subprocess.run(["git", "-C", str(build), *arguments], check=True, capture_output=True)
-        (self.root / "tsproc").mkdir()
-        (self.root / "tsproc/meminfo").write_text("MemAvailable: 9000000 kB\n")
-        (self.root / "tsbin").mkdir()
-        (self.root / "tsbin/git").write_text('#!/bin/sh\ncase " $* " in *" clone "*) sleep 60;; esac\nexec /usr/bin/git "$@"\n')
-        (self.root / "tsbin/git").chmod(0o755)
+        self.prepare_testenv()
+        (self.root / "config/test-sessions.env").unlink()  # no acceptance of local sessions on this host
         reader, _ = self.new_token("reader", [self.agents_group(projects="view")])
         self.assertEqual(self.api_call("/api/v1/test-sessions", reader)[0], 403)
         self.assertEqual(self.api_call("/api/v1/runs", reader, method="POST")[0], 403)
@@ -1571,6 +1570,12 @@ class WebUiTest(Worker):
         self.assertEqual((status, body), (200, {"sessions": []}))
         self.assertEqual(self.api_call("/api/v1/test-sessions", watcher, method="POST")[0], 403)
         post = lambda path, body, method="POST": self.json_call(method, path, viewer, body)
+        for field in ("host", "target", "test_host"):
+            status, _, answer = post("/api/v1/test-sessions", {"project": "alpha_shop", field: "local"})
+            self.assertEqual(status, 400, answer)
+            self.assertIn("automatically", answer["error"])
+        self.assertEqual(post("/api/v1/test-sessions?host=local", {"project": "alpha_shop"})[0], 400)
+        self.assertEqual(self.sudo_calls("test-session create"), [])
         status, _, answer = post("/api/v1/test-sessions", {"project": "alpha_shop", "db": "backup:demo"})
         self.assertEqual((status, answer.get("reason")), (409, "no_backup"), "a backup session needs a backup here")
         status, _, answer = post("/api/v1/test-sessions", {"project": "alpha_shop", "db": "backup:prod"})
@@ -2155,8 +2160,8 @@ class WebUiTest(Worker):
         self.assertIn("served also as: 10.8.0.20, tests.local", result.stdout)
 
     # --- Test environments in the web UI ---
-    def testenv_fixture(self):
-        """A trusted build root (git, origin/HEAD) and test-session's /proc and git, as the API test has them."""
+    def prepare_testenv(self):
+        """A trusted build root (git, origin/HEAD) and test-session's /proc, git and setup capabilities."""
         build = self.tree.projects / "alpha_shop"
         (build / "app/env/stage.env.example").write_text("DOMAIN=stage.alpha.example\n")
         for arguments in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "x"],
@@ -2173,7 +2178,8 @@ class WebUiTest(Worker):
         (self.root / "config/test-sessions.env").write_text("TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk\n")
         # setup's capabilities, as bin/test-session asks them (make -f setup/docker/project.mk setup-capabilities).
         (self.tree.root / "setup/docker").mkdir(parents=True, exist_ok=True)
-        (self.tree.root / "setup/docker/project.mk").write_text("setup-capabilities:\n\t@echo test-session-v7 media-set-v1 e2e-shop-source-v1\n")
+        (self.tree.root / "setup/docker/project.mk").write_text(
+            "setup-capabilities:\n\t@echo test-session-v7 media-set-v1 e2e-shop-source-v1 test-from-backup-v1\n")
 
     def user_with(self, name, **levels):
         """A user in a group of its own with these section levels: (login, its CSRF token)."""
@@ -2195,7 +2201,7 @@ class WebUiTest(Worker):
         return directory
 
     def test_the_test_environments_pages_follow_the_section_permission(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         nobody, _ = self.user_with("nobody", overview="view")
         status, _, body = self.request("GET", "/testenv", login=nobody)
         self.assertEqual(status, 403)
@@ -2222,7 +2228,12 @@ class WebUiTest(Worker):
                                                            "original:TEST_BUILD_CACHE_GB": ""}, login=maker)[0], 403)
 
     def test_a_session_is_created_from_the_page_through_the_apis_own_request(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
+        # A session already occupies the remote host. The server should allocate the local host.
+        self.write_session(host="vm.example", remote={"host": "vm.example", "ssh": "user@vm.example", "path": "/srv/tests"})
+        self.stub("ssh", 'exit 1\n')
+        (self.root / "config/test-sessions.env").write_text("TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk\n"
+                                                           "TEST_HOSTS=ssh://user@vm.example/srv/tests local\n")
         form = {"action": "testenv-create", "project": "alpha_shop", "dataset": "dev", "ttl": "30"}
         web_ui = load_web_ui()
         self.assertEqual(web_ui.plan_testenv_create({"project": "alpha_shop", "db": "backup:stage"}, None).body["db"], "backup:stage")
@@ -2231,6 +2242,7 @@ class WebUiTest(Worker):
         self.assertEqual(self.request("POST", "/preview", {**form, "csrf": self.csrf()},
                                       headers={"Origin": "https://attacker.example"})[0], 403)
         for bad, message in (({"project": "--help"}, "Project"), ({"dataset": "../x"}, "Data set"),
+                             ({"host": "local"}, "automatically"),
                              ({"env_ref": "a..b"}, "Environment ref"), ({"ttl": "x"}, "TTL")):
             with self.subTest(bad=bad):
                 status, _, body = self.request("POST", "/preview", {**form, **bad, "csrf": self.csrf()})
@@ -2244,18 +2256,22 @@ class WebUiTest(Worker):
         pending = re.search(r'name="pending" value="([^"]+)"', body)[1]
         status, headers, body = self.request("POST", "/run", {"csrf": self.csrf(), "pending": pending})
         self.assertEqual(status, 303, body)
-        self.assertEqual(headers["Location"], "/testenv/project/alpha_shop")
+        self.assertRegex(headers["Location"], r"^/testenv/project/alpha_shop\?session=ts-[a-f0-9]{12}$")
         self.assertTrue(self.sudo_calls("test-session create"))
         audit = self.log.read_text()
         self.assertIn("user=user:admin client=127.0.0.1 testenv POST /test-sessions project=alpha_shop db=dataset:dev (asked)", audit)
         self.assertIn("create project=alpha_shop db=dataset:dev id=ts-", audit)
-        status, _, body = self.request("GET", "/testenv/project/alpha_shop")
+        status, _, body = self.request("GET", headers["Location"])
         self.assertIn("creating", body)
+        sid = headers["Location"].split("session=")[1]
+        self.assertIn(f'name="session" value="{sid}"', body)
+        self.assertIn("vm.example", body)
+        self.assertIn('data-label="Host">local</td>', body)
         self.assertIn('name="action" value="testenv-destroy"', body, "a live session: destroy and extend")
         self.assertEqual(self.request("POST", "/run", {"csrf": self.csrf(), "pending": pending})[0], 400, "single use")
 
     def test_a_database_reset_has_its_form_its_route_and_the_errors_of_the_helper(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         self.write_session(status="creating")
         status, _, body = self.request("GET", "/testenv/project/alpha_shop")
         self.assertNotIn('value="testenv-reset-db"', body, "the form is not offered before the session is ready")
@@ -2296,7 +2312,7 @@ class WebUiTest(Worker):
                                                         {"{session}": "ts-0123456789ab"}, {}, None, "t")[0], code)
 
     def test_a_report_and_a_log_are_rendered_safely(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         hostile = '<script>alert(1)</script><img src=x onerror=alert(2)>'
         directory = self.write_run("run-0123456789ab", error=hostile, grep=hostile, created_by=hostile,
                                    errors=[hostile], artifacts=[{"name": "001-trace.zip", "size": 3, "content_type": "application/zip"}],
@@ -2335,7 +2351,7 @@ class WebUiTest(Worker):
             self.assert_board_cells_labelled(self.request("GET", path)[2])
 
     def test_runs_page_by_page_and_a_cancel_is_previewed(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         for number in range(25):
             directory = self.write_run(f"run-{number:012x}", status="running" if number == 24 else "passed")
             os.utime(directory / "run.json", (1700000000 + number, 1700000000 + number))
@@ -2362,13 +2378,21 @@ class WebUiTest(Worker):
         self.assertIn("&quot;files&quot;: [", body)
 
     def test_the_test_settings_are_an_administrators_and_checked_by_test_session(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         status, _, body = self.request("GET", "/testenv/settings")
         self.assertEqual(status, 200, body)
-        for text in ("TEST_HOST_ROLE", "TEST_BUILD_CACHE_GB", "TEST_RUN_MEMORY_MB", "TEST_URL_ALPHA_SHOP_STAGE",
+        for text in ('name="setting:TEST_HOSTS"', "TEST_HOST_ROLE", "TEST_BUILD_CACHE_GB", "TEST_RUN_MEMORY_MB", "TEST_URL_ALPHA_SHOP_STAGE",
                      "TEST_TRUSTED_REFS_ALPHA_SHOP", "UI_ALLOWED_HOSTS", "sudo SETUP_SERVER_TESTS_MEMORY=12G bin/install-ui"):
             self.assertIn(text, body)
         self.assertIn('name="original:TEST_SESSIONS_SHARE_PRODUCTION_HOST" value="accept-risk"', body)
+        hosts = "local ssh://user@vm.example/srv/tests"
+        status, _, preview = self.preview("testenv-settings", **{"setting:TEST_HOSTS": hosts.replace(" ", "\r\n"), "original:TEST_HOSTS": ""})
+        self.assertEqual(status, 200, preview)
+        self.assertIn(f"TEST_HOSTS={hosts}", preview)
+        self.assertEqual(self.preview("testenv-settings", **{"setting:TEST_HOSTS": hosts.replace(" ", "\r\n"),
+                                                             "original:TEST_HOSTS": hosts})[0], 400, "whitespace alone is unchanged")
+        pool = "\n".join(f"ssh://user@vm-{n}.example/srv/tests" for n in range(32))
+        self.assertEqual(self.preview("testenv-settings", **{"setting:TEST_HOSTS": pool})[0], 200)
         self.assertEqual(self.preview("testenv-settings", **{"setting:TEST_BUILD_CACHE_GB": "", "original:TEST_BUILD_CACHE_GB": ""})[0],
                          400, "nothing changed")
         status, _, body = self.preview("testenv-settings", **{"setting:TEST_BUILD_CACHE_GB": "20", "original:TEST_BUILD_CACHE_GB": ""})
@@ -2390,7 +2414,7 @@ class WebUiTest(Worker):
         return directory
 
     def test_a_sessions_page_and_its_unified_report_by_category(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         directory = self.write_session()
         results = directory / "repo/app/.generated/test/data/playwright"
         (results / "report").mkdir(parents=True)
@@ -2454,7 +2478,7 @@ class WebUiTest(Worker):
         self.assertIn("there is no session ts-00000000000f", body)
 
     def test_security_tab_shows_reported_risk_and_test_evidence_separately(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         directory = self.write_session()
         results = directory / "repo/app/.generated/test/data/playwright/report"
         results.mkdir(parents=True)
@@ -2503,7 +2527,7 @@ class WebUiTest(Worker):
         self.assertIn("CWE-9999", self.request("GET", path + "?view=security&cwes=200")[2])
 
     def test_a_failed_creates_diagnostics_are_shown_with_its_session(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         directory = self.write_session(status="failed", step="test-prepare", error="make test-prepare failed",
                                        ended_at=int(time.time()), diagnostics={
                                            "step": "test-prepare", "error": "make test-prepare failed",
@@ -2542,7 +2566,7 @@ class WebUiTest(Worker):
         self.assertEqual(answer["session"]["diagnostics"]["step"], "test-prepare")
 
     def test_a_ready_sessions_shop_logs_have_a_page_and_an_api_route_for_manage(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         (self.root / "tsbin/docker").write_text(
             "#!/bin/sh\ncase \"$1\" in ps) echo c1;; inspect) printf '/alpha-x-test-php-fpm\\trunning\\t0\\tfalse\\t0\\t2026-12-09T09:00:00Z\\n';;\n"
             "logs) echo '2026-12-09T10:05:00.000000000Z PHP Fatal error:  Uncaught <i>x</i>';; esac\n")
@@ -2613,7 +2637,7 @@ class WebUiTest(Worker):
         self.assertEqual(sorted(item["name"] for item in shown["parameters"]), ["level", "lines", "session", "since"])
 
     def test_the_run_form_has_the_shared_frameworks_fields_and_the_run_page_its_answers(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         self.write_session(framework=True, autotest_prepared_at=1700000300, setup={"commit": "a" * 40, "tag": "v10.4.0"},
                            setup_rebuilt=True, ready_at=1700000400, shop_dropped={"symlink": 2},
                            media={"set": "dev", "present": True, "created_at": "2026-12-01T10:00:00Z", "files": 42},
@@ -2672,10 +2696,10 @@ class WebUiTest(Worker):
 
     def test_every_testenv_route_and_request_field_has_a_web_counterpart(self):
         web_ui = load_web_ui()
-        self.testenv_fixture()
+        self.prepare_testenv()
         places = {"{project}": "alpha_shop", "{session}": "ts-0123456789ab", "{run}": "run-0123456789ab",
                   "{running}": "run-0123456789ac"}
-        pages = {"/testenv/project/alpha_shop?none": self.request("GET", "/testenv/project/alpha_shop")[2]}  # no session yet
+        pages = {}
         directory = self.write_session(diagnostics={"step": "build", "containers": []}, poisoned=True,
                                        poisoned_at=1765274400, poisoned_by="run-0123456789ab",
                                        poisoned_reason="ISOLATED RUN STOPPED: sentinel changed")
@@ -2742,7 +2766,7 @@ class WebUiTest(Worker):
             self.assertIn(field, requests[route]["properties"], f"API_ONLY_REQUEST_FIELDS: {route} has no field {field}")
 
     def test_poisoned_session_banner_and_resume_endpoint(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         self.write_session(poisoned=True, poisoned_at=1765274400, poisoned_by="run-0123456789ab",
                            poisoned_reason="ISOLATED RUN STOPPED: sentinel mismatch")
         for path in ("/testenv/project/alpha_shop", "/testenv/sessions/ts-0123456789ab"):
@@ -2762,7 +2786,7 @@ class WebUiTest(Worker):
         self.assertFalse(data["session"]["poisoned"])
 
     def test_project_scoped_tokens_actor_audit_and_pending_memory_ui(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         self.write_session(status="pending_memory", step="waiting for memory",
                            pending_memory_reason="not enough memory: 2000 MB available, 6496 MB needed")
         for path in ("/testenv/project/alpha_shop", "/testenv/sessions/ts-0123456789ab"):
@@ -2804,7 +2828,7 @@ class WebUiTest(Worker):
         self.assertEqual(code, 200, ok)
 
     def test_shard_form_preview_and_run_page_display(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         self.write_session()
         status, _, body = self.preview("testenv-run", project="alpha_shop", target="test", session="ts-0123456789ab",
                                        shard="2/4")
@@ -2838,7 +2862,7 @@ class WebUiTest(Worker):
         self.assertTrue(any("Docker networks are free" in item["text"] and item["level"] == "bad" for item in answer["attention"]))
 
     def test_a_snapshot_a_runs_whole_log_and_the_deploy_branch_from_the_pages(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         self.write_session()
         status, _, body = self.preview("testenv-snapshot", project="alpha_shop", target="test", session="ts-0123456789ab",
                                        path="/cart?step=2")
@@ -2872,7 +2896,7 @@ class WebUiTest(Worker):
         self.assertTrue(self.sudo_calls("add-project --check --deploy-branch release --name alpha_shop"))
 
     def test_a_busy_sessions_extensions_limit_and_queue_are_shown(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         moment = int(time.time())
         (self.root / "config/test-sessions.env").write_text("TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk\n"
                                                              "TEST_SESSION_BUSY_MAX_MINUTES=480\n")
@@ -2897,7 +2921,7 @@ class WebUiTest(Worker):
         self.assertIn("TEST_SESSION_BUSY_MAX_MINUTES", self.request("GET", "/testenv/settings")[2])
 
     def test_a_runs_timing_and_a_tests_history_are_pages(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         tests = [{"test_id": f"home.spec.ts › [CODE] HOME-{number} opens", "id": f"HOME-{number}", "file": "home.spec.ts",
                   "title": f"[CODE] HOME-{number} opens <b>", "status": "passed", "duration_ms": 1000 * (number + 1),
                   "timing": {"totalMs": 1000 * (number + 1), "lockWaitMs": 100 * number, "source": "framework",
@@ -2928,8 +2952,8 @@ class WebUiTest(Worker):
         shown = self.api_call("/api/v1/runs/run-0123456789ab?timing_sort=wait", token)[2]["run"]
         self.assertEqual((shown["timing"]["sort"], shown["timing"]["tests"][0]["id"]), ("wait", "HOME-24"))
 
-    def test_a_second_session_is_a_clear_refusal_on_the_page_and_in_the_api(self):
-        self.testenv_fixture()
+    def test_a_session_is_refused_when_the_only_host_already_has_this_project(self):
+        self.prepare_testenv()
         self.write_session()
         status, _, body = self.preview("testenv-create", project="alpha_shop", dataset="dev")
         self.assertEqual(status, 200, body)
@@ -2938,9 +2962,9 @@ class WebUiTest(Worker):
         status, _, body = self.request("POST", "/run", {"csrf": self.csrf(), "pending": pending})
         self.assertLess(time.monotonic() - moment, 20, "at once, not after the build root's fetch")
         self.assertEqual(status, 409, body)
-        self.assertIn("alpha_shop has a test session already (ts-0123456789ab, ready)", body)
+        self.assertIn("session_exists", body)
         self.assertIn('<a href="/testenv/sessions/ts-0123456789ab">ts-0123456789ab</a>', body)
-        self.assertIn("one live session per project", body)
+        self.assertNotIn("one live session per project", body)
         token, _ = self.new_token("agent", [self.agents_group(testenv="manage")])
         status, _, answer = self.json_call("POST", "/api/v1/test-sessions", token, {"project": "alpha_shop", "db": "dataset:dev"})
         self.assertEqual((status, answer["reason"], answer["session"]), (409, "session_exists", "ts-0123456789ab"))
@@ -2949,7 +2973,7 @@ class WebUiTest(Worker):
         for route, refusal in (("/runs", {"error": "x", "status": 409, "reason": "client_run_id_conflict", "run": "run-0123456789ab"}),
                                ("/test-sessions", {"error": "x", "status": 503, "reason": "cleanup_pending", "session": "ts-0123456789ab"})):
             with self.subTest(route=route), patch.object(web_ui, "test_session_helper", lambda *a, **k: (refusal["status"], refusal)):
-                self.assertEqual(web_ui.testenv_request("POST", route, {}, {}, {"project": "alpha_shop", "target": "stage"},
+                self.assertEqual(web_ui.testenv_request("POST", route, {}, {}, {"project": "alpha_shop"},
                                                         "user:admin")[0], refusal["status"])
             with patch.object(web_ui, "test_session_helper", lambda *a, **k: (404, {"error": "x", "status": 404, "run": "run-1"})):
                 self.assertEqual(web_ui.testenv_request("POST", "/runs/{run}/cancel", {"{run}": "run-0123456789ab"}, {}, {},
@@ -2958,7 +2982,7 @@ class WebUiTest(Worker):
                                                         "user:admin")[0], 404)
 
     def test_a_running_runs_failures_so_far_are_on_its_page(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         directory = self.write_session()
         (directory / "repo/app").mkdir(parents=True)
         (directory / "repo/app/Makefile").write_text("")
@@ -2982,7 +3006,7 @@ class WebUiTest(Worker):
         self.assert_board_cells_labelled(body)
 
     def test_a_stopped_run_is_continued_and_its_failures_rerun_from_its_page(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         self.write_run("run-0123456789ab", status="timed_out", not_run=3,
                        tests_counts={"failed": 1, "timedOut": 1, "interrupted": 0, "flaky": 0, "skipped": 4, "passed": 0})
         status, _, body = self.request("GET", "/testenv/runs/run-0123456789ab")
@@ -3015,8 +3039,8 @@ class WebUiTest(Worker):
         self.assertNotIn('name="rerun_not_run"', self.request("GET", "/testenv/runs/run-0123456789ab", login=watcher)[2],
                          "view: no action")
 
-    def test_the_tests_pages_say_where_a_session_runs_and_check_the_test_server(self):
-        self.testenv_fixture()
+    def test_the_tests_pages_show_the_assigned_host_and_only_admins_can_probe_the_pool(self):
+        self.prepare_testenv()
         directory = self.tree.root / "test-sessions/alpha_shop"
         directory.mkdir(parents=True)
         (directory / "session.json").write_text(json.dumps({
@@ -3027,16 +3051,76 @@ class WebUiTest(Worker):
         self.assertEqual(status, 200, body)
         self.assertIn("vm.example", body)
         self.assertIn("cannot be reached &lt;b&gt;x&lt;/b&gt;", body)
-        self.assertIn('href="/testenv/project/alpha_shop/check"', body)
-        watcher, _ = self.user_with("watcher", testenv="view")
-        self.assertEqual(self.request("GET", "/testenv/project/alpha_shop/check", login=watcher)[0], 403)
-        status, _, body = self.request("GET", "/testenv/project/alpha_shop/check")
+        self.assertNotIn("/check", body)
+        self.assertEqual(self.request("GET", "/testenv/project/alpha_shop/check")[0], 404)
+        self.assertIn('href="/testenv/settings/check"', self.request("GET", "/testenv/settings")[2])
+        manager, _ = self.user_with("manager", testenv="manage")
+        self.assertEqual(self.request("GET", "/testenv/settings/check", login=manager)[0], 403)
+        self.assertEqual(self.sudo_calls("test-session check-host"), [])
+        status, _, body = self.request("GET", "/testenv/settings/check")
         self.assertEqual(status, 200, body)
-        self.assertIn("this host", body, "no target.test.env: this host (TEST_TARGET_DEFAULT=local)")
+        self.assertIn("<h2>local</h2>", body)
+        self.assertEqual(self.sudo_calls("test-session check-host"), [f"-n {self.library}/bin/test-session check-host"])
+        self.assert_board_cells_labelled(body)
+        page = load_web_ui().Page("admin", "t", {})
+        body = page.testenv_check({"hosts": [
+            {"host": "local", "checks": [{"name": "memory", "ok": True, "detail": "8000 MB available"}]},
+            {"host": "vm.example", "checks": [{"name": "ssh", "ok": False, "detail": "<b>failed</b>"}]}]}, None)
+        self.assertIn("<h2>vm.example</h2>", body)
+        self.assertIn("8000 MB available", body)
+        self.assertIn("&lt;b&gt;failed&lt;/b&gt;", body)
+        self.assertIn("No test hosts enabled", page.testenv_check({"hosts": []}, None))
+        self.assertIn("invalid pool", page.testenv_check(None, "invalid pool"))
         self.assert_board_cells_labelled(body)
 
+    def test_parallel_sessions_are_visible_and_actions_follow_the_selected_session(self):
+        self.prepare_testenv()
+        local, remote = "ts-0123456789ab", "ts-bbbbbbbbbbbb"
+        directory = self.write_session(host="local")
+        sibling = directory.parent / f"alpha_shop.{remote}"
+        sibling.mkdir()
+        data = json.loads((directory / "session.json").read_text())
+        data.update(id=remote, host="vm.example", created_at=1700000010,
+                    remote={"host": "vm.example", "ssh": "user@vm.example", "path": "/srv/tests"})
+        (sibling / "session.json").write_text(json.dumps(data))
+        history = directory.parent / ".history"
+        history.mkdir()
+        (history / "ts-aaaaaaaaaaaa.json").write_text(json.dumps(
+            {**data, "id": "ts-aaaaaaaaaaaa", "status": "destroyed", "created_at": 1700000020, "ended_at": int(time.time())}))
+        project = "/testenv/project/alpha_shop"
+        overview = self.request("GET", "/testenv")[2]
+        self.assertIn("2 live sessions", overview)
+        self.assertIn(f'href="{project}?session={remote}#session"', overview)
+        self.assert_board_cells_labelled(overview)
+        status, _, body = self.request("GET", project)
+        self.assertEqual(status, 200, body)
+        self.assertIn("vm.example", body)
+        self.assertIn('data-label="Host">local</td>', body)
+        self.assertIn(f'href="{project}?session={local}#session"', body)
+        self.assertIn(f'name="session" value="{remote}"', body, "the newest live session is selected by default")
+        self.assertIn('value="testenv-create"', body)
+        self.assertNotIn('name="host"', body)
+        self.assert_board_cells_labelled(body)
+        self.write_run("run-111111111111", session=local)
+        self.write_run("run-222222222222", session=remote, host="vm.example")
+        chosen = f"{project}?session={local}"
+        status, _, body = self.request("GET", chosen)
+        self.assertIn("run-111111111111", body)
+        self.assertNotIn("run-222222222222", body)
+        self.assertIn("run-222222222222", self.request("GET", project)[2])
+        self.assertEqual(status, 200, body)
+        self.assertIn('value="testenv-run"', body)
+        self.assertIn('value="testenv-destroy"', body)
+        self.assertEqual(set(re.findall(r'name="session" value="([^"]+)"', body)), {local})
+        self.assertIn(f'href="{chosen}"', self.request("GET", f"/testenv/sessions/{local}")[2])
+        status, _, preview = self.preview("testenv-reset-db", project="alpha_shop", session=local)
+        self.assertIn(f'/test-sessions/{local}/reset-db', preview)
+        self.assertIn(f'href="{chosen}"', preview)
+        self.assertEqual(self.request("GET", f"{project}?session=ts-eeeeeeeeeeee")[0], 404)
+        self.assertEqual(self.request("GET", f"/testenv/project/beta_docker?session={local}")[0], 404)
+
     def test_workers_and_the_outbound_list_are_shown_and_the_list_is_read_only(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         build = self.tree.projects / "alpha_shop"
         (build / "app/config/autotest").mkdir(parents=True)
         (build / "app/config/autotest/egress-allow.txt").write_text("# fonts\nfonts.googleapis.com:443\n*.gstatic.com:443\n")
@@ -3077,7 +3161,7 @@ class WebUiTest(Worker):
             self.assertIn(key, body)
 
     def test_a_projects_media_set_is_shown_and_refreshed_from_the_page(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         body = self.request("GET", "/testenv/project/alpha_shop")[2]
         self.assertIn("Media set dev", body)
         self.assertIn("none yet", body)
@@ -3112,7 +3196,7 @@ class WebUiTest(Worker):
     def test_an_environments_media_set_is_listed_and_refreshed_from_that_environment(self):
         """delta: TEST_DB_DEFAULT=backup:stage and no data set: the Tests page has the stage set's row with Refresh
         from STAGE (no dev row), a paths-only set shows its paths, and its refresh needs setup's media-set-v2."""
-        self.testenv_fixture()
+        self.prepare_testenv()
         common = self.tree.projects / "alpha_shop/app/env/common.env"
         common.write_text(common.read_text() + "TEST_DB_DEFAULT=backup:stage\n")
         body = self.request("GET", "/testenv/project/alpha_shop")[2]
@@ -3142,7 +3226,7 @@ class WebUiTest(Worker):
                       "setup without media-set-v2 cannot make an environment's set")
 
     def test_a_sessions_log_reads_through_the_api_and_its_page_with_manage_only(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         directory = self.tree.root / "test-sessions/alpha_shop"
         directory.mkdir(parents=True)
         (directory / "session.json").write_text(json.dumps({
@@ -3179,7 +3263,7 @@ class WebUiTest(Worker):
         self.assertEqual(self.request("GET", "/testenv/sessions/ts-0123456789ab/log", login=watcher)[0], 403)
 
     def test_the_build_roots_origin_tip_is_shown_fetched_and_a_newer_one_said(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         build = self.tree.projects / "alpha_shop"
         tip = subprocess.run(["git", "-C", str(build), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
         for path in ("/testenv/project/alpha_shop", "/project/alpha_shop"):
@@ -3208,7 +3292,7 @@ class WebUiTest(Worker):
         self.assertIn(f"newer commit on origin/master: <code>{tip[:12]}</code>", body)
 
     def test_a_running_runs_progress_is_on_its_page_and_each_failure_leads_to_its_log(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         status, _, body = self.request("GET", "/testenv/runs/run-0123456789ab")
         directory = self.write_run("run-0123456789ab", status="running", summary=None)
         (directory / "log").write_text("$ make e2e-install\n")
@@ -3256,7 +3340,7 @@ class WebUiTest(Worker):
         self.assertNotIn("data-refresh", body)
 
     def test_a_runs_tests_artifacts_log_and_resources_read_through_the_api_and_the_page(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         tests = ([{"test_id": f"f.spec.ts › fail {number}", "title": f"<i>fail</i> {number}", "status": "failed",
                    "artifacts": [f"{number:03d}-trace.zip"]} for number in range(85)] +
                  [{"test_id": f"s.spec.ts › skip {number}", "title": f"skip {number}", "status": "skipped", "artifacts": []}
@@ -3313,40 +3397,31 @@ class WebUiTest(Worker):
         self.assertIn('href="?status=skipped&offset=200">Next →</a>', html.unescape(page))
         self.assert_board_cells_labelled(page)
 
-    def test_a_project_gets_a_test_target_from_the_forms(self):
+    def test_a_project_can_be_registered_without_deploy_targets_but_cannot_select_a_test_host(self):
         status, _, body = self.request("GET", "/projects/new")
-        self.assertIn('name="target_test"', body)
-        self.assertNotIn('name="tests_only"', body, "the test target replaces the old checkbox")
-        for given in ("files:local:/srv/x", "local:/srv/x", "ssh://u@h/../x"):
-            with self.subTest(given=given):
-                status, _, body = self.preview("add-project", env_repo="git@bitbucket.org:ws/shop.git", target_test=given)
-                self.assertEqual(status, 400)
-                self.assertIn("Invalid test target", body)
-        status, _, body = self.preview("add-project", env_repo="git@bitbucket.org:ws/shop.git",
-                                       target_test="ssh://tests@vm.example/srv/tests")
+        self.assertIn('name="tests_only"', body)
+        self.assertNotIn('name="target_test"', body)
+        repo = "git@bitbucket.org:example-team/gamma.git"
+        for fields in ({"target_test": "local"}, {"target_test": "ssh://user@vm.example/srv/tests"},
+                       {"target_all": "local", "tests_only": "yes"}):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.preview("add-project", env_repo=repo, **fields)[0], 400)
+        status, _, body = self.preview("add-project", env_repo=repo, tests_only="yes")
         self.assertEqual(status, 200, body)
-        self.assertIn("--target test=ssh://tests@vm.example/srv/tests", html.unescape(body))
-        status, _, body = self.request("GET", "/project/alpha_shop")
-        self.assertIn("Set the test target", body)
-        self.assertIn("not set: TEST_TARGET_DEFAULT", body)
-        status, _, body = self.preview("project-target", project="alpha_shop", environment="test", operation="set",
-                                       target="ssh://tests@vm.example/srv/tests")
-        self.assertEqual(status, 200, body)
-        self.assertIn("--target test=ssh://tests@vm.example/srv/tests alpha_shop", html.unescape(body))
-        self.assertEqual(self.preview("project-target", project="alpha_shop", environment="test", operation="remove")[0], 400,
-                         "no test target to remove")
+        self.assertIn(f"--tests-only {repo}", html.unescape(body))
         (self.tree.projects / "alpha_shop/target.test.env").write_text("DEPLOY_CONTEXT=setup-alpha_shop-test\n"
-                                                                     "DEPLOY_SSH=tests@vm.example\nDEPLOY_PATH=/srv/tests\n")
+                                                                     "DEPLOY_SSH=user@vm.example\nDEPLOY_PATH=/srv/tests\n")
         status, _, body = self.request("GET", "/project/alpha_shop?fresh=1")
-        self.assertIn("ssh://tests@vm.example/srv/tests", body)
-        self.assertIn("Remove the test target", body)
-        self.assertNotIn("Deploy to test", body, "a test target is never a deploy")
-        status, _, body = self.preview("project-target", project="alpha_shop", environment="test", operation="remove")
-        self.assertEqual(status, 200, body)
-        self.assertIn("--remove-target test --name alpha_shop", html.unescape(body))
+        self.assertIn('href="/testenv/project/alpha_shop"', body)
+        for text in ("vm.example", "test target", "TEST_TARGET_DEFAULT", "target.test.env", "Deploy to test"):
+            self.assertNotIn(text, body)
+        for operation in ("set", "remove"):
+            self.assertEqual(self.preview("project-target", project="alpha_shop", environment="test", operation=operation,
+                                          target="local")[0], 400)
+        self.assertEqual(self.sudo_calls("add-project"), [f"-n {self.library}/bin/add-project --check --tests-only {repo}"])
 
     def test_a_refreshing_page_keeps_the_readers_place_with_one_static_script(self):
-        self.testenv_fixture()
+        self.prepare_testenv()
         self.write_run("run-0123456789ab", status="running")
         status, headers, body = self.request("GET", "/testenv/runs/run-0123456789ab")
         self.assertEqual(status, 200, body)
@@ -3607,54 +3682,32 @@ class WebUiTest(Worker):
         self.assertRegex(log, rf"server server-update ref=origin/master job={job} status=202\n")
         self.assertRegex(log, r"server server-update ref=v0.5.0 status=409\n")
 
-    def test_an_agent_sets_a_projects_test_target_through_the_api(self):
-        add = f"-n {self.library}/bin/add-project"
+    def test_the_targets_api_only_lists_deployment_targets(self):
         viewer = self.admin_token("readers", projects="view")
         manager = self.admin_token("managers", projects="manage")
-        status, _, shown = self.api_call("/api/v1/projects/alpha_shop/targets", viewer)
+        (self.tree.projects / "alpha_shop/target.test.env").write_text(
+            "DEPLOY_CONTEXT=setup-alpha_shop-test\nDEPLOY_SSH=user@vm.example\nDEPLOY_PATH=/srv/tests\n")
+        status, _, shown = self.api_call("/api/v1/projects/alpha_shop/targets?fresh=1", viewer)
         self.assertEqual(status, 200, shown)
-        self.assertEqual((shown["test"], shown["branch"]), (None, "main"))
+        self.assertNotIn("test", shown)
+        self.assertEqual(shown["branch"], "main")
         self.assertEqual(shown["targets"], [{"environment": "all", "file": "target.env", "mode": "docker", "remote": False,
                                              "ssh": None, "path": f"{self.tree.projects}/alpha_shop", "docker_context": "default"}])
         self.assertEqual(self.api_call("/api/v1/projects/nosuch/targets", viewer)[0], 404)
-        target = {"environment": "test", "target": "ssh://tests@192.0.2.7/srv/tests"}
-        self.assertEqual(self.json_call("POST", "/api/v1/projects/alpha_shop/targets", viewer, target)[0], 403)
-        for body in ({"environment": "stage", "target": "local"}, {"environment": "test", "target": "ftp://192.0.2.7/x"},
-                     {"environment": "test", "target": "files:local:/srv/x"}, {"environment": "test"}):
-            with self.subTest(body=body):
-                self.assertEqual(self.json_call("POST", "/api/v1/projects/alpha_shop/targets", manager, body)[0], 400)
-        self.assertEqual(self.json_call("POST", "/api/v1/projects/nosuch/targets", manager, target)[0], 404)
-        arguments = "--target test=ssh://tests@192.0.2.7/srv/tests alpha_shop git@bitbucket.org:example-team/alpha_shop.git"
-        status, _, checked = self.json_call("POST", "/api/v1/projects/alpha_shop/targets", manager, {**target, "check": True})
-        self.assertEqual((status, checked["changed"]), (200, False), checked)
-        self.assertEqual(self.sudo_calls("add-project"), [f"{add} --check {arguments}"], "as the project page previews it")
-        # What add-project refuses, with its words; nothing runs.
-        (self.stubs / "exit").write_text("64\n")
-        (self.stubs / "message").write_text("--target test=x: a test target is local (this host) or ssh://USER@HOST/PATH\n")
-        status, _, refused = self.json_call("POST", "/api/v1/projects/alpha_shop/targets", manager, target)
-        self.assertEqual(status, 400, refused)
-        self.assertIn("a test target is local (this host)", refused["error"])
-        self.assertEqual(len(self.sudo_calls("add-project")), 2)
-        (self.stubs / "exit").unlink()
-        (self.stubs / "message").unlink()
-        status, _, answer = self.json_call("POST", "/api/v1/projects/alpha_shop/targets", manager, target)
-        self.assertEqual(status, 200, answer)
-        self.assertEqual((answer["job"]["running"], answer["job"]["exit"], answer["project"]), (False, 0, "alpha_shop"))
-        self.assertEqual(self.sudo_calls("add-project")[-2:], [f"{add} --check {arguments}", f"{add} {arguments}"])
-        job = answer["job"]["id"]
-        (self.tree.projects / "alpha_shop/target.test.env").write_text(
-            "DEPLOY_CONTEXT=setup-alpha_shop-test\nDEPLOY_SSH=tests@192.0.2.7\nDEPLOY_PATH=/srv/tests\n")
-        shown = self.api_call("/api/v1/projects/alpha_shop/targets?fresh=1", viewer)[2]
-        self.assertEqual(shown["test"]["target"], "ssh://tests@192.0.2.7/srv/tests")
-        self.assertEqual(self.api_call(f"/api/v1/projects/alpha_shop/targets/{job}", viewer)[2]["job"]["exit"], 0)
+        target = {"environment": "test", "target": "ssh://user@vm.example/srv/tests"}
+        status, headers, _ = self.json_call("POST", "/api/v1/projects/alpha_shop/targets", manager, target)
+        self.assertEqual(status, 405)
+        self.assertEqual(headers["Allow"], "GET")
+        self.assertEqual(self.sudo_calls("add-project"), [])
+        preview = self.preview("project-target", project="alpha_shop", environment="stage", target="local")[2]
+        status, page = self.confirm(preview)
+        self.assertIn("finished, code 0", page)
+        job = re.search(r"run job=(\S+) project-target:", self.log.read_text())[1]
+        answer = self.api_call(f"/api/v1/projects/alpha_shop/targets/{job}", viewer)[2]
+        self.assertEqual(answer["job"]["exit"], 0)
+        self.assertNotIn("test", answer)
         self.assertEqual(self.api_call(f"/api/v1/projects/beta_docker/targets/{job}", viewer)[0], 404, "another project's job")
         self.assertEqual(self.api_call(f"/api/v1/projects/alpha_shop/branch/{job}", viewer)[0], 404, "not a branch change")
-        log = self.log.read_text()
-        self.assertIn("project POST /projects/{project}/targets project=alpha_shop target=ssh://tests@192.0.2.7/srv/tests "
-                      "environment=test (asked)", log)
-        self.assertRegex(log, rf"project project-target project=alpha_shop environment=test "
-                              rf"target=ssh://tests@192.0.2.7/srv/tests job={job} status=200\n")
-        self.assertRegex(log, rf"finished job={job} project-target -> exit 0\n")
 
     def test_an_agent_moves_a_projects_deploy_branch_through_the_api(self):
         add = f"-n {self.library}/bin/add-project"
@@ -4347,8 +4400,7 @@ class WebUiTest(Worker):
                  ("add-project", {"env_repo": "git@bitbucket.org:ws/shop.git", "code_repo": "git@bitbucket.org:ws/code.git",
                                   "monorepo": "yes"}, "leave &quot;Code repo URL&quot; empty"),
                  ("project-target", {"project": "missing", "environment": "prod", "target": "local"}, "There is no project"),
-                 ("project-target", {"project": "alpha_shop", "environment": "test", "target": "files:local:/srv/x"},
-                  "Invalid test target"),
+                 ("project-target", {"project": "alpha_shop", "environment": "test", "target": "local"}, "&quot;Environment&quot;"),
                  ("project-target", {"project": "alpha_shop", "environment": "local", "target": "local"}, "&quot;Environment&quot;"),
                  ("project-target", {"project": "alpha_shop", "environment": "Dev", "target": "local"}, "&quot;Environment&quot;"),
                  ("project-target", {"project": "alpha_shop", "environment": "prod", "target": "ftp://h/p"}, "Invalid target"),

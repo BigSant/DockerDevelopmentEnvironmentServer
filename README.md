@@ -263,11 +263,8 @@ and change nothing. Run them with `--check` first.
      (`BACKUP_FILE_PATHS`) work as for any target. Changing a target from `ssh://` to `files:ssh://` removes the stale Docker context `setup-<name>[-<env>]`
      (`--check` says it would); registering `ssh://` again creates it as before. What setup skips for such a target is in its own
      documentation.
-   - **`test=local` / `test=ssh://USER@HOST/PATH`** – where the project's **test sessions** run (`target.test.env`; never
-     a deploy, no pipeline deploys to it): this host, or a Docker host reached with the account's key (checked first: the
-     login, Docker 28.2+, rsync, make, python3, git, `PATH` writable). A project may have only a test target.
-     `--tests-only` is its old name (`--target test=local`); `--remove-target test NAME` deletes it (no shared target
-     needed). *Test environments → Test targets* says what an unset one means.
+   - **`--tests-only`** registers a project without a deployment target. Test sessions use the shared
+     `TEST_HOSTS` pool. `--remove-target test NAME` removes a legacy test target file.
    - **`stage=…` / `prod=…` / `demo=…`** – one environment only (`target.<env>.env`, wins over the shared `target.env`),
      when stage and prod are on different servers, or for an extra environment (see "Extra environments"). `--target` can be repeated.
    - **Stage and prod on the same server – each in its own directory:** `--target stage=local:/PATH/stage --target
@@ -1548,12 +1545,10 @@ and `bin/test-session`, the same validation and audit lines), each action previe
   `bin/test-session settings-set` as root (each value checked first; other lines kept). `UI_ALLOWED_HOSTS` and the tests
   slice's `MemoryMax` are shown read-only with their command: `bin/install-ui` writes the UI's own sudo rule and unit, so
   the UI never runs it.
-- **Projects:** *Add a project* has the field "test (where test sessions run)" beside the deploy targets (`local` or
-  `ssh://USER@HOST/PATH`; it may be the only one); the project page shows the test target with *Set the test target* /
-  *Remove the test target*, adds a stage/prod target later (*Add an environment*) and moves the deploy branch (*Deploy
-  branch*: `bin/add-project --deploy-branch`, as `POST /projects/{name}/branch`).
-- **Where a session runs:** every session and run shows its host; *Check the test server* (manage) checks a project's
-  test target; Test settings has `TEST_TARGET_DEFAULT` and the per-host acceptance `TEST_SHARED_HOSTS`.
+- **Projects** can be registered for testing alone. *Add an environment* adds a deployment target later.
+  *Deploy branch* sets the branch that new sessions trust.
+- **Test settings** lets administrators configure and check the test host pool. Sessions and runs show their
+  assigned hosts. Select the session by ID to see its queue, reports and controls.
 
 **Deploys through Bitbucket.** On the project page – "Deploy to stage", "Deploy to prod" and for every extra environment
 "Deploy to demo" (custom pipelines `deploy-stage`, `deploy-<env>`, `deploy-production` with the variables `REF` (only when
@@ -1727,7 +1722,7 @@ runs without SSH (below: "The server's own actions"); everything else in it chan
 
 ### Test environments (sessions, runs, snapshots)
 
-An agent gets an isolated ENV=test of a project on this server (a **session**), runs the project's Playwright tests there
+An agent gets an isolated ENV=test of a project on an automatically selected host (a **session**), runs the project's Playwright tests there
 or against the real STAGE/LIVE site (a **run**), and looks at a page without a browser of its own (a **snapshot**). The
 work is done by `bin/test-session`, which the UI runs as root through its sudo rule. As root it accepts only the public
 commands (`create`, `list`, `show`, `extend`, `destroy`, `reset-db`, `run`, `snapshot`, `run-show`, `runs`, `artifact`, `cancel`,
@@ -1790,14 +1785,25 @@ is read over its `DEPLOY_SSH` from its code root, as its files backups; one neve
 files backup before the first deploy does (bin/backup-projects' own code, under setup's deploy lock); without the
 example it fails saying so. A files target needs setup 7.0.0+ (its `DEPLOY_PATH` is the code root).
 
-**Test targets: where a project's sessions run.** Server OPS decides, not the caller: each project's test target
-(`bin/add-project --target test=…`, the project page in the UI) – `local` (this host, as before) or
-`ssh://USER@HOST/PATH` (a remote Docker host). The runner always talks to this one Server OPS. Without a
-`target.test.env` `TEST_TARGET_DEFAULT` decides: `local` (the default, so every project that had sessions keeps them
-here, nothing to migrate) or `none` (`409 no_test_target` until one is registered). A session keeps the host it was
-created on (`host`, in the API and the pages); the next one follows a changed target.
+**Automatic test host selection**
+
+An administrator configures `TEST_HOSTS` once for all projects. Creating a session reserves one host for that
+project. Create another to run concurrently on a different host. Each has its own checkout, database, Docker
+resources, queue, artifacts and report. Runs in a session stay on its host for its entire lifetime, including
+resets and teardown. Changes to the pool affect future placements.
+
+OPS probes eligible hosts concurrently before taking the session lock. A host needs a compatible Docker engine,
+permission to run tests, and measurable memory and disk capacity. Remote hosts also need working SSH, tools
+and a writable directory. Under the lock OPS checks the project and host reservations again. It ranks the
+remaining capacity in session units, discounting busy hosts by their one-minute load per CPU, active work and
+resident sessions. Creating sessions reserve their configured memory and disk. Ties follow pool order.
+`wait_for_memory` queues a session on one host only if no eligible host can start it immediately. It keeps
+that reservation until started or cancelled, even if a different host frees up first. A full disk
+cannot be bypassed this way. An unreachable host is skipped. When all probes fail, check Test settings.
+Use one canonical address per physical machine. Aliases for the same machine would count it twice.
+
 - *On a remote test target* the trusted clone, the specs and the shop code are made here as for a local session (the
-  trust rules above), then copied to `PATH/test-sessions/<project>/` there (rsync over SSH; their `.generated/` is the
+  trust rules above), then copied to `PATH/test-sessions/<project>.<id>/` (single host also supports `<project>/`) there (rsync over SSH; their `.generated/` is the
   remote's own), with this host's setup checkout to `PATH/setup/`, and every `make` step runs there over SSH (a stopped
   ssh ends it there too). What this host reads comes back: `env/`, the session budget, a run's results (its report,
   traces, screenshots, so the run pages and artifacts read as for a local one). This host's own Docker calls (the
@@ -1816,10 +1822,10 @@ created on (`host`, in the API and the pages); the next one follows a changed ta
   `TEST_RUN_DISK_MB` is checked once a run's results are back, not while it runs; the slice `setup_server_tests.slice`
   bounds the containers there only when that host has one (bin/install-ui is not run there); reconcile removes orphaned
   containers on this host only.
-- *Check:* `bin/test-session check-host --project=NAME` (the UI: *Tests → project → Check the test server*): reachable,
-  Docker 28.2+, the tools, the directory, memory, disk, and the deploy-target separation.
+- *Tests → Test settings → Check saved hosts* runs `bin/test-session check-host` across the pool.
 
-**Sessions are refused (`503 host_unconfigured`) until the operator has chosen where they run**: either
+**Local sessions.** OPS skips `local` until the operator configures isolation. If it is the only host, creation
+returns `503 host_unconfigured`. Remote hosts have their own checks above. For `local`, choose either
 `TEST_WORK_DIRECTORY` on a filesystem of its own together with `TEST_DOCKER_HOST` (another daemon) and `TEST_DOCKER_ID`
 (that daemon's `docker info --format {{.ID}}`, checked before use), or `TEST_HOST_ROLE=dedicated` – a host for test
 sessions only (*Dedicated test server* below), refused (`503 host_unconfigured`, naming what it found) while the host
@@ -1920,7 +1926,7 @@ and a cancel, which go on without it: stopping work frees the disk that is full)
 (its sha256 only), a storage state, a password or a page path's query string (not in the work logs and answers
 either).
 
-**A session** lives in `$WORK/test-sessions/<project>/`: `repo/` (a clone of the environment repository at the trusted
+**A session** lives in `$WORK/test-sessions/<project>.<id>/` (or `<project>/` on a single host): `repo/` (a clone of the environment repository at the trusted
 commit; a monorepo build root, or add-project's two-repository layout `projects/<p>/app` + `app/public`), its submodules
 from the build root's own copies (else their remotes), and `content/`. Its `env/local.env` is the committed
 `local.env.example` (else generated names, no secrets) and its `env/test.env` this program's: `TEST_TLS=self-signed`,
@@ -1958,10 +1964,9 @@ test target too) and passed as `media=`: setup extracts it into ENV=test's shop 
 and the shop has no images of its own). The shop code of a branch is counted from
 the Git listing before anything is read (at most `TEST_CONTENT_FILES` 400 000 files, `TEST_CONTENT_MB` 4096; twice that
 free on the disk), the specs likewise (`TEST_SPECS_FILES` 5000, `TEST_SPECS_MB` 50); what was left out (symlinks,
-special files) is the session's `shop_dropped`. Only `db: "dataset:<name>"`; `backup:prod` is refused (`400`). One live
-session per project: a second create is refused at once, before anything slow (the build root's fetch, the test host's
-checks), with `409 session_exists` naming the session (`session`) – the UI says so with a link to it; a `failed` one is
-replaced by the next create (`503 cleanup_pending`, naming it, while its tree cannot be removed yet). It expires after `ttl_minutes` (default 120: its **idle time**); `extend` adds minutes up to 6 h after its creation
+special files) is the session's `shop_dropped`. A project can hold one live session per configured host. If every host is occupied by
+that project, creation returns `409 session_exists` with an existing session ID or `503 cleanup_pending` during
+teardown. Use a distinct `client_run_id` for each session. Retrying the same request returns its session. It expires after `ttl_minutes` (default 120: its **idle time**); `extend` adds minutes up to 6 h after its creation
 (`TEST_SESSION_MAX_MINUTES`, the ceiling of an idle session; at that limit it answers `200` with the same `expires_at`,
 and it never shortens a session). **A busy session does not end:** while a run of it runs or waits in its queue, it
 extends itself – at each run's start and every minute by the timer – to its idle time from now, past
@@ -1982,7 +1987,11 @@ create is running too, so a destroy or the timer stops it.
 - **Queueing a session when memory is full (`pending_memory`):** passing `"wait_for_memory": true` on `POST /test-sessions`
   (or ticking the *wait for memory if full* box in the Web UI) creates the session in `status: "pending_memory"` instead
   of failing with `409 memory`. `reconcile` automatically promotes the oldest `pending_memory` session (FIFO per host) to
-  `creating` once sufficient RAM frees up.
+  `creating` once sufficient RAM frees up. New sessions use another available host or join the back
+  of the queue if waiting was requested. A deployment of the oldest waiting project pauses promotion
+  on that host until it finishes. Other hosts continue independently. Without waiting, a queue can
+  still cause `409 memory` after RAM frees up. In that case `waiting_sessions` gives the number
+  ahead instead of a memory shortfall.
 - **Sentinel-poisoned sessions pause the queue:** if a test run stops with `ISOLATED RUN STOPPED` (isolation sentinel
   check failure), the session is marked `poisoned: true` (with `poisoned_at`, `poisoned_by`, `poisoned_reason`) and queue
   dispatch pauses so queued runs are not burned. The Web UI shows a warning banner with *Reset DB & resume queue* and
@@ -2374,9 +2383,7 @@ schemas):
 | `POST /setup/update {"ref"}` | update: manage | `bin/update --setup-ref <ref>` (also accepts `allow_downgrade` and `force`) after its `--check` (below) → `202 {"job", "check", "setup"}` |
 | `POST /server/update` | update: manage | `bin/update --server-ref <ref>` (body `{"ref"}`, default `origin/master`) after its `--check` → `202 {"job", "check", "server_ops", "note"}`; it restarts the UI |
 | `GET /server/update/{job}` | update: view | `{"job": Job, "server_ops": {installed, checkout, commit, tag}}` |
-| `GET /projects/{name}/targets` | projects: view | `{"project", "targets": [{environment, file, mode, remote, ssh, path, docker_context}], "test": {target, file, mode, ssh, path} \| null, "branch"}` |
-| `POST /projects/{name}/targets` | projects: manage | `{"environment": "test", "target": "local" \| "ssh://USER@HOST/PATH", "check"?}` → `bin/add-project --target test=…` after its `--check`: `200 {"job", "check", …targets}`, `202 {"job"}` past 45 s |
-| `GET /projects/{name}/targets/{job}` | projects: view | `{"job": Job, …targets}` |
+| `GET /projects/{name}/targets` | projects: view | `{"project", "targets": [{environment, file, mode, remote, ssh, path, docker_context}], "branch"}` |
 | `POST /projects/{name}/branch` | projects: manage | `{"branch", "check"?}` → `bin/add-project --deploy-branch` after its `--check`: `200 {"job", "check", "branch"}`, `202 {"job"}` past 45 s |
 | `GET /projects/{name}/branch/{job}` | projects: view | `{"job": Job, "branch"}` |
 
@@ -2384,6 +2391,7 @@ schemas):
 `--token`), environment variables, or `~/.config/setup-server/ops.env` (or `config.json`):
 
 ```bash
+bin/ops-cli create alpha --db dataset:dev --wait
 bin/ops-cli sessions [--project alpha]
 bin/ops-cli status ts-0123456789ab
 bin/ops-cli run ts-0123456789ab --projects candidate --workers auto --shard 1/4 --wait
@@ -2396,7 +2404,27 @@ bin/ops-cli run ts-0123456789ab --files specs/x.spec.ts --patch probe.patch   # 
 bin/ops-cli artifact run-0123456789ab trace.zip -o trace.zip
 bin/ops-cli reset-db ts-0123456789ab
 bin/ops-cli resume ts-0123456789ab
+bin/ops-cli destroy ts-0123456789ab --wait
 ```
+
+**Faster feedback on multiple hosts**
+
+Create two or more sessions of the same project with identical inputs. Submit creates without `--wait` to let
+their builds overlap. Once they are ready and idle, pass their IDs in shard order. Save any reports you need
+before using `--report new`.
+
+```bash
+bin/ops-cli --json parallel ts-0123456789ab ts-0123456789ac --projects candidate --report new
+```
+
+The CLI submits one Playwright shard per session and waits for all results. It checks matching revisions,
+data sources and selection, rejects overlapping cases, and verifies each run's fresh `shard_evidence` from the framework. This requires
+`session-report-v2` and a framework with shard reporting. Use at least one test group per shard.
+A partial failure, missing evidence or a batch in which nothing ran exits nonzero. Timeouts leave runs and
+sessions available for inspection. Each session keeps its own report, so the batch returns `all_passed` for
+this invocation and `release_gate: null`. For release evidence, finish the whole selection in a single
+session, either unsharded or with all parts in the same report. Independently queued checks can also run
+in separate sessions while a longer suite runs.
 
 **What the API guarantees** (the runner relies on these):
 - A Session always has `id`, `project`, `status`, `db` (as given), `env_ref` (as given, else the deploy branch),
@@ -2477,12 +2505,6 @@ print no secret, and the answers carry only the end of their output.
   answers `502`/`503`/`504` or refuses the connection – retry. The job is a separate process and its state is files, so
   `GET /server/update/{job}` after the restart reads it (`running`, `exit`: 0 done, 1 the health check failed and all was
   rolled back, 2 the rollback failed too – see "Manual recovery"; `output`: the end of its output).
-- **A project's test target** – `POST /projects/{name}/targets {"environment": "test", "target": "local" |
-  "ssh://USER@HOST/PATH"}` → `bin/add-project --target test=…` with the project's own repositories, as the project page's
-  *Set the test target* does. What add-project refuses is refused with its words: in the check (a bad target: `400`) or in
-  the run, which logs in to a remote host and checks Docker 28.2+, rsync, make, python3, git and the directory (`409
-  refused`). `GET /projects/{name}/targets` shows every target file and the test target (`test.target` is the value to
-  send back). Only `test` here: a deploy target is the project page's.
 - **A project's deploy branch** – `POST /projects/{name}/branch {"branch": "master"}` → `bin/add-project --deploy-branch
   master --name NAME` (see "Steps": a fetch, then `git remote set-head origin master`, as the build directory's account).
   `400` for a branch `origin` does not have (its branches listed), `409 deploy_locked` (`capacity`, `Retry-After: 60`)
@@ -2497,7 +2519,6 @@ finished_at, seconds, output, poll, ui}`, with `retry_after` (seconds; also the 
 curl -s "${H[@]}" -d '{"ref":"origin/master"}' https://ops.local/api/v1/setup/update | jq .job.poll
 curl -s "${H[@]}" -d '{}' https://ops.local/api/v1/server/update | jq '{poll: .job.poll, retry_after: .job.retry_after}'
 curl -s "${H[@]}" --retry 10 --retry-all-errors https://ops.local/api/v1/server/update/20261207T101500Z-a1b2c3 | jq '.job | {running, exit}'
-curl -s "${H[@]}" -d '{"environment":"test","target":"ssh://tests@192.0.2.10/srv/tests"}' https://ops.local/api/v1/projects/shop/targets
 curl -s "${H[@]}" -d '{"branch":"master","check":true}' https://ops.local/api/v1/projects/shop/branch | jq .check.output -r
 ```
 
@@ -2511,9 +2532,8 @@ through reconcile.
 
 ## Dedicated test server
 
-Test sessions run client code, so they belong on a host of their own. The normal way: a **remote test target** of the
-one Server OPS – a plain Docker host that Server OPS drives over SSH. The runner keeps talking to Server OPS only;
-which host a project's sessions run on is that project's test target there. The examples below use placeholders:
+Test sessions run client code. Use dedicated Docker hosts that Server OPS controls over SSH. The runner
+keeps talking to Server OPS. Repeat the provisioning steps for each host. The examples below use
 `ops-host` (the Server OPS host), `test-host.lan` / `192.0.2.10` (the test host), `admin` (its administrator),
 `shop` (a project); put in your own.
 
@@ -2615,26 +2635,27 @@ on this host's daemon (`TEST_DOCKER_HOST`'s when set) and, over ssh, on every re
 (a lost network there would otherwise hold one of that host's pools until its next session fails at test-prepare with
 "all predefined address pools have been fully subnetted"); an unreachable target is skipped.
 
-### 7. Point a project at it, check it, smoke-test it
+### 7. Register test hosts and check the pool
 
-On the Server OPS host (or the project page in the UI → *Set the test target*, or the API: `POST
-/api/v1/projects/shop/targets {"environment": "test", "target": "ssh://tests@192.0.2.10/srv/tests"}`). Prefer the reserved
-IP to a name the router's DNS gives out:
+Verify each SSH host key as the OPS service account before adding the host. In *Tests → Test settings*
+enter one host per line or edit `/etc/setup-server/test-sessions.env` with the hosts on one line.
 
-```bash
-sudo bin/add-project --target test=ssh://tests@192.0.2.10/srv/tests shop git@bitbucket.org:<workspace>/shop_docker.git git@bitbucket.org:<workspace>/shop.git
+```ini
+TEST_HOSTS=ssh://tests@192.0.2.10/srv/tests ssh://tests@192.0.2.11/srv/tests
 ```
 
-It logs in with the account's key (recording the host key), and checks Docker 28.2+, the tools and the directory before
-it writes `target.test.env`. Then *Tests → shop → Check the test server* (or `sudo
-/usr/local/lib/setup-server/bin/test-session check-host --project=shop`) shows each check.
+Use the pool check on that page or run `bin/test-session check-host` as the service account. Verify memory,
+disk space and load for each host. A pool supports up to 32 entries. Use `local` to include the OPS host
+with its existing isolation requirements, or `none` alone to disable new sessions. Set `TEST_HOST_RESOURCES`
+to tune budgets per host. `TEST_SHARED_HOSTS` explicitly allows sharing a deployment host and its risks.
 
-**Settings** (*Tests → Test settings*, or `/etc/setup-server/test-sessions.env`):
-- `TEST_TARGET_DEFAULT=local` (default) or `none` – what a project without a test target gets;
-- `TEST_SHARED_HOSTS=host …` – only if the test host is also a deploy target of a project here (not recommended);
-- `TEST_BUILD_CACHE_GB`, `TEST_RUN_MEMORY_MB` – the remote's build cache and Playwright memory.
-The Server OPS host itself keeps `TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk` only while some project still runs
-its sessions there (`test=local` or unset with `TEST_TARGET_DEFAULT=local`).
+**Upgrading**. Review which machines may receive code and data from **every** registered project before
+setting the pool. If any `target.test.env` exists, set `TEST_HOSTS` to an approved pool or `none`,
+even if the old default was disabled. Without legacy files or an explicit pool, `TEST_TARGET_DEFAULT=none`
+keeps sessions disabled and other installations default to `local`. With a pool configured, project test
+files are ignored. Remove each obsolete file with
+`sudo bin/add-project --remove-target test NAME`. Existing sessions keep their host. The old project target
+POST is retired. Clients create sessions without a host parameter.
 
 **Smoke check through the API** (from anywhere that reaches Server OPS, with a token of a group with *Test
 environments: manage*):
@@ -2654,18 +2675,15 @@ The same as root on the Server OPS host: `sudo /usr/local/lib/setup-server/bin/t
 --db=dataset:dev --by=smoke` (or `--db=backup:stage`, or no `--db` for the project's `TEST_DB_DEFAULT`), then `show`,
 `run`, `run-show` and `destroy`.
 
-**Moving a project's sessions to the test host.** Let its current session end (finish or cancel the runs that hold it,
-then destroy it, or let it expire), set the test target, and create the next session: it runs there. The runner
-changes nothing (`AUTOTEST_OPS_URL` stays the Server OPS host). Once no project uses this host for sessions, remove
-`TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk`.
+Once the last local session ends and the pool no longer includes `local`, remove
+`TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk` from the OPS host.
 
 **Not on a remote test target (yet):** `storage_states` (Vault's handoff is on the Server OPS host), the run disk quota while a
 run runs (checked when its results are back), the tests slice there, orphan cleanup there (a teardown removes what its
 session made; reconcile's orphan sweep looks at this host only).
 
-**A second, standalone Server OPS** (its own UI and API, `TEST_HOST_ROLE=dedicated`, `bin/add-project --target
-test=local`, `UI_ALLOWED_HOSTS` behind a reverse proxy) still works, but then the runner must be pointed at it and the
-projects registered twice; the remote test target above replaces it.
+A standalone Server OPS instance can use `TEST_HOST_ROLE=dedicated`, `TEST_HOSTS=local` and
+`bin/add-project --tests-only`. Register the project on that instance and point the runner at its API.
 
 ## Project containers on the server
 

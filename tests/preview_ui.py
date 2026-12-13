@@ -153,7 +153,7 @@ with patch.object(module.os, 'geteuid', return_value=0), patch.object(module.os,
 def testenv(case):
     """Tests (/testenv): alpha_shop's ready session with its unified report, an ended one whose create failed (with its
     diagnostics), a finished run with annotated failures, a running one with failures so far, a stopped one."""
-    case.testenv_fixture()
+    case.prepare_testenv()
     moment = int(time.time())
     directory = case.write_session(created_at=moment - 5400, ready_at=moment - 4800, expires_at=moment + 3600,
                                    framework=True, autotest_prepared_at=moment - 4800, domain='alpha.test.local',

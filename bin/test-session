@@ -16,11 +16,11 @@ env_ref or a patch; the shop code of shop_ref) is only ever files written onto t
 containers; tests/playwright's package.json, package-lock.json and .npmrc always come from the trusted commit. stage and
 live run only the trusted commit's suite: no patch, no env_ref but a trusted one.
 
-A session is an isolated ENV=test of one project in its own clone, $ROOT/test-sessions/<project>/repo, never the build
+A session is an isolated ENV=test of one project in its own clone, $ROOT/test-sessions/<project>[.<id>]/repo, never the build
 root's checkout, whose deploy lock it never takes. Its env/test.env (TEST_TLS=self-signed, TEST_HOST_ROUTE=off: no
 published port, an internal network; CRON_SCHEDULE=off; the container limits session_memory) is this program's.
-One session per project; creating one is refused (409) when the memory or disk gate fails, the project has a live one or
-a deploy of it runs; a failed one is replaced. It lives TEST_SESSION_TTL_MINUTES (default 120), may be extended up to
+One live session per project per host. Placement checks capacity and isolates concurrent sessions on different
+hosts. A running deploy blocks creation. It lives TEST_SESSION_TTL_MINUTES (default 120), may be extended up to
 TEST_SESSION_MAX_MINUTES (360) from its creation, and is torn down by reconcile when it expires (status expired). While
 a run of it runs or waits it extends itself (its idle time from now, up to TEST_SESSION_BUSY_MAX_MINUTES, 1440), and
 its idle time counts from the end of its last run.
@@ -50,6 +50,7 @@ Usage (as the UI calls it, --OPTION=VALUE; every value is checked again here):
 
 import argparse
 import calendar
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import fcntl
 import hashlib
@@ -257,8 +258,7 @@ def config_text():
 SETTING_TEXTS = {
     'TEST_HOST_ROLE': 'dedicated: this host runs test sessions only (refused while it has a deploy runner or a deploy target).',
     'TEST_SESSIONS_SHARE_PRODUCTION_HOST': 'accept-risk: sessions share this production host (its disk, daemon and kernel).',
-    'TEST_TARGET_DEFAULT': 'local: a project without a test target (target.test.env) runs its sessions on this host; '
-                           'none: it gets none (409 no_test_target) until one is registered.',
+    'TEST_HOSTS': 'Test servers for all projects, separated by spaces. Use local, ssh://USER@HOST/PATH, or none to disable.',
     'TEST_SHARED_HOSTS': 'Remote test hosts (space-separated) that are also a deploy target of a project here, or this host: '
                          'sessions run there anyway, the operator accepting the risk for each named host.',
     'TEST_EGRESS': 'on (default): a session whose project lists outbound hosts (config/autotest/egress-allow.txt at its '
@@ -464,8 +464,12 @@ def setting_problem(key, text):
         return None
     if key == 'TEST_HOST_ROLE':
         return None if text == 'dedicated' else 'dedicated (or empty)'
-    if key == 'TEST_TARGET_DEFAULT':
-        return None if text in ('local', 'none') else 'local or none'
+    if key == 'TEST_HOSTS':
+        try:
+            parse_test_hosts(text)
+        except ValueError as error:
+            return str(error)
+        return None
     if key == 'TEST_SHARED_HOSTS':
         return None if re.fullmatch(r'[a-z0-9.:-]{1,253}(?: [a-z0-9.:-]{1,253}){0,49}', text) else \
             'host names in lower case, separated by spaces'
@@ -520,15 +524,21 @@ def settings_view():
         effective = (limits[key] if key in DEFAULTS else
                      (given if given in ('on', 'off') else 'on') if key == 'TEST_CACHE_MODE' else
                      (given if given in TMPFS_MODES else 'off') if key == 'TEST_TMPFS' else (given or None))
+        problem = setting_problem(key, given) if given else None
+        if key == 'TEST_HOSTS':
+            try:
+                pool = test_hosts()
+                effective = given or ('local' if pool else 'none')
+            except Refusal as error:
+                problem, effective = error.answer['error'], None
         rows.append({'key': key, 'value': given, 'default': default,
-                     'effective': effective, 'description': description,
-                     'problem': setting_problem(key, given) if given else None})
+                     'effective': effective, 'description': description, 'problem': problem})
     for key, (project, environment, kind) in project_setting_keys().items():
         given = env_value_of(text, key)
         rows.append({'key': key, 'value': given, 'default': None, 'effective': given or None, 'project': project,
                      'environment': environment, 'description': PROJECT_SETTINGS[kind],
                      'problem': setting_problem(key, given) if given else None})
-    known = {row['key'] for row in rows}
+    known = {row['key'] for row in rows} | {'TEST_TARGET_DEFAULT'}
     other = sorted({match[1] for match in re.finditer(r'(?m)^\s*(TEST_[A-Z0-9_]+)\s*=', text)} - known)
     return {'file': str(CONFIG / 'test-sessions.env'), 'settings': rows, 'unknown': other}
 
@@ -546,7 +556,7 @@ def settings_set(changes):
             raise Refusal(400, f'{str(key)[:80]}: not a setting of this host')
         if given is None or given == '':
             continue
-        if not isinstance(given, str) or len(given) > 500 or '\n' in given or '\0' in given:
+        if not isinstance(given, str) or len(given) > (16384 if key == 'TEST_HOSTS' else 500) or '\n' in given or '\0' in given:
             raise Refusal(400, f'{key}: one line of text')
         problem = setting_problem(key, given)
         if problem:
@@ -991,7 +1001,7 @@ def copy_output(stream, log):
     read: a buffered pipe's read(n) waits for n bytes or the end, which kept a run's log - and so its progress - empty
     until the run ended."""
     limit = log_limit()
-    with open(log, 'ab') as handle:
+    with stream, open(log, 'ab') as handle:
         written = handle.tell()
         while True:
             data = stream.read1(65536)
@@ -1328,23 +1338,46 @@ def remote_make_script(app, target, values):
             + ' '.join(shlex.quote(item) for item in [target, *values]))
 
 
-def test_target(root):
-    """Where a project's test sessions run: {} (this host) or {'ssh', 'path', 'host'} from its target.test.env
-    (bin/add-project --target test=…). Without one: TEST_TARGET_DEFAULT (local; none: 409 no_test_target)."""
-    path = root / 'target.test.env'
-    if path.is_symlink() or not path.is_file():
-        if (env_value_of(config_text(), 'TEST_TARGET_DEFAULT') or 'local') == 'none':
-            raise Refusal(409, f'{root.name} has no test target: register one (bin/add-project --target test=local or '
-                               'test=ssh://USER@HOST/PATH; the project page in the UI)', 'no_test_target')
+def parse_test_hosts(text):
+    """The host name is the key for placement, resource profiles and reservations."""
+    if text == 'none':
         return {}
-    text = path.read_text(errors='replace')
-    ssh, where = env_value_of(text, 'DEPLOY_SSH') or '', env_value_of(text, 'DEPLOY_PATH') or ''
-    if not ssh:
-        return {}
-    match = REMOTE_SSH.fullmatch(ssh)
-    if not match or not REMOTE_PATH.fullmatch(where) or '..' in where.split('/'):
-        raise Refusal(503, f'{path}: DEPLOY_SSH and DEPLOY_PATH are not USER@HOST and an absolute path', 'project_unconfigured')
-    return {'ssh': ssh, 'path': where.rstrip('/'), 'host': match[1].lower()}
+    hosts = {}
+    for entry in text.split():
+        name, remote = 'local', {}
+        if entry != 'local':
+            ssh, _, directory = entry.removeprefix('ssh://').partition('/')
+            match = REMOTE_SSH.fullmatch(ssh)
+            path = '/' + directory.rstrip('/')
+            if (not entry.startswith('ssh://') or '@' not in ssh or not match or not REMOTE_PATH.fullmatch(path)
+                    or any(part in ('', '.', '..') for part in path.split('/')[1:]) or match[1].lower() == 'local'):
+                raise ValueError('use local and/or ssh://USER@HOST/PATH separated by spaces, or none')
+            name = match[1].lower()
+            remote = {'host': name, 'ssh': ssh, 'path': path}
+        if name in hosts:
+            raise ValueError(f'duplicate test host {name}')
+        hosts[name] = remote
+    if not 1 <= len(hosts) <= 32:
+        raise ValueError('specify 1 to 32 test hosts or none')
+    return hosts
+
+
+def test_hosts():
+    text = config_text()
+    pool = env_value_of(text, 'TEST_HOSTS')
+    if not pool:
+        if re.search(r'^\s*(?:export\s+)?TEST_HOSTS\s*=', text, re.M):
+            raise Refusal(503, 'TEST_HOSTS is empty or invalid, set a pool or none', 'host_unconfigured')
+        if any(PROJECTS.glob('*/target.test.env')):
+            raise Refusal(503, 'set TEST_HOSTS in Test settings before migrating project test targets',
+                          'host_unconfigured')
+        if env_value_of(text, 'TEST_TARGET_DEFAULT') == 'none':
+            return {}
+        pool = 'local'
+    try:
+        return parse_test_hosts(pool)
+    except ValueError as error:
+        raise Refusal(503, f'TEST_HOSTS: {error}', 'host_unconfigured') from None
 
 
 def deploy_hosts():
@@ -1370,7 +1403,7 @@ def remote_separation(remote):
     accepted = (env_value_of(config_text(), 'TEST_SHARED_HOSTS') or '').lower().split()
     if host in ('localhost', '127.0.0.1', '::1') or host == socket.gethostname().lower():
         if host not in accepted:
-            raise Refusal(503, f'the test target {host} is this host: use --target test=local, or accept it with '
+            raise Refusal(503, f'the test target {host} is this host: use local in TEST_HOSTS, or accept it with '
                                f'TEST_SHARED_HOSTS={host}', 'host_unconfigured')
         return
     users = deploy_hosts().get(host)
@@ -1379,41 +1412,73 @@ def remote_separation(remote):
                            f'client code there; accept it with TEST_SHARED_HOSTS={host} (Test settings)', 'host_unconfigured')
 
 
-def check_host(project):
-    """What a project's test target needs, checked now: reachable, Docker 28.2+, rsync, make, python3, git, its
-    directory writable, not a deploy target (or accepted), its memory and disk."""
-    root = build_root(project)
-    remote = test_target(root)
-    checks = []
+def probe_host(remote):
+    """Read capacity outside the admission lock. A probe must never change the worker's HOST."""
     if not remote:
-        return {'project': project, 'host': 'local', 'checks': [{'name': 'target', 'ok': True,
-                                                                  'detail': 'this host (bin/test-session runs here)'}]}
-    with on_host(remote):
-        code, answer = ssh_answer(f'docker version --format "{{{{.Server.Version}}}}" 2>/dev/null || echo no-docker; '
-                                  f'for tool in rsync make python3 git; do command -v $tool >/dev/null || printf "%s " $tool; '
-                                  f'done; echo; mkdir -p -- {shlex.quote(remote["path"])} && test -w {shlex.quote(remote["path"])} '
-                                  '&& echo writable || echo not-writable')
-        checks.append({'name': 'ssh', 'ok': code == 0, 'detail': f'ssh {remote["ssh"]}' + ('' if code == 0 else f': {answer.strip()[-200:]}')})
-        if code == 0:
-            lines = (answer.splitlines() + ['', '', ''])[:3]
-            version = re.match(r'(\d+)\.(\d+)', lines[0])
-            checks.append({'name': 'docker', 'ok': bool(version) and (int(version[1]), int(version[2])) >= GATEWAY_ISOLATION,
-                           'detail': f'Docker {lines[0].strip()} (28.2+ isolates a network\'s gateway)'})
-            checks.append({'name': 'tools', 'ok': not lines[1].strip(),
-                           'detail': f'missing: {lines[1].strip()}' if lines[1].strip() else 'rsync, make, python3, git'})
-            checks.append({'name': 'directory', 'ok': lines[2].strip() == 'writable', 'detail': remote['path']})
-            for name, measure in (('memory', available_mb), ('disk', free_disk_mb)):
-                try:
-                    checks.append({'name': name, 'ok': True, 'detail': f'{measure()} MB free'})
-                except Refusal as refusal:
-                    checks.append({'name': name, 'ok': False, 'detail': refusal.answer['error']})
+        host_separation()
+        require_engine()
+        return available_mb(), free_disk_mb(), os.getloadavg()[0] / (os.cpu_count() or 1)
+    remote_separation(remote)
+    host = remote['host']
+    # One round trip per host. A missing measurement or tool disqualifies this host only.
+    script = """set -e
+export LC_ALL=C
+dir=%s
+for tool in rsync make python3 git docker; do command -v "$tool" >/dev/null; done
+mkdir -p -- "$dir"
+test -w "$dir"
+docker version --format '{{.Server.Version}}'
+root=$(docker info --format '{{.DockerRootDir}}')
+test -n "$root"
+awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo
+df -Pm "$dir" "$root" | awk 'NR > 1 {print $4}'
+cut -d' ' -f1 /proc/loadavg
+getconf _NPROCESSORS_ONLN""" % shlex.quote(remote['path'])
+    result = subprocess.run(['ssh', *SSH_OPTIONS, remote['ssh'], script], capture_output=True, text=True,
+                            timeout=12, env=child_environment())
+    lines = result.stdout.splitlines()
+    if result.returncode or len(lines) != 6:
+        raise Refusal(503, f'{host}: check SSH, Docker, rsync, make, python3, git and the writable test directory',
+                      'gate_unknown')
+    version, memory, disk, docker_disk, load, cores = lines
+    check_engine_version(version)
+    if (not all(value.isdecimal() for value in (memory, disk, docker_disk, cores)) or not int(cores)
+            or not re.fullmatch(r'[0-9]{1,10}(?:\.[0-9]+)?', load)):
+        raise Refusal(503, f'{host}: invalid memory, disk or load reading', 'gate_unknown')
+    return int(memory), min(int(disk), int(docker_disk)), float(load) / int(cores)
+
+
+def probe_hosts(hosts):
+    def measure(name):
         try:
-            remote_separation(remote)
-            checks.append({'name': 'separation', 'ok': True, 'detail': 'not a deploy target of a project here (or accepted)'})
-        except Refusal as refusal:
-            checks.append({'name': 'separation', 'ok': False, 'detail': refusal.answer['error']})
-    return {'project': project, 'host': remote['host'], 'ssh': remote['ssh'], 'path': remote['path'], 'checks': checks,
-            'ok': all(item['ok'] for item in checks)}
+            return probe_host(hosts[name])
+        except Refusal as error:
+            return error
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return Refusal(503, f'{name}: test host checks failed or timed out', 'gate_unknown')
+
+    if len(hosts) <= 1:
+        return {name: measure(name) for name in hosts}
+    with ThreadPoolExecutor(max_workers=16) as workers:
+        return dict(zip(hosts, workers.map(measure, hosts)))
+
+
+def check_host(project=None):
+    if project:
+        build_root(project)
+    results = []
+    for name, result in probe_hosts(test_hosts()).items():
+        if isinstance(result, Refusal):
+            checks = [{'name': 'host', 'ok': False, 'detail': result.answer['error']}]
+        else:
+            memory, disk, load = result
+            checks = [{'name': key, 'ok': True, 'detail': detail} for key, detail in (
+                ('separation', 'permitted for test sessions'), ('docker', 'Docker 28.2+'),
+                ('memory', f'{memory} MB available'), ('disk', f'{disk} MB free'), ('load', f'{load:.2f} per CPU'))]
+            if name != 'local':
+                checks.insert(0, {'name': 'ssh', 'ok': True, 'detail': 'SSH, tools and writable directory'})
+        results.append({'host': name, 'checks': checks, 'ok': not isinstance(result, Refusal)})
+    return {'hosts': results, 'ok': bool(results) and all(item['ok'] for item in results)}
 
 
 # Every git over a project's repositories: no hooks, no fsmonitor, no system or global configuration.
@@ -1592,6 +1657,12 @@ def build_repositories(root):
 
 
 def fetch_build_root(root):
+    # Concurrent session creates write the same remote-tracking refs. Other projects can fetch independently.
+    with locked(SESSIONS / f'.{root.name}.fetch.lock'):
+        return fetch_repositories(root)
+
+
+def fetch_repositories(root):
     """git fetch origin of the build root's repositories (refs only: no working tree, no local branch, never a deploy's
     checkout; the submodule commits the new ones need too), so a session takes the newest trusted commit, also of a
     project nothing deploys. Skipped, and said, while a deploy of the project runs (it fetches itself). 503 fetch_failed
@@ -2125,32 +2196,35 @@ def free_disk_mb():
     return min(free)
 
 
-def memory_gate(needed, creating_mb=0, what='a test session'):
+def memory_gate(needed, creating_mb=0, what='a test session', available=None):
     reserve = settings()['TEST_SESSION_RESERVE_MB']
-    left = available_mb() - creating_mb
+    left = (available_mb() if available is None else available) - creating_mb
     if left - needed < reserve:
         raise Refusal(409, f'not enough memory for {what}: {left} MB available, {needed + reserve} MB needed '
                            f'({needed} MB of container limits + TEST_SESSION_RESERVE_MB)', 'memory',
                       needed_mb=needed + reserve, available_mb=left)
 
 
-def disk_gate(needed, what='a test session'):
-    disk = free_disk_mb()
+def disk_gate(needed, what='a test session', disk=None):
+    if disk is None:
+        disk = free_disk_mb()
     if disk < needed:
         raise Refusal(409, f'not enough disk for {what}: {disk} MB free, {needed} MB needed', 'disk', needed_mb=needed,
                       available_mb=disk)
 
 
-def session_gates(limits, creating):
-    """409 when a new session does not fit: MemAvailable minus the limits of each session still being created (its
-    containers are not running yet) minus this one's must leave the reserve; the disk must have room."""
-    memory_gate(session_memory_mb(limits), creating * session_memory_mb(limits))
-    disk_gate(limits['TEST_SESSION_DISK_MB'])
+def session_gates(limits, creating, memory=None, disk=None):
+    """Deduct budgets of builds that have not yet appeared in the host measurements."""
+    needed = session_memory_mb(limits)
+    reserved = sum(item.get('memory_mb') or needed for item in creating)
+    space = limits['TEST_SESSION_DISK_MB']
+    disk = (free_disk_mb() if disk is None else disk) - len(creating) * space
+    disk_gate(space, disk=disk)
+    memory_gate(needed, reserved, available=memory)
 
 
 def run_gates(limits, memory=None, workers=1):
-    """Before every run and snapshot (on the host its Playwright container runs on): that container's limit, as its
-    workers make it, must fit in memory, its quota on the disk."""
+    """Before every run and snapshot, check its container memory and disk quota on the session host."""
     memory_gate(memory or limits['TEST_RUN_MEMORY_MB'], what=f'a run of {workers} worker{"s" if workers > 1 else ""} '
                                                               f'({memory or limits["TEST_RUN_MEMORY_MB"]} MB)')
     disk_gate(limits['TEST_RUN_DISK_MB'] + limits['TEST_RUN_ARTIFACTS_MB'], 'a run')
@@ -2257,7 +2331,7 @@ def keep_busy(data, limits, why):
     changed = update_session(data['project'], data['id'], ('ready',), expires_at=target, auto_extended_at=now(),
                              auto_extensions=int(data.get('auto_extensions') or 0) + 1)
     if changed:
-        say(session_dir(data['project']) / 'log', f'extended automatically while busy ({why}; '
+        say(session_dir(data['project'], data['id']) / 'log', f'extended automatically while busy ({why}; '
                                                   f'{"run " + running["id"] if running else "no run"} running, '
                                                   f'{len(waiting)} waiting): it expires at {iso(target)}')
     return changed
@@ -2297,8 +2371,12 @@ def end_busy_session(data, limits):
     return done
 
 
-def session_dir(project):
-    return SESSIONS / project
+def session_dir(project, identifier=None):
+    """Single-host installs can keep their existing paths. Never follow a sibling's clone or report."""
+    primary = SESSIONS / project
+    if not identifier or (read_json(primary / 'session.json') or {}).get('id') == identifier:
+        return primary
+    return SESSIONS / f'{project}.{identifier}'
 
 
 def history_dir():
@@ -2340,7 +2418,7 @@ def archived_results(identifier):
 def session_results(session):
     """A session's results directory in its clone (.generated/test/data/playwright, where its unified report/ is), or
     None once the clone is gone."""
-    directory = session_dir(session['project']) / (session.get('clone') or 'repo')
+    directory = session_dir(session['project'], session['id']) / (session.get('clone') or 'repo')
     for relative in ('app', 'app/docker', '.'):
         if (directory / relative / 'Makefile').is_file():
             return directory / relative / '.generated/test/data/playwright'
@@ -2376,11 +2454,13 @@ def archive_report(data, log):
             remove_tree(target)
 
 
-def archive_session(project):
+def archive_session(project, identifier=None):
     """Under the sessions' lock: the project's ended session's record and log into the history; its directory removed.
     False when the directory cannot be removed yet."""
-    directory = session_dir(project)
+    directory = session_dir(project, identifier)
     data = read_json(directory / 'session.json')
+    if live_session(data) or (identifier and (data or {}).get('id') != identifier):
+        return False
     if isinstance(data, dict) and SESSION_ID.fullmatch(str(data.get('id', ''))):
         history_dir().mkdir(parents=True, exist_ok=True)
         write_json(history_dir() / f'{data["id"]}.json', data)
@@ -2443,8 +2523,8 @@ def public_session(data):
 def update_session(project, identifier=None, expect=None, **fields):
     """Change a session's record under the lock; only while it is still session identifier (when given) in one of the
     statuses expect (when given). The record afterwards, or None when it was not changed."""
-    path = session_dir(project) / 'session.json'
     with locked(SESSIONS / '.lock'):
+        path = session_dir(project, identifier) / 'session.json'
         data = read_json(path) or {}
         if (identifier and data.get('id') != identifier) or (expect and data.get('status') not in expect):
             return None
@@ -2528,6 +2608,10 @@ def require_engine():
     """503 gate_unknown unless the daemon can isolate a network's gateway (no address on the host)."""
     found = subprocess.run(['docker', 'version', '--format', '{{.Server.Version}}'], capture_output=True, text=True,
                            timeout=60, env=child_environment()).stdout.strip()
+    check_engine_version(found)
+
+
+def check_engine_version(found):
     match = re.match(r'(\d+)\.(\d+)', found)
     if not match or (int(match[1]), int(match[2])) < GATEWAY_ISOLATION:
         raise Refusal(503, f'Docker Engine {found or "?"} cannot isolate a session network\'s gateway (needs '
@@ -2566,26 +2650,17 @@ def create(options):
     ttl = options.ttl or limits['TEST_SESSION_TTL_MINUTES']
     if not 1 <= ttl <= limits['TEST_SESSION_MAX_MINUTES']:
         raise Refusal(400, f'ttl_minutes: 1–{limits["TEST_SESSION_MAX_MINUTES"]}')
-    # Before anything slow (the build root's fetch, the test host's checks over SSH): a project with a session answers
-    # at once, not after a minute a reverse proxy gives up on (502). Checked again under the lock below.
-    known = refuse_existing(options.project, client)
+    hosts = test_hosts()
+    known, free = free_hosts(options.project, client, hosts, sessions())
     if known:
         return public_session(known), False
     docker_directory(root)
-    remote = test_target(root)
-    limits = host_settings(remote.get('host') or 'local')
-    if remote:
-        remote_separation(remote)
-    else:
-        host_separation()
     require_setup()
     require_setup(MEDIA_CAPABILITY, '5.14.0')
     # A run's specs may read the shop's code (/e2e/shop, AUTOTEST_SHOP_SOURCE): setup mounts it.
     require_setup('e2e-shop-source-v1', '5.15.0')
     if backup:
         require_setup(BACKUP_CAPABILITY, '6.0.0', 'test sessions from a backup')
-    with on_host(remote):
-        require_engine()
     # The newest of origin first (a tests-only project is fetched by nothing else), then the trusted commit of it.
     fetch_notes = fetch_build_root(root)
     # The host-side tree: env_ref itself when trusted, else the deploy branch's tip with env_ref's specs on it.
@@ -2597,31 +2672,31 @@ def create(options):
         egress = session_egress(root, commit)
     except ValueError as error:  # an invalid TEST_EGRESS_DENY of this host
         raise Refusal(503, f'TEST_EGRESS_DENY: {error}', 'host_unconfigured') from None
+    probes = probe_hosts(free)
     with locked(SESSIONS / '.lock'), locked(RUNS / '.lock'):
-        known = refuse_existing(options.project, client)
+        if hosts != test_hosts():
+            raise Refusal(409, 'the test host pool changed during placement, retry the request', 'pool_changed')
+        records = sessions()
+        known, free = free_hosts(options.project, client, hosts, records)
         if known:
             return public_session(known), False
         if deploy_running(root):
             raise Refusal(409, f'a deploy of {options.project} is running; try again when it has finished', 'deploy_locked')
-        pending_memory = None
-        with on_host(remote):  # the gates measure the host the session runs on
-            creating_same = sum(1 for item in sessions() if item.get('status') == 'creating'
-                                and (item.get('remote') or {}).get('host') == remote.get('host'))
-            try:
-                session_gates(limits, creating_same)
-            except Refusal as refusal:
-                if refusal.answer.get('reason') == 'memory' and getattr(options, 'wait_for_memory', False):
-                    disk_gate(limits['TEST_SESSION_DISK_MB'])
-                    pending_memory = refusal.answer
-                else:
-                    raise
-        directory = session_dir(options.project)
-        if not archive_session(options.project):
-            raise Refusal(503, f'the previous session of {options.project} is still being removed', 'cleanup_pending')
+        remote, limits, pending_memory = choose_host(free, probes, records, getattr(options, 'wait_for_memory', False))
+        identifier = 'ts-' + secrets.token_hex(6)
+        project = options.project
+        # A pool may shrink while sessions still own their original directories.
+        primary = session_dir(project)
+        if len(hosts) > 1 or live_session(read_json(primary / 'session.json') or {}):
+            directory = session_dir(project, identifier)
+        else:
+            directory = primary
+            if not archive_session(project):
+                raise Refusal(503, f'the previous session of {project} is still being removed', 'cleanup_pending')
         directory.mkdir(parents=True, mode=0o750)
         moment = now()
         status = 'pending_memory' if pending_memory else 'creating'
-        data = {'id': 'ts-' + secrets.token_hex(6), 'project': options.project, 'status': status, 'db': options.db,
+        data = {'id': identifier, 'project': options.project, 'status': status, 'db': options.db,
                 'db_backup': backup,
                 'env_ref': options.env_ref or branch, 'env_commit': commit, 'env_branch': branch,
                 # Known now when env_ref is trusted (the specs are that commit's); else once creating has fetched them.
@@ -2643,6 +2718,8 @@ def create(options):
                 'egress_source': {key: egress[key] for key in ('path', 'commit', 'listed', 'denied', 'enabled')},
                 'fetch_note': '; '.join(fetch_notes) or None, 'setup': setup_version(),
                 'audit': [audit_entry('create', options.by, status=status)]}
+        if pending_memory:
+            data['queued_at_ns'] = time.time_ns()
         write_json(directory / 'session.json', data)
         if not pending_memory:
             data['worker'] = identity(detach('create-worker', f'--id={data["id"]}'))
@@ -2650,21 +2727,84 @@ def create(options):
     return public_session(data), True
 
 
-def refuse_existing(project, client):
-    """A create's refusals that need nothing but the project's record: a cancelled client_run_id (409 cancelled), a
-    session being torn down (503 cleanup_pending), a live one (409 session_exists, naming it). The record when it is
-    the session this client_run_id made (the same request again), else None."""
+def live_session(item):
+    return bool(item) and item.get('status') not in ('destroyed', 'expired', 'failed')
+
+
+def session_host(item):
+    return (item.get('host') or (item.get('remote') or {}).get('host') or 'local').lower()
+
+
+def free_hosts(project, client, hosts, records):
+    """Check idempotency before fetching, then again with fresh reservations under the lock."""
     refuse_tombstone(project, client)
-    existing = read_json(session_dir(project) / 'session.json')
-    if existing and client is not None and existing.get('client_run_id') == client:
-        return existing  # the same request again: the session it made
-    if existing and existing.get('status') == 'destroying':
-        raise Refusal(503, f'the previous session of {project} ({existing["id"]}) is still being torn down',
-                      'cleanup_pending', session=existing['id'])
-    if existing and existing.get('status') not in ('destroyed', 'expired', 'failed'):
-        raise Refusal(409, f'{project} has a test session already ({existing["id"]}, {existing["status"]}): use it, or '
-                           'destroy it first (one live session per project)', 'session_exists', session=existing['id'])
-    return None
+    busy = {}
+    for item in records:
+        if item.get('project') == project:
+            if client and item.get('client_run_id') == client:
+                return item, {}
+            if live_session(item):
+                busy[session_host(item)] = item
+    if not hosts:
+        raise Refusal(409, 'test sessions are disabled in Test settings (TEST_HOSTS=none)', 'no_test_target')
+    free = {name: remote for name, remote in hosts.items() if name not in busy}
+    if not free:
+        existing = next((busy[name] for name in hosts if busy[name]['status'] != 'destroying'), None)
+        if not existing:
+            raise Refusal(503, f'a previous session of {project} is still being torn down', 'cleanup_pending',
+                          session=busy[next(iter(hosts))]['id'])
+        raise Refusal(409, f'{project} has a session on every test host: use {existing["id"]} or destroy it first',
+                      'session_exists', session=existing['id'])
+    return None, free
+
+
+def choose_host(free, probes, records, wait):
+    """Account for sessions admitted since the probe. Prefer instant starts, then spare slots per unit of load."""
+    choices, errors = [], []
+    for name, remote in free.items():
+        result = probes.get(name)
+        if result is None:  # occupied before probes, released while measuring
+            continue
+        if isinstance(result, Refusal):
+            errors.append(result)
+            continue
+        limits = host_settings(name)
+        memory, disk, load = result
+        resident = [item for item in records if session_host(item) == name and live_session(item)]
+        creating = [item for item in resident if item['status'] == 'creating']
+        needed = session_memory_mb(limits)
+        reserved = sum(item.get('memory_mb') or needed for item in creating)
+        space = limits['TEST_SESSION_DISK_MB']
+        pending = None
+        try:
+            session_gates(limits, creating, memory, disk)
+            waiting = sum(item['status'] == 'pending_memory' for item in resident)
+            if waiting:
+                raise Refusal(409, f'earlier sessions are waiting for memory on {name}', 'memory',
+                              waiting_sessions=waiting)
+        except Refusal as error:
+            if wait and error.answer.get('reason') == 'memory':
+                pending = error.answer
+            else:
+                errors.append(error)
+                continue
+        headroom = (memory - reserved - limits['TEST_SESSION_RESERVE_MB']) / max(needed, 1)
+        slots = min(headroom, disk / space - len(creating)) if space else headroom
+        busy = sum(bool(item.get('active_run') or item['status'] in ('creating', 'pending_memory')
+                        or slot_holder(item['id'])) for item in resident)
+        score = slots / (1 + load + busy + len(resident) / 2) if slots > 0 else slots - busy - load
+        choices.append(((pending is None, score), remote, limits, pending))
+    if choices:
+        return max(choices, key=lambda item: item[0])[1:]
+    if free.keys() - probes.keys():
+        raise Refusal(409, 'available test hosts changed during placement, retry the request', 'pool_changed')
+    for reason in ('memory', 'disk'):
+        for error in errors:
+            if error.answer.get('reason') == reason:
+                raise error
+    if len(errors) == 1:
+        raise errors[0]
+    raise Refusal(503, 'no test host available, check the pool in Test settings', 'no_test_host')
 
 
 def detach(*arguments):
@@ -2903,7 +3043,7 @@ def autotest_prepare(log, app, run=None):
 
 def create_worker(identifier):
     data = find_session(identifier)
-    project, directory = data['project'], session_dir(data['project'])
+    project, directory = data['project'], session_dir(data['project'], data['id'])
     log = directory / 'log'
     if not update_session(project, identifier, ('creating',), worker=identity(os.getpid())):
         return
@@ -2993,7 +3133,10 @@ def create_worker(identifier):
         for step, target, arguments in (('test-prepare', 'test-prepare', (*source, *media)),
                                         ('e2e-install', 'e2e-install', (f'container={identifier}',))):
             advance(step)
+            offset = log_size(log)
             if make(log, app, target, *arguments):
+                if target == 'test-prepare':
+                    raise RuntimeError(prepare_failure(log_since(log, offset)))
                 raise RuntimeError(f'make {target} failed (see the session log)')
         # A project with the shared test framework (its runner contract): the framework's facts, fresh accounts and
         # warm-up (setup's session-autotest-v1, inside the session's network: TEST_HOST_ROUTE=off); ready only after it.
@@ -3639,7 +3782,7 @@ TEARDOWN_PROBLEM = {}  # why the last teardown is not complete, when it is somet
 def teardown(data, log):
     """teardown_here on the session's host (its remote test target, or this host)."""
     TEARDOWN_PROBLEM.clear()
-    remote = data.get('remote') or (read_json(session_dir(data['project']) / 'session.json') or {}).get('remote')
+    remote = data.get('remote') or (read_json(session_dir(data['project'], data['id']) / 'session.json') or {}).get('remote')
     with on_host(remote):
         if remote and ssh_answer('true', timeout=30)[0]:
             TEARDOWN_PROBLEM['text'] = (f'the remote test host {remote["host"]} cannot be reached: its containers, images '
@@ -3650,7 +3793,7 @@ def teardown(data, log):
             return False
         if remote:
             # The session's copy there (its clone, data directories, ENV=test's copy and data), then this host's.
-            place = f'{remote["path"]}/test-sessions/{data["project"]}'
+            place = remote_of(session_dir(data['project'], data['id']))
             target = shlex.quote(place)
             code, answer = ssh_answer(f'rm -rf -- {target} && test ! -e {target}', timeout=600)
             if code and remove_remote_root_files(place, log):
@@ -3680,7 +3823,7 @@ def remove_remote_root_files(place, log):
 def teardown_here(data, log):
     """Stop a session's run, its worker and its commands, remove its containers (its own, checked by label), networks,
     volumes and images, delete its tree. True only when all of that is confirmed gone (else a retry runs it again)."""
-    directory = session_dir(data['project'])
+    directory = session_dir(data['project'], data['id'])
     cancel_queue(data['id'], 'the session ended')
     run = data.get('active_run')
     if run:
@@ -3786,7 +3929,7 @@ def destroy(identifier, by, reason='destroyed', wait=False):
     if creating:
         stop_worker(data.get('worker'))
     # Its command too (a clone, make), here and now: the background teardown must not race a make that still runs.
-    stop_command((read_json(session_dir(data['project']) / 'session.json') or data).get('command'), identifier)
+    stop_command((read_json(session_dir(data['project'], data['id']) / 'session.json') or data).get('command'), identifier)
     update_session(data['project'], identifier, ('destroying',), worker=None)
     if wait:
         destroy_worker(identifier)
@@ -3797,8 +3940,15 @@ def destroy(identifier, by, reason='destroyed', wait=False):
 
 def destroy_worker(identifier):
     data = find_session(identifier)
-    directory = session_dir(data['project'])
-    with open(directory.parent / f'.{data["project"]}.destroy.lock', 'a') as handle:
+    directory = session_dir(data['project'], data['id'])
+    if data['status'] != 'destroying':
+        return
+    lock = directory.parent / f'.{directory.name}.destroy.lock' if directory.name == data['project'] else directory / '.destroy.lock'
+    try:
+        handle = open(lock, 'a')
+    except FileNotFoundError:
+        return  # already archived
+    with handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -3868,14 +4018,14 @@ def reset_db(identifier, by):
                       'run_active', run=busy['id'])
     # One reset at a time: the claim is made under the sessions' lock, so two requests cannot both pass the check above.
     with locked(SESSIONS / '.lock'):
-        current = read_json(session_dir(project) / 'session.json') or {}
+        current = read_json(session_dir(project, identifier) / 'session.json') or {}
         if current.get('id') != identifier or current.get('status') != 'ready':
             raise Refusal(409, f'session {identifier} has ended', 'session_not_ready')
         if resetting(current):
             raise Refusal(409, f'session {identifier} is already resetting its database', 'reset_in_progress')
         current.update(step=RESET_STEP, db_reset_step=None, db_reset_by=by, db_reset_started_at=now(), db_reset_error=None,
                        worker=None, audit=append_audit(current.get('audit'), 'reset-db', by))
-        write_json(session_dir(project) / 'session.json', current)
+        write_json(session_dir(project, identifier) / 'session.json', current)
     # A run may have taken the slot between the look above and the claim; start_queued checks the claim under the runs'
     # lock, so after the claim no more can: this look is final.
     with locked(RUNS / '.lock'):
@@ -3884,7 +4034,7 @@ def reset_db(identifier, by):
         update_session(project, identifier, ('ready',), step=None, db_reset_started_at=None, db_reset_by=None)
         raise Refusal(409, f'run {busy["id"]} is still {busy["status"]} in session {identifier}: cancel it or wait, then reset',
                       'run_active', run=busy['id'])
-    say(session_dir(project) / 'log', f'database reset asked by {by}')
+    say(session_dir(project, identifier) / 'log', f'database reset asked by {by}')
     keep_busy(find_session(identifier), settings(), 'database reset')
     update_session(project, identifier, ('ready',), worker=identity(detach('reset-db-worker', f'--id={identifier}')))
     return public_session(find_session(identifier))
@@ -3932,9 +4082,37 @@ def quiesce_db_containers(log, project_name):
     run_logged(log, ['docker', 'restart', '--time', '10', *targets], env=child_environment(), timeout=120)
 
 
+def prepare_failure(text):
+    """Expose the script, error number and location, without copying SQL or row values into the API."""
+    # Only the import immediately preceding a load error is evidence. Migrations use a separate write client.
+    script = re.compile(r'(?i)(?:(?:loading|importing|applying|SQL \([^()]+\):|Import:)[ \t]+)?(?:[\w.-]*/)*'
+                        r'([A-Za-z0-9_][\w.-]{0,100}\.sql(?:\.gz)?)')
+    diagnostic = re.compile(r'(?:^|\b(Database (?:load|write|dump) failed|Cannot read the database|'
+                            r'The database is not ready):[ \t]*)ERROR[ \t]+([0-9]{4,5})\b'
+                            r'(?: \(([A-Z0-9]{5})\))?(?: at line ([0-9]{1,10})\b)?')
+    details = []
+    previous = ''
+    for entry in text.splitlines():
+        entry = entry.strip()
+        if not entry:
+            continue
+        error = diagnostic.search(entry)
+        if not error:
+            previous = entry
+            continue
+        operation, number, state, line = error.groups()
+        source = script.fullmatch(previous)
+        if source and operation in (None, 'Database load failed'):
+            details.append(source[1])
+        details.append(f'MySQL ERROR {number}' + (f' ({state})' if state else '') + (f' at line {line}' if line else ''))
+        break
+    details.append('see the session log')
+    return 'make test-prepare failed (' + ', '.join(details) + ')'
+
+
 def reset_db_worker(identifier):
     data = find_session(identifier)
-    project, directory = data['project'], session_dir(data['project'])
+    project, directory = data['project'], session_dir(data['project'], data['id'])
     log = directory / 'log'
     if not resetting(data) or not update_session(project, identifier, ('ready',), worker=identity(os.getpid())):
         return
@@ -3979,8 +4157,9 @@ def reset_db_worker(identifier):
         advance(step)
         quiesce_db_containers(log, f'{session_name(data)}-test')
         say(log, f'database reset: make test-prepare {" ".join(source)}')
+        offset = log_size(log)
         if make(log, app, 'test-prepare', *source, *media):
-            raise RuntimeError('make test-prepare failed (see the session log)')
+            raise RuntimeError(prepare_failure(log_since(log, offset)))
         if has_framework(content) and setup_has(AUTOTEST_CAPABILITY):
             step = 'autotest-prepare'
             advance(step)
@@ -4038,7 +4217,7 @@ def resume_session(identifier, by):
         raise Refusal(409, f'session {identifier} is resetting its database', 'reset_in_progress')
     update_session(project, identifier, ('ready',), poisoned=False, poisoned_at=None, poisoned_by=None, poisoned_reason=None,
                    audit=append_audit(data.get('audit'), 'resume', by))
-    say(session_dir(project) / 'log', f'queue resumed by {by}')
+    say(session_dir(project, identifier) / 'log', f'queue resumed by {by}')
     with contextlib.suppress(Refusal, OSError, RuntimeError, subprocess.SubprocessError):
         start_queued(identifier)
     return public_session(find_session(identifier))
@@ -4259,7 +4438,7 @@ def autotest_fields(request, session):
     if ref is not None:
         if not isinstance(ref, str) or not REF.fullmatch(ref):
             raise Refusal(400, 'tests_ref: a branch, tag or commit of the shared test framework\'s repository')
-        if not (session.get('framework') or has_framework(session_dir(session['project']) / 'content')):
+        if not (session.get('framework') or has_framework(session_dir(session['project'], session['id']) / 'content')):
             raise Refusal(400, f'tests_ref: {session["project"]} has no shared test framework (app/tests/test-framework)')
         fields['tests_ref'] = ref
     return fields
@@ -4346,7 +4525,7 @@ def run_dir(identifier):
 # What "view" sees of a run that used storage states: its outcome in numbers, never text a page could have put there.
 VIEW_ONLY = ('id', 'kind', 'status', 'target', 'project', 'environment', 'session', 'client_run_id', 'summary', 'roles',
              'created_at', 'started_at', 'finished_at', 'executed', 'env_commit', 'tests_commit', 'workers', 'test_kind',
-             'position', 'report', 'shard', 'release_gate')
+             'position', 'report', 'shard', 'release_gate', 'shard_evidence')
 
 
 def public_run(data, full=True, positions=None):
@@ -4358,7 +4537,7 @@ def public_run(data, full=True, positions=None):
                                             'client_run_id', 'step', 'error', 'errors', 'summary', 'tests', 'artifacts',
                                             'created_by', 'roles', 'path', 'snapshot', 'workers', 'memory_mb', 'cpus', 'egress',
                                             'tests_counts', 'artifacts_total', 'resources', 'note', 'warnings', 'test_kind',
-                                            'selection', 'projects', 'report', 'shard', 'release_gate', 'rerun_failed', 'rerun_not_run', 'tests_ref',
+                                            'selection', 'projects', 'report', 'shard', 'release_gate', 'shard_evidence', 'rerun_failed', 'rerun_not_run', 'tests_ref',
                                             'tests_source', 'specs_ref', 'specs_commit', 'specs_source', 'workers_auto', 'queue_note',
                                             'memory_available_min_mb', 'autotest_retried', 'mock_restarted', 'not_run', 'end_reason', 'audit')}
     shown['actor'] = data.get('actor') or data.get('created_by')
@@ -4803,7 +4982,7 @@ def session_log_range(identifier, offset=None, limit=LOG_PAGE, name='log'):
     page (from a whole line)."""
     data = find_session(identifier)
     live = any(item['id'] == identifier for item in sessions())
-    base, name = (session_dir(data['project']), name) if live else (history_dir(), f'{identifier}.{name}')
+    base, name = (session_dir(data['project'], data['id']), name) if live else (history_dir(), f'{identifier}.{name}')
     return log_range(base, name, offset, limit)
 
 
@@ -4920,7 +5099,7 @@ def cancel_by_key(project, client, by):
         run = cancel_run(known['run'], f'cancelled by {by} (client_run_id {client})', by)
     for session in sessions():
         if session['project'] == project and session.get('client_run_id') == client and \
-                session['status'] in ('creating', 'ready', 'failed'):
+                session['status'] in ('pending_memory', 'creating', 'ready', 'failed'):
             destroy(session['id'], by, 'destroyed')
     return {'cancelled': True, 'run': public_run(run) if run else None}
 
@@ -4946,12 +5125,13 @@ def request_project(request):
     return project if NAME.fullmatch(str(project or '')) else None
 
 
-def existing_run(project, client, target, kind):
+def existing_run(project, client, target, kind, session=None):
     """The run a client_run_id already made, refused when a cancel by that key came first (409 cancelled) or when it
     named another target or kind (409 client_run_id_conflict)."""
     refuse_tombstone(project, client)
     existing = known_run(project, client)
-    if existing and (existing.get('target') != target or existing.get('kind') != kind):
+    if existing and (existing.get('target') != target or existing.get('kind') != kind or
+                     (session and existing.get('session') != session)):
         raise Refusal(409, f'client_run_id {client} of {project} names run {existing["id"]} ({existing.get("kind")} '
                            f'{existing.get("target")})', 'client_run_id_conflict', run=existing['id'])
     return existing
@@ -5339,7 +5519,7 @@ def start_run(request, by, manage, states, kind='run'):
     if target == 'test' and not request.get('project') and SESSION_ID.fullmatch(str(request.get('session') or '')):
         request = {**request, 'project': find_session(request['session'])['project']}
     root = build_root(request.get('project'))
-    existing = existing_run(root.name, client, target, kind)
+    existing = existing_run(root.name, client, target, kind, request.get('session'))
     if existing:
         return public_run(existing, full=manage), False
     limits = settings()
@@ -5459,7 +5639,7 @@ def start_run(request, by, manage, states, kind='run'):
     RUNS.mkdir(parents=True, exist_ok=True)
     # The slot first, so no two requests prepare a patch for the same place; its record says it is being prepared.
     with locked(RUNS / '.lock'):
-        existing = existing_run(root.name, client, target, kind)
+        existing = existing_run(root.name, client, target, kind, request.get('session'))
         if existing:
             return public_run(existing, full=manage), False
         if target == 'test':
@@ -5548,7 +5728,7 @@ def usable_session(identifier, project, end_old=True):
 
 
 def session_app(session):
-    directory = session_dir(session['project']) / 'repo'
+    directory = session_dir(session['project'], session['id']) / 'repo'
     for relative in ('app', 'app/docker'):
         if (directory / relative / 'Makefile').is_file():
             return directory / relative
@@ -5660,7 +5840,7 @@ def framework_content(session, ref, log):
     written as regular files only - data that setup mounts read-only over the trusted framework's (make e2e
     framework_content=); its runner, kit and tf stay the trusted commit's. (commit, where it came from)."""
     root = build_root(session['project'])
-    directory = session_dir(session['project'])
+    directory = session_dir(session['project'], session['id'])
     repository = directory / (session.get('clone') or 'repo') / in_repo(root, FRAMEWORK)
     if not (repository / '.git').exists():
         raise Refusal(400, f'tests_ref: the session has no shared test framework ({FRAMEWORK})')
@@ -5817,7 +5997,34 @@ def report_kind(report, name):
     return kind if isinstance(kind, dict) else {}
 
 
-def reconcile_attempt(outcome, report, previous, code=None, shard=None):
+def shard_plan(report, kind, attempt, request, project_name, commits):
+    """Match setup's RunReport.configure_shard before factoring out each session's unique PROJECT_NAME."""
+    plan = kind.get('shards')
+    if not isinstance(plan, dict) or not project_name or report['run'].get('project') != project_name:
+        return {}
+    part, total = map(int, attempt['shard'].split('/'))
+    finished = plan.get('finished')
+    if plan.get('total') != total or not isinstance(finished, list) or part not in finished:
+        return {}
+    selection = [f'--{key.replace("_", "-")}={request[key]}' for key in ('grep', 'grep_invert') if request.get(key)]
+    selection.extend(request.get('files') or [])
+    selection.extend(f'--project={name}' for name in request.get('projects') or [])
+    arguments = [arg for pair in sorted(f'{name}={sha}' for name, sha in commits.items()) for arg in ('--commit', pair)]
+
+    def digest(project):
+        return hashlib.sha256(json.dumps([project, selection, arguments], sort_keys=True).encode()).hexdigest()
+
+    if plan.get('selection') != digest(project_name):
+        return {}
+    cases = [item['id'] for item in report_cases(report) if item.get('kind') == 'e2e'
+             and item.get('pass', 1) == attempt['number'] and isinstance(item.get('id'), str)]
+    if not cases or len(set(cases)) != attempt.get('results') or len(cases) != len(set(cases)):
+        return {}
+    return {'selection': digest(request['project']),
+            'case_hashes': [hashlib.sha256(case.encode()).hexdigest()[:32] for case in cases]}
+
+
+def reconcile_attempt(outcome, report, previous, code=None, shard=None, request=None, project_name=None):
     """The Playwright run and the cumulative release gate answer different questions."""
     kind = report_kind(report or {}, 'e2e')
     identity = check_pass(report, 'e2e')
@@ -5829,6 +6036,23 @@ def reconcile_attempt(outcome, report, previous, code=None, shard=None):
     gate = report.get('gate')
     if isinstance(gate, dict) and gate.get('verdict') in ('pass', 'fail', 'open'):
         outcome['release_gate'] = gate['verdict']
+    if (shard and isinstance(attempt, dict) and attempt.get('shard') == shard
+            and attempt.get('number') == identity[1] and outcome.get('release_gate') in ('pass', 'fail')):
+        commits = (report.get('run') or {}).get('commits') or {}
+        results = attempt.get('results')
+        outcome['shard_evidence'] = {
+            'shard': shard,
+            'commits': {key: value for key, value in commits.items()
+                        if key in ('shop', 'env', 'framework', 'setup', 'specs') and isinstance(value, str)
+                        and COMMIT.fullmatch(value)} if isinstance(commits, dict) else {},
+            'complete': attempt.get('complete') is True,
+            'passed': code == 0 and kind.get('exitCode') == 0 and attempt.get('passed') is True,
+            'not_applicable': attempt.get('notApplicable') is True,
+            'results': results if type(results) is int and results >= 0 else None,
+        }
+        if request and attempt.get('complete') is True:
+            evidence = outcome['shard_evidence']
+            evidence.update(shard_plan(report, kind, attempt, request, project_name, evidence['commits']))
     skipped = (outcome.get('summary') or {}).get('skipped', 0)
     if (code == 0 and shard and outcome.get('status') == 'error' and not outcome.get('executed')
             and not outcome.get('errors') and skipped and outcome.get('release_gate') in ('pass', 'fail')
@@ -5927,7 +6151,7 @@ def run_worker(identifier):
                 specs = session_specs(session, log)
             if (directory / 'patch.diff').is_file():
                 specs = apply_patch(specs, (directory / 'patch.diff').read_text(), directory)
-            content = session_dir(session['project']) / 'content'
+            content = session_dir(session['project'], session['id']) / 'content'
             write_specs(content, specs)
             remove_tree(content / 'framework-ref')
             if data.get('tests_ref'):
@@ -6014,9 +6238,19 @@ def run_worker(identifier):
             return result, watched, sampled
         offset = log_size(log)
         code, killed, resources = e2e()
-        if data['target'] == 'test' and prefix and code not in (0, 124, 125, 130):
+        def preflight_failure():
+            # A failed check after the browser started must preserve its partial results and isolation evidence.
+            if code in (0, 124, 125, 130) or data['target'] != 'test':
+                return False
+            if (results / 'report.json').exists() or any((results / name / 'inbox/e2e').exists() for name in LIVE_INBOXES):
+                return False
             tail = log_since(log, offset)
-            if CHECKOUT_SENTINEL not in tail and (MOCK_UNRESPONSIVE in tail or MOCK_NO_CERT in tail):
+            return (ISOLATION_SENTINEL not in tail and CHECKOUT_SENTINEL not in tail
+                    and not re.search(r'Running \d+ tests? using \d+ workers?', tail))
+
+        if prefix and preflight_failure():
+            tail = log_since(log, offset)
+            if MOCK_UNRESPONSIVE in tail or MOCK_NO_CERT in tail:
                 mock_name = f'{prefix}mock'
                 say(log, f'make e2e failed (mock unresponsive): restarting {mock_name}, then running once more')
                 if run_logged(log, ['docker', 'restart', '--time', '10', mock_name],
@@ -6028,8 +6262,7 @@ def run_worker(identifier):
                         raise RuntimeError(f'the remote test host {HOST["host"]} cannot be reached')
                     offset = log_size(log)
                     code, killed, resources = e2e()
-        if data['target'] == 'test' and data.get('test_kind') and code not in (0, 124, 125, 130) and \
-                CONTAINERS_CHANGED in log_since(log, offset) and CHECKOUT_SENTINEL not in log_since(log, offset):
+        if data.get('test_kind') and preflight_failure() and CONTAINERS_CHANGED in log_since(log, offset):
             # setup's runner refuses a suite on containers changed since make autotest-prepare: prepared once more, then
             # the suite again (as the old runner did).
             say(log, f'make e2e was refused ({CONTAINERS_CHANGED}): make autotest-prepare, then the suite once more')
@@ -6054,7 +6287,8 @@ def run_worker(identifier):
             raise Cancelled()
         outcome = outcome_of(code, results, directory, limits, launched=True)
         if previous_e2e is not None:
-            reconcile_attempt(outcome, unified_report(results), previous_e2e, code, data.get('shard'))
+            reconcile_attempt(outcome, unified_report(results), previous_e2e, code, data.get('shard'), data,
+                              session_name(session) if prefix else None)
         with contextlib.suppress(OSError):
             run_progress(identifier, final=True)  # the last of its log counted: kept beside the report
         outcome['resources'] = resources if resources['samples'] else None
@@ -6080,7 +6314,7 @@ def run_worker(identifier):
                 update_session(session['project'], session['id'], ('ready',), poisoned=True, poisoned_at=now(),
                                poisoned_by=identifier, poisoned_reason=poison)
                 say(log, f'session {session["id"]} marked poisoned ({poison}): queue paused until reset-db or resume')
-                say(session_dir(session['project']) / 'log',
+                say(session_dir(session['project'], session['id']) / 'log',
                     f'session marked poisoned by {identifier}: {poison}; queue paused')
         update_run(identifier, ('running',), step=None, finished_at=now(), worker=None, **outcome)
     except Cancelled:
@@ -6307,7 +6541,7 @@ def out_of_memory(outcome, megabytes):
 
 def session_specs(session, log):
     """The specs of a session as its create took them (tests_commit, the trusted package files)."""
-    directory = session_dir(session['project'])
+    directory = session_dir(session['project'], session['id'])
     clone_dir = directory / (session.get('clone') or 'repo')
     return spec_files(clone_dir, session.get('git_dirs') or {}, session['tests_commit'], session['env_commit'], log,
                       session.get('spec_prefix', 'app'))
@@ -6317,7 +6551,7 @@ def session_specs_ref(session, ref, log):
     """The project specs (tests/playwright minus package files, and config/playwright) of a session at specs_ref,
     fetched from the environment repository's remote into the session's clone. (specs, commit, source)."""
     root = build_root(session['project'])
-    directory = session_dir(session['project'])
+    directory = session_dir(session['project'], session['id'])
     clone_dir = directory / (session.get('clone') or 'repo')
     origin = git(env_repo(root), 'config', '--get', 'remote.origin.url', check=False)
     commit, source = fetch_ref(clone_dir, ref, origin, log)
@@ -6761,7 +6995,7 @@ def report_place(identifier, manage):
     if not manage and any(item.get('roles') for item in runs(session['id'], limit=200)):
         raise Refusal(403, 'a run of this session used storage states: its report needs the permission "manage" of Test '
                            'environments')
-    current = read_json(session_dir(session['project']) / 'session.json') or {}
+    current = read_json(session_dir(session['project'], session['id']) / 'session.json') or {}
     results = session_results(session) if current.get('id') == identifier else None
     if results is not None:
         return session, results
@@ -7281,7 +7515,7 @@ def reconcile():
     live = set()
     for item in sessions():
         if item['status'] in ('creating', 'ready', 'destroying'):
-            name = item.get('compose_project') or compose_name(session_dir(item['project']) / 'repo/app') or ''
+            name = item.get('compose_project') or compose_name(session_dir(item['project'], item['id']) / 'repo/app') or ''
             live |= {name, name[:-len('-test')] + '-local' if name.endswith('-test') else name, item['id']}
     listing = subprocess.run(['docker', 'ps', '-a', '--format', '{{.Names}}\t{{.Label "com.docker.compose.project"}}\t'
                               '{{.Label "com.docker.compose.project.working_dir"}}'], capture_output=True, text=True,
@@ -7426,7 +7660,7 @@ def reconcile_session_here(data, limits, floor):
                 stop_worker(data.get('worker'))
             destroy_worker(identifier)
         else:
-            teardown(data, session_dir(project) / 'log')
+            teardown(data, session_dir(project, identifier) / 'log')
         return [f'destroyed {identifier} ({over})']
     if data['status'] in ('creating', 'ready', 'pending_memory') and moment >= data.get('expires_at', 0):
         destroy(identifier, 'reconcile', 'expired', wait=True)
@@ -7450,9 +7684,9 @@ def reconcile_session_here(data, limits, floor):
         return [f'ended {identifier} ({find_session(identifier)["status"]})']
     if data['status'] in ('destroyed', 'expired', 'failed') and moment - (data.get('ended_at') or moment) > 86400:
         with locked(SESSIONS / '.lock'):
-            current = read_json(session_dir(project) / 'session.json') or {}
+            current = read_json(session_dir(project, identifier) / 'session.json') or {}
             if current.get('id') == identifier and current.get('status') == data['status']:
-                archive_session(project)
+                archive_session(project, identifier)
                 return [f'archived {identifier}']
     return []
 
@@ -7461,9 +7695,23 @@ def reconcile_pending_sessions(floor):
     """Promote oldest pending_memory sessions (FIFO per host) once sufficient memory is available."""
     done, blocked_hosts = [], set()
     pending = sorted((item for item in sessions() if item.get('status') == 'pending_memory'),
-                     key=lambda item: (int(item.get('created_at') or 0), item.get('id') or ''))
+                     key=lambda item: (int(item.get('created_at') or 0), item.get('queued_at_ns', 0), item['id']))
+    probes = probe_hosts({session_host(item): item.get('remote') or {} for item in pending})
     for data in pending:
-        host = (data.get('host') or 'local').lower()
+        host = session_host(data)
+        probe = probes[host]
+        if isinstance(probe, Refusal):
+            message = probe.answer['error']
+            if data.get('pending_memory_reason') != message:
+                try_update_session(data['project'], data['id'], ('pending_memory',), pending_memory_reason=message,
+                                   host_problem=message)
+            if host not in blocked_hosts:
+                done.append(f'pending on {host}: {message}')
+                blocked_hosts.add(host)
+            continue
+        if data.get('host_problem'):
+            try_update_session(data['project'], data['id'], ('pending_memory',), host_problem=None,
+                               pending_memory_reason='waiting for capacity')
         if host in blocked_hosts:
             continue
         if floor and not data.get('remote'):
@@ -7471,24 +7719,25 @@ def reconcile_pending_sessions(floor):
         try:
             root = build_root(data['project'])
             if deploy_running(root):
+                message = 'waiting for deployment to finish'
+                if data.get('pending_memory_reason') != message:
+                    try_update_session(data['project'], data['id'], ('pending_memory',), pending_memory_reason=message)
+                blocked_hosts.add(host)
                 continue
             host_limits = host_settings(host)
-            with on_host(data.get('remote')):
-                creating_same = sum(1 for item in sessions() if item.get('status') == 'creating'
-                                    and (item.get('host') or 'local').lower() == host)
-                try:
-                    session_gates(host_limits, creating_same)
-                except Refusal as refusal:
-                    if refusal.answer.get('reason') == 'memory':
-                        update_session(data['project'], data['id'], ('pending_memory',),
-                                       pending_memory_reason=refusal.answer['error'],
-                                       needed_mb=refusal.answer.get('needed_mb'))
-                        blocked_hosts.add(host)
-                    continue
+            memory, disk, _ = probe
             with locked(SESSIONS / '.lock'):
-                path = session_dir(data['project']) / 'session.json'
+                path = session_dir(data['project'], data['id']) / 'session.json'
                 current = read_json(path) or {}
                 if current.get('id') != data['id'] or current.get('status') != 'pending_memory':
+                    continue
+                creating = [item for item in sessions() if item.get('status') == 'creating' and session_host(item) == host]
+                try:
+                    session_gates(host_limits, creating, memory, disk)
+                except Refusal as refusal:
+                    current.update(pending_memory_reason=refusal.answer['error'], needed_mb=refusal.answer.get('needed_mb'))
+                    write_json(path, current)
+                    blocked_hosts.add(host)
                     continue
                 moment = now()
                 ttl = int(current.get('ttl_minutes') or host_limits['TEST_SESSION_TTL_MINUTES'])
@@ -7500,6 +7749,7 @@ def reconcile_pending_sessions(floor):
                 write_json(path, current)
             done.append(f'started pending {data["id"]}')
         except (Refusal, RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
+            blocked_hosts.add(host)
             done.append(f'pending {data["id"]}: {error}')
     return done
 
@@ -7587,7 +7837,7 @@ def disk_floor_reached(limits):
 def session_too_large(data, limits):
     """A reason when a session's tree (its clone, its data directories, ENV=test's copy and data as far as this account
     can read them) is over TEST_SESSION_TREE_MB, else None."""
-    size = tree_size(session_dir(data['project'])) // (1024 * 1024)
+    size = tree_size(session_dir(data['project'], data['id'])) // (1024 * 1024)
     return f'its tree takes {size} MB, over TEST_SESSION_TREE_MB' if size > limits['TEST_SESSION_TREE_MB'] else None
 
 
@@ -8151,7 +8401,7 @@ def dispatch(options):
         shown, started = media_refresh(options.project, options.name or 'dev', options.by, options.manage)
         return answer({'media_set': shown, 'started': started})
     if command == 'check-host':
-        if not NAME.fullmatch(options.project or ''):
+        if options.project and not NAME.fullmatch(options.project):
             raise Refusal(400, 'project: a project name')
         return answer(check_host(options.project))
     if command == 'settings-set':
