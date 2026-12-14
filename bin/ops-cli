@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Thin zero-dependency CLI for the Server OPS test-environment API.
+"""Server OPS test environments and remote backups.
 
 Reads OPS_URL and OPS_TOKEN from CLI flags (--url / --token), environment variables
 (OPS_URL, OPS_TOKEN), or ~/.config/setup-server/ops.env (or config.json).
@@ -629,13 +629,41 @@ def add_playwright_options(parser):
     parser.add_argument('--specs-ref', help='Environment repo ref for project specs (tests/playwright, config/playwright)')
 
 
+def cmd_backups(url, token, options):
+    args = options.arguments or ['status']
+    if args == ['overview']:
+        _, answer = api_request(url, token, 'GET', '/backups')
+        dump_json(answer)
+        return 0
+    body = {'arguments': [arg for arg in args if arg != '--check'], 'check': '--check' in args}
+    _, answer = api_request(url, token, 'POST', '/backup-remotes', body=body)
+    job = answer.get('job') or {}
+    while job.get('running'):
+        time.sleep(min(5, max(1, job.get('retry_after', 1))))
+        _, answer = api_request(url, token, 'GET', '/backup-remotes/' + job['id'])
+        job = answer.get('job') or {}
+    if options.json:
+        dump_json(answer)
+    elif 'result' in answer:
+        print(json.dumps(answer['result'], indent=2, ensure_ascii=False))
+    else:
+        print((job or answer.get('check', {})).get('output', '').strip())
+    return int(bool(job) and job.get('exit') != 0)
+
+
 def build_parser():
-    p = argparse.ArgumentParser(prog='ops-cli', description='Thin CLI for the Server OPS test-environment API.')
+    p = argparse.ArgumentParser(prog='ops-cli', description='Server OPS test environments and remote backups.')
     p.add_argument('--url', help='OPS base URL (default: $OPS_URL or ~/.config/setup-server/ops.env)')
     p.add_argument('--token', help='OPS Bearer token (default: $OPS_TOKEN or ~/.config/setup-server/ops.env)')
     p.add_argument('--config', help='Path to ops.env or config.json')
     p.add_argument('--json', action='store_true', help='Print raw JSON output')
     sub = p.add_subparsers(dest='command', required=True)
+
+    backup = sub.add_parser('backups', help='Remote backups and delivery queue',
+                            description='Use overview, status, destination, key, defaults, route, bulk, settings, create, archives, '
+                                        'send, queue, history, retry, cancel or verify. Add --check to preview.')
+    backup.add_argument('arguments', nargs=argparse.REMAINDER)
+    backup.set_defaults(func=cmd_backups)
 
     s = sub.add_parser('sessions', help='List test sessions')
     s.add_argument('--project', help='Filter by project name')

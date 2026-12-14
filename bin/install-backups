@@ -19,6 +19,7 @@ SUDOERS=${SETUP_SERVER_SUDOERS:-/etc/sudoers.d}
 NAME=setup-server-backup
 FULL=setup-server-backup-full
 FILES=setup-server-backup-files
+REMOTE=setup-server-backup-remote
 
 check=0
 refresh=0
@@ -34,7 +35,7 @@ Usage: sudo $0 [--check] [--at HH:MM] [--full-at "DAY HH:MM"] [--files-at HH:MM]
              else Sun 04:30)
   --files-at local time of the nightly files backup (BACKUP_FILE_PATHS; default: the installed one, else --at)
   --check    show the units and what tonight's run would back up and delete; change nothing
-  --refresh  only rewrite $SBIN/$NAME from this checkout, when it is installed (bin/update runs it)
+  --refresh  rewrite installed copies of $NAME and $REMOTE (bin/update runs it)
 EOF
 }
 while [ $# -gt 0 ]; do
@@ -79,6 +80,49 @@ sed -e "s|os.environ.get('SETUP_SERVER_ROOT', '/srv/setup-server')|os.environ.ge
 for setting in "SETUP_SERVER_ROOT', '$ROOT'" "SETUP_SERVER_USER', '$ACCOUNT'" "SETUP_SERVER_CONFIG', '$CONFIG'"; do
     grep -qF "$setting" "$staging/command" || { echo "bin/backup-projects no longer has the default of ${setting%%\'*}" >&2; exit 70; }
 done
+
+sed -e "s|os.environ.get('SETUP_SERVER_ROOT', '/srv/setup-server')|os.environ.get('SETUP_SERVER_ROOT', '$ROOT')|" \
+    -e "s|os.environ.get('SETUP_SERVER_USER', 'setup')|os.environ.get('SETUP_SERVER_USER', '$ACCOUNT')|" \
+    -e "s|os.environ.get('SETUP_SERVER_CONFIG', '/etc/setup-server')|os.environ.get('SETUP_SERVER_CONFIG', '$CONFIG')|" \
+    -e "s|with_name('backup-projects')|with_name('setup-server-backup')|" \
+    "$here/backup-remote" > "$staging/remote-command"
+
+cat > "$staging/remote-service" <<EOF
+[Unit]
+Description=Deliver completed backup archives over SSH
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=$ACCOUNT
+ExecStart=$SBIN/$REMOTE drain
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+EOF
+cat > "$staging/remote-timer" <<EOF
+[Unit]
+Description=Retry pending backup transfers
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=1min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
+EOF
+cat > "$staging/remote-path" <<EOF
+[Unit]
+Description=Send new backup archives
+
+[Path]
+PathChanged=$ROOT/backup-transfers/wake
+
+[Install]
+WantedBy=multi-user.target
+EOF
 
 cat > "$staging/service" <<EOF
 [Unit]
@@ -198,7 +242,13 @@ place() {  # place SOURCE TARGET MODE [quiet] — write only what differs
 if [ "$refresh" = 1 ]; then
     [ -e "$command" ] || { echo "==> $command is not installed; nothing to refresh"; exit 0; }
     place "$staging/command" "$command" 0755 quiet
-    for file in "service:$SYSTEMD/$NAME.service" "timer:$SYSTEMD/$NAME.timer" "full-service:$SYSTEMD/$FULL.service" \
+    if [ -e "$SBIN/$REMOTE" ]; then
+        place "$staging/remote-command" "$SBIN/$REMOTE" 0755 quiet
+    else
+        echo "==> note: $SBIN/$REMOTE is missing; install it with: sudo bin/install-backups"
+    fi
+    for file in "remote-service:$SYSTEMD/$REMOTE.service" "remote-timer:$SYSTEMD/$REMOTE.timer" "remote-path:$SYSTEMD/$REMOTE.path" \
+                "service:$SYSTEMD/$NAME.service" "timer:$SYSTEMD/$NAME.timer" "full-service:$SYSTEMD/$FULL.service" \
                 "full-timer:$SYSTEMD/$FULL.timer" "files-service:$SYSTEMD/$FILES.service" \
                 "files-timer:$SYSTEMD/$FILES.timer" "sudoers:$SUDOERS/$NAME"; do
         cmp -s "$staging/${file%%:*}" "${file#*:}" 2>/dev/null \
@@ -206,6 +256,10 @@ if [ "$refresh" = 1 ]; then
     done
     exit 0
 fi
+place "$staging/remote-command" "$SBIN/$REMOTE" 0755 quiet
+for suffix in service timer path; do
+    place "$staging/remote-$suffix" "$SYSTEMD/$REMOTE.$suffix" 0644
+done
 place "$staging/command" "$command" 0755 quiet  # a copy of bin/backup-projects
 place "$staging/service" "$SYSTEMD/$NAME.service" 0644
 place "$staging/timer" "$SYSTEMD/$NAME.timer" 0644
@@ -216,6 +270,7 @@ place "$staging/files-timer" "$SYSTEMD/$FILES.timer" 0644
 place "$staging/sudoers" "$SUDOERS/$NAME" 0440
 
 if [ "$check" = 1 ]; then
+    echo "==> would enable $REMOTE.timer and $REMOTE.path"
     echo "==> would enable $NAME.timer, $FULL.timer and $FILES.timer"
     echo "==> Tonight's run:"
     "$here/backup-projects" --check || true
@@ -225,6 +280,7 @@ if [ "$check" = 1 ]; then
 fi
 
 systemctl daemon-reload
+systemctl enable --now "$REMOTE.timer" "$REMOTE.path"
 for timer in "$NAME.timer" "$FULL.timer" "$FILES.timer"; do
     systemctl enable --now "$timer"
     echo "==> $timer: $(systemctl is-active "$timer"); next: $(systemctl show -P NextElapseUSecRealtime "$timer")"

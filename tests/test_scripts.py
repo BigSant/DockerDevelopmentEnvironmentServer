@@ -1850,7 +1850,7 @@ class UpdateTest(ScriptTest):
         files = {"tests/test_health.py": tests}
         for name in ("install-backups", "install-metrics"):
             files[f"bin/{name}"] = (ROOT / "bin" / name).read_text()
-        for name in ("backup-projects", "worker-metrics"):
+        for name in ("backup-projects", "backup-remote", "worker-metrics"):
             files[f"bin/{name}"] = (ROOT / "bin" / name).read_text() + f"# {marker}\n"
         self.commit("server", tag, files, f"Release {tag}")
 
@@ -1859,6 +1859,7 @@ class UpdateTest(ScriptTest):
         sbin = self.root / "sbin"
         sbin.mkdir()
         (sbin / "setup-server-backup").write_text("previous backup copy\n")
+        (sbin / "setup-server-backup-remote").write_text("previous remote backup copy\n")
         (sbin / "setup-server-metrics").write_text("previous metrics copy\n")
         self.release_with_installers("v0.5.0", PASSING_TESTS, "release 0.5.0")
         self.release_with_installers("v0.6.0", FAILING_TESTS, "release 0.6.0")
@@ -1873,6 +1874,7 @@ class UpdateTest(ScriptTest):
         self.assertIn(f"wrote {sbin}/setup-server-backup", broken.stdout, "copied before the health check")
         self.assertIn("Restored the previous installed copies", broken.stdout)
         self.assertEqual((sbin / "setup-server-backup").read_text(), "previous backup copy\n")
+        self.assertEqual((sbin / "setup-server-backup-remote").read_text(), "previous remote backup copy\n")
         self.assertEqual((sbin / "setup-server-metrics").read_text(), "previous metrics copy\n")
         self.assertEqual(self.head(self.server), "v0.1.0")
 
@@ -1881,6 +1883,7 @@ class UpdateTest(ScriptTest):
         backup = (sbin / "setup-server-backup").read_text()
         self.assertIn("# release 0.5.0", backup)
         self.assertIn(f"os.environ.get('SETUP_SERVER_ROOT', '{self.root}/srv')", backup, "the host's paths are kept")
+        self.assertIn("# release 0.5.0", (sbin / "setup-server-backup-remote").read_text())
         self.assertIn("# release 0.5.0", (sbin / "setup-server-metrics").read_text())
         self.assertIn("--refresh", self.sudo_log.read_text())
         self.assertRegex(self.calls.read_text(), r"(?m)^try-restart setup-server-metrics.service$",

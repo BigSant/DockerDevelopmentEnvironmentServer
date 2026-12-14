@@ -6,6 +6,7 @@ set -euo pipefail
 
 ROOT=${SETUP_SERVER_ROOT:-/srv/setup-server}
 ACCOUNT=${SETUP_SERVER_USER:-setup}
+CONFIG=${SETUP_SERVER_CONFIG:-/etc/setup-server}
 
 check=0
 with_backups=0
@@ -68,6 +69,11 @@ fi
 # The Docker contexts bin/add-project made for a remote target (setup-<name>, setup-<name>-<env>).
 as_account() { if [ "$(id -u)" = 0 ]; then (cd / && sudo -u "$ACCOUNT" -H "$@"); else "$@"; fi; }
 contexts=$({ as_account docker context ls --format '{{.Name}}' 2>/dev/null || true; } | grep -E "^setup-$name(-stage|-prod)?$" || true)
+if [ -f "$CONFIG/backup-remotes.json" ]; then
+    remote_args=(forget "$name")
+    [ "$check" = 0 ] || remote_args+=(--check)
+    "$(dirname "$0")/backup-remote" "${remote_args[@]}"
+fi
 if [ "$check" = 1 ]; then
     echo "==> would remove $build_root$([ -z "$contexts" ] || echo " and the Docker contexts $(echo $contexts)"); nothing was changed"
     exit 0

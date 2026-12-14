@@ -29,6 +29,7 @@ set -euo pipefail
 
 ROOT=${SETUP_SERVER_ROOT:-/srv/setup-server}
 ACCOUNT=${SETUP_SERVER_USER:-setup}
+CONFIG=${SETUP_SERVER_CONFIG:-/etc/setup-server}
 
 check=0
 shared_key=0
@@ -701,6 +702,10 @@ if [ "$monorepo" = 0 ] && [ -d "$build_root/.git" ]; then
     echo "$build_root is a monorepo clone (the repository is the build root): add --monorepo" >&2
     exit 65
 fi
+new_project=0
+if [ "$tests_only" = 0 ] && [ -z "$registered" ] && [ ! -e "$build_root/app/Makefile" ] && [ ! -e "$build_root/app/docker/Makefile" ]; then
+    new_project=1
+fi
 # Every target is checked (and a remote one reached) before anything of the project is created.
 [ "$monorepo" = 0 ] || check_monorepo_targets
 for target in "${targets[@]}"; do prepare_target "$target"; done
@@ -715,6 +720,11 @@ if [ ${#targets[@]} -gt 0 ]; then
     for index in "${!planned_files[@]}"; do write_target "$index"; done
 elif [ -n "$registered" ]; then
     echo "==> deploy target kept: $registered(change it with --target)"
+fi
+if [ "$new_project" = 1 ] && [ -f "$CONFIG/backup-remotes.json" ]; then
+    remote_args=(register "$name" --new)
+    [ "$check" = 0 ] || remote_args+=(--check)
+    "$(dirname "$0")/backup-remote" "${remote_args[@]}"
 fi
 echo "==> Build root: $build_root$([ "$monorepo" = 0 ] || echo " (monorepo: environment app/, code app/public/)")"
 if [ "$tests_only" = 1 ]; then

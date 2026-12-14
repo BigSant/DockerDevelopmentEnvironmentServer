@@ -923,6 +923,9 @@ class InstallBackupsTest(ScriptTest):
         self.assertIn("OnCalendar=*-*-* 02:15:00", result.stdout)
         self.assertIn("Persistent=true", result.stdout)
         self.assertIn(f"would write {self.root}/systemd/setup-server-backup.timer", result.stdout)
+        self.assertIn(f"ExecStart={self.root}/sbin/setup-server-backup-remote drain", result.stdout)
+        self.assertIn(f"PathChanged={self.root}/srv/backup-transfers/wake", result.stdout)
+        self.assertIn("would enable setup-server-backup-remote.timer and setup-server-backup-remote.path", result.stdout)
         self.assertIn(f"setup-test-account-missing ALL=(root) NOPASSWD: {self.root}/sbin/setup-server-backup",
                       result.stdout)
         for name in ("systemd", "sbin", "sudoers.d", "srv"):
@@ -1012,7 +1015,7 @@ PATH=/stubs:$PATH /setup-server/bin/install-backups
 echo REINSTALL
 PATH=/stubs:$PATH /setup-server/bin/install-backups
 # verify only warns (exit 0) about a bad setting: any output is a finding.
-systemd-analyze verify /etc/systemd/system/setup-server-backup*.{service,timer} >/tmp/verify.log 2>&1 || true
+systemd-analyze verify /etc/systemd/system/setup-server-backup*.{service,timer,path} >/tmp/verify.log 2>&1 || true
 cat /tmp/verify.log; [ ! -s /tmp/verify.log ]
 echo UNITS_VERIFIED
 visudo -cf /etc/sudoers.d/setup-server-backup && echo SUDOERS_VALID

@@ -42,7 +42,7 @@ PROJECT_TOKEN = "project-token-ABCdef0123456789"
 GENERAL_TOKEN = "general-token-XYZxyz9876543210"
 SECRET = "ATOAfake_secret-VALUE_9"  # the OAuthClientSecret of test_scripts.DIALOG
 ROOT_COMMANDS = ("add-project", "remove-project", "install-backups", "install-metrics", "install-runner", "install-ssh",
-                 "add-backup-key", "backup-projects", "move-bitbucket-ssh", "prepare-host", "server-status", "server-unit",
+                 "add-backup-key", "backup-projects", "backup-remote", "move-bitbucket-ssh", "prepare-host", "server-status", "server-unit",
                  "test-session", "tool-access", "update-setup")
 
 
@@ -74,7 +74,7 @@ def load_web_ui():
 # A cheap hash for the tests (the installer uses 600 000 iterations).
 PASSWORD_HASH = load_web_ui().password_hash(PASSWORD, iterations=10000)
 
-# sudo: records argv and stdin, then drops its own options. The status helper runs for real; every other
+# sudo: records argv and stdin, then drops its own options. The status, test-session and backup-remote helpers run for real. Every other
 # command answers with "stub ran: <argv>", echoes its stdin (the worst a command could do) and exits with
 # the code in $STUB_DIR/exit (after $STUB_DIR/message on stderr, a refusal's words); with $STUB_DIR/sleep a run (not a
 # --check) takes that long.
@@ -82,6 +82,7 @@ SUDO_STUB = r'''
 echo "$*" >> "$STUB_DIR/sudo.calls"
 while [ $# -gt 0 ]; do case "$1" in -u) shift 2;; -*) shift;; *) break;; esac; done
 case "$1" in
+  */backup-remote) shift; exec "${SERVER_STATUS%/*}/backup-remote" "$@";;
   */server-status) shift; exec "$SERVER_STATUS" "$@";;
   */test-session) shift; SETUP_SERVER_PROC="$TS_PROC" SETUP_SERVER_PATH="$TS_PATH" SETUP_SERVER_DISK_FREE_MB=100000 exec "$TEST_SESSION" "$@";;
 esac
@@ -663,7 +664,8 @@ class ServerStatusTest(Worker):
         self.assertEqual(sorted(data["journal"]), sorted(["setup-server-runner.service", "setup-server-runner@*.service",
                                                           "setup-server-github-runner@*.service",
                                                           "setup-server-backup.service", "setup-server-backup-full.service",
-                                                          "setup-server-backup-files.service", "setup-server-metrics.service",
+                                                          "setup-server-backup-files.service", "setup-server-backup-remote.service",
+                                                          "setup-server-metrics.service",
                                                           "setup-server-ui.service"]))
         self.assertTrue(all("--lines=5" in call for call in self.calls("journalctl")))
         for arguments in (["--logs", "9999"], ["--logs", "0"], ["--logs", "5;ls"], ["--unit", "ssh"], ["--logs", "5", "x"]):
@@ -934,6 +936,8 @@ API_ONLY_ROUTES = {
                               'cancels the run itself: Cancel on its page (POST /runs/{run}/cancel)',
 }
 API_ONLY_REQUEST_FIELDS = {
+    ('/backup-remotes', 'arguments'): 'The destination, defaults, assignment and transfer forms build the arguments.',
+    ('/backup-remotes', 'check'): 'Every web action goes through Preview before Run.',
     ('/test-sessions', 'client_run_id'): 'an agent\'s idempotency key for retries; a web action is previewed and runs once',
     ('/runs', 'client_run_id'): 'an agent\'s idempotency key for retries; a web action is previewed and runs once',
     ('/runs', 'storage_states'): 'Vault\'s handoff files that root reads for an agent\'s run (operation uuids); no person '
@@ -951,6 +955,8 @@ for _key in [key for key, why in API_ONLY_REQUEST_FIELDS.items() if why is None]
 # ('action', path, action) - the page has the action's form (previewed, then run); ('job', path) - the job page of an
 # action run from the web. {session}, {run}, {project} and {job} are the fixture's.
 WEB_COUNTERPARTS = {
+    ('POST', '/backup-remotes'): ('action', '/projects/backups/remotes', 'backup-remote'),
+    ('GET', '/backup-remotes/{job}'): ('job', '/job/{job}'),
     ('GET', '/test-sessions'): ('page', '/testenv'),
     ('POST', '/test-sessions'): ('action', '/testenv/project/{project}', 'testenv-create'),
     ('GET', '/test-sessions/{session}'): ('page', '/testenv/sessions/{session}'),
@@ -3891,6 +3897,78 @@ class WebUiTest(Worker):
         self.assertNotIn("draft", idle, "an environment with no target deploys nowhere: no backup alarm")
 
     # --- Backup policy ---------------------------------------------------------------------------
+    def test_remote_backups_share_assignments_and_defaults_with_ops_cli(self):
+        token, _ = self.new_token("backup-admin", ["administrators"])
+        endpoint = "/projects/backups/remotes"
+        def cli(*args):
+            result = self.run_script("ops-cli", "backups", *args, OPS_TOKEN=token,
+                                     OPS_URL=f"http://127.0.0.1:{self.port}", OPS_CONFIG=str(self.root / "no-config"))
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            return json.loads(result.stdout)
+
+        def revision(tab):
+            code, _, page = self.request("GET", endpoint + "?tab=" + tab)
+            self.assertEqual(code, 200, page)
+            return re.search(r'name="revision" value="([a-f0-9]{64})"', page)[1]
+
+        self.assertIn("New project defaults", self.request("GET", "/projects/backups")[2])
+        initial = revision("destinations")
+        code, _, page = self.preview("backup-remote", operation="add", destination="vault",
+                                     uri="ssh://user@vault.example/srv/backups", revision=initial)
+        self.assertEqual(code, 200)
+        self.assertEqual(cli("destination", "list"), {})
+        self.assertEqual(self.confirm(page)[0], 200)
+        self.assertIn("vault", cli("destination", "list"))
+        cli("defaults", "set", "prod", "vault", "--series", "db-full")
+        self.assertIn("prod → vault (db-full)", self.request("GET", "/projects/new")[2])
+        defaults = self.request("GET", endpoint + "?tab=defaults")[2]
+        self.assertIn('name="db-full" value="yes" checked', defaults)
+        self.assertEqual(cli("route", "list"), {})
+        payload = {"operation": "bulk", "scope": "selected", "mode": "set", "pair:alpha_shop:prod": "yes",
+                   "destination": "vault", "revision": revision("routes"), "db-short": "yes", "files": "yes"}
+        code, _, page = self.preview("backup-remote", **payload)
+        self.assertIn("alpha_shop:prod", page)
+        self.assertEqual(self.confirm(page)[0], 200)
+        self.assertEqual(cli("route", "list"), {"alpha_shop:prod": {"vault": ["db-short", "files"]}})
+        self.assertIn("Preview again", self.preview("backup-remote", **payload)[2])
+        code, _, page = self.request("GET", endpoint + "?tab=routes&pair=alpha_shop:prod")
+        self.assertEqual(code, 200)
+        self.assertIn('name="files" value="yes" checked', page)
+        self.assertIn("Backup now", page)
+        for tab in ("settings", "transfers", "destinations"):
+            self.assertEqual(self.request("GET", endpoint + "?tab=" + tab)[0], 200)
+        rows = self.api_call("/api/v1/backups", token)[2]["environments"]
+        prod = next(r for r in rows if r["project"] == "alpha_shop" and r["environment"] == "prod")
+        self.assertEqual(prod["remote_backups"]["vault"]["series"], ["db-short", "files"])
+        self.assertIn("vault", json.dumps(cli("overview")["environments"]))
+        archive = cli("archives", "alpha_shop")["archives"][0]
+        code, _, page = self.preview("backup-remote", operation="send", project="alpha_shop",
+                                     destination="vault", archive=archive, revision=revision("routes"))
+        self.assertEqual(code, 200)
+        self.assertEqual(self.confirm(page)[0], 200)
+        job, = cli("queue")
+        self.assertEqual(job["archive"], archive)
+        transfers = self.request("GET", endpoint + "?tab=transfers")[2]
+        self.assertIn("Cancel delivery", transfers)
+        self.assertIn(archive, transfers)
+        cli("cancel", job["id"])
+        self.assertIn("cancelled", self.request("GET", endpoint + "?tab=transfers")[2])
+
+    def test_remote_backups_require_an_unscoped_administrator(self):
+        token, _ = self.new_token("operator", ["operators"])
+        self.assertEqual(self.json_call("POST", "/api/v1/backup-remotes", token, {"arguments": ["status"]})[0], 403)
+        self.assertEqual(self.add_user("operator", "example-passphrase", ["operators"])[0], 303)
+        self.assertEqual(self.request("GET", "/projects/backups/remotes", login=("operator", "example-passphrase"))[0], 403)
+        token, _ = self.new_token("admin-test", ["administrators"])
+        self.assertEqual(self.json_call("POST", "/api/v1/backup-remotes", token, {"arguments": ["drain"]})[0], 400)
+        self.assertEqual(self.json_call("POST", "/api/v1/backup-remotes", token, {"arguments": ["register", "alpha_shop"]})[0], 400)
+        code, _, page = self.request("POST", "/tokens/save", {
+            "csrf": self.csrf(), "new": "1", "name": "limited", "group:administrators": "1", "projects": "alpha_shop",
+        })
+        self.assertEqual(code, 200)
+        scoped = re.search(r"ops_[A-Za-z0-9_-]{20,}", page)[0]
+        self.assertEqual(self.json_call("POST", "/api/v1/backup-remotes", scoped, {"arguments": ["status"]})[0], 403)
+
     def test_a_backup_policy_is_checked_against_the_project_and_set_through_its_preview(self):
         backup = f"-n {self.library}/bin/backup-projects"
         status, _, body = self.preview("backup-policy", project="alpha_shop", environment="prod", **{"db-short": "off", "db-full": "daily"}, files="daily")
