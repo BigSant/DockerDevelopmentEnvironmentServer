@@ -2333,6 +2333,10 @@ with `503` "setup … is too old … bin/update-setup", and a run is as before).
   (`not_run`); of a record from before that, a timed-out or cancelled run's skipped tests not skipped on purpose (`skip`,
   `fixme` annotations). Not with `rerun_failed` (`400`; run one, then the other); a run whose tests all ran is a `400`.
 - *`shard`* selects one Playwright shard (`i/N`, up to 64). Start with `report=new` and append the remaining shards with `report=add`. Verify that all N finished on the same revisions before reporting full results.
+- *`specs_ref`* selects the project specs at a branch, tag or commit of the environment repository for this run.
+  The session fetches that revision without recursively fetching submodules. A changed framework pin can therefore
+  refer to a revision outside the session's local mirror. The trusted runner and kit stay at the session revision.
+  Use `tests_ref` to select shared specs independently.
 - *`tests_ref`*: a branch, tag or commit of the test framework's repository (any, trusted or not). This program fetches it
   from the framework's remote into the session's own copy of the framework (never the build root's) and writes its spec
   directories (`modules/`, `core/`, `theme/`, `mocks/`, `archetypes/`) as regular files to `content/framework-ref`; setup mounts them

@@ -308,6 +308,25 @@ class TrustTest(Base):
         git(self.project, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q")
         return pinned, newer
 
+    def test_spec_refs_fetch_the_requested_tree_without_following_changed_gitlinks(self):
+        pinned, _ = self.framework_submodule()
+        framework = "app/tests/test-framework"
+        origin = git(self.project, "remote", "get-url", "origin")
+        git(self.project, "config", "fetch.recurseSubmodules", "on-demand")
+        for kind in ("commit", "branch"):
+            with self.subTest(kind=kind):
+                # The session's framework remote does not have the gitlink in the newer environment tree.
+                git(self.work / framework, "commit", "-q", "--allow-empty", "-m", kind)
+                revision = git(self.work / framework, "rev-parse", "HEAD")
+                git(self.work, "add", framework)
+                git(self.work, "commit", "-q", "-m", kind)
+                git(self.work, "push", "-q", "origin", "master")
+                commit = git(self.work, "rev-parse", "HEAD")
+                ref = commit if kind == "commit" else "master"
+                self.assertEqual(self.ts.fetch_ref(self.project, ref, origin, self.root / "fetch.log"), (commit, kind))
+                self.assertEqual(git(self.project / framework, "rev-parse", "HEAD"), pinned)
+                self.assertIsNone(self.ts.peel(self.project / framework, revision))
+
     def test_the_test_framework_is_the_build_roots_checkout_never_the_callers_gitlink(self):
         pinned, newer = self.framework_submodule()
         # A branch moves the gitlink to the newer framework commit and adds a file: only its specs count.
