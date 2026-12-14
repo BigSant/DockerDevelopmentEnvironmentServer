@@ -33,7 +33,7 @@ bin/update-setup moves setup it holds new work ($ROOT/test-runs/.setup-update-ho
 stage/live runs and new sessions wait before their first make, and what runs goes on (update_hold).
 
 Usage (as the UI calls it, --OPTION=VALUE; every value is checked again here):
-  test-session create --project=P [--db=dataset:NAME|backup:ENV] [--env-ref=REF] [--shop-ref=REF] [--ttl=MINUTES]
+  test-session create --project=P [--db=dataset:NAME|backup:ENV] [--db-kind=db|db-short] [--env-ref=REF] [--shop-ref=REF] [--ttl=MINUTES]
                       [--client-run-id=K] --by=CALLER
   test-session list | show --id=ID | extend --id=ID --minutes=M | destroy --id=ID --by=CALLER
   test-session run --by=CALLER [--manage] < REQUEST.json     (README "Test environments")
@@ -112,7 +112,7 @@ COMMIT = re.compile(r'[0-9a-f]{40}')
 DATASET = re.compile(r'dataset:([a-z0-9][a-z0-9_-]{0,63})')
 # db=backup:<env>: the project's newest DB backup of that environment (bin/backup-projects or bin/backup-import), loaded
 # by setup's make test-prepare backup=FILE (test-from-backup-v1; TEST_ANONYMIZE in the project's env/common.env decides
-# whether setup anonymises it). Every DB series qualifies: setup drops the registry's skip tables' data either way.
+# whether setup anonymises it). Only an explicit full import includes the registry's skip rows.
 BACKUP_DB = re.compile(r'backup:([a-z][a-z0-9]{1,15})')
 BACKUP_FILE = re.compile(r'(worker|full|fresh|fresh-full)-([a-z][a-z0-9]{1,15})-(\d{8}T\d{6})Z\.sql\.gz')
 BACKUP_CAPABILITY = 'test-from-backup-v1'
@@ -2490,7 +2490,7 @@ def append_audit(existing, action, actor, **extra):
 
 
 def public_session(data):
-    shown = {key: data.get(key) for key in ('id', 'project', 'status', 'db', 'db_backup', 'env_ref', 'env_commit', 'env_branch',
+    shown = {key: data.get(key) for key in ('id', 'project', 'status', 'db', 'db_kind', 'db_backup', 'env_ref', 'env_commit', 'env_branch',
                                             'tests_commit', 'tests_source', 'shop_ref', 'shop_ref_used', 'shop_commit',
                                             'shop_source',
                                             'shop_dropped', 'step', 'error', 'created_by', 'destroyed_by', 'active_run', 'domain',
@@ -2643,11 +2643,14 @@ def create(options):
         options.db = (env_value(directory / 'env/common.env', 'TEST_DB_DEFAULT') if directory else None) or ''
     if not (DATASET.fullmatch(options.db or '') or BACKUP_DB.fullmatch(options.db or '')):
         raise Refusal(400, 'db: dataset:<name> or backup:<env> (or TEST_DB_DEFAULT in the project\'s env/common.env)')
+    requested_kind = getattr(options, 'db_kind', None)
+    if requested_kind is not None and (requested_kind not in ('db', 'db-short') or not BACKUP_DB.fullmatch(options.db)):
+        raise Refusal(400, 'db_kind requires a backup source and must be db or db-short')
     backup = None
     if BACKUP_DB.fullmatch(options.db):
-        backup = newest_db_backup(root, BACKUP_DB.fullmatch(options.db)[1])
+        backup = newest_db_backup(root, BACKUP_DB.fullmatch(options.db)[1], requested_kind)
         if backup is None:
-            raise Refusal(409, f'{options.project} has no DB backup of {options.db[7:]} here (bin/backup-projects, or '
+            raise Refusal(409, f'{options.project} has no {requested_kind or "DB"} backup of {options.db[7:]} here (bin/backup-projects, or '
                                'bin/backup-import for a project without that target)', 'no_backup')
     for key in ('env_ref', 'shop_ref'):
         if getattr(options, key) and not REF.fullmatch(getattr(options, key)):
@@ -2661,7 +2664,7 @@ def create(options):
     hosts = test_hosts()
     known, free = free_hosts(options.project, client, hosts, sessions())
     if known:
-        return public_session(known), False
+        return existing_session(known, options.db, requested_kind)
     docker_directory(root)
     require_setup()
     require_setup(MEDIA_CAPABILITY, '5.14.0')
@@ -2669,6 +2672,8 @@ def create(options):
     require_setup('e2e-shop-source-v1', '5.15.0')
     if backup:
         require_setup(BACKUP_CAPABILITY, '6.0.0', 'test sessions from a backup')
+        if requested_kind == 'db':
+            require_setup('test-backup-kind-v1', '10.7.0', 'full test database imports')
     # The newest of origin first (a tests-only project is fetched by nothing else), then the trusted commit of it.
     fetch_notes = fetch_build_root(root)
     # The host-side tree: env_ref itself when trusted, else the deploy branch's tip with env_ref's specs on it.
@@ -2687,7 +2692,7 @@ def create(options):
         records = sessions()
         known, free = free_hosts(options.project, client, hosts, records)
         if known:
-            return public_session(known), False
+            return existing_session(known, options.db, requested_kind)
         if deploy_running(root):
             raise Refusal(409, f'a deploy of {options.project} is running; try again when it has finished', 'deploy_locked')
         remote, limits, pending_memory = choose_host(
@@ -2706,7 +2711,7 @@ def create(options):
         moment = now()
         status = 'pending_memory' if pending_memory else 'creating'
         data = {'id': identifier, 'project': options.project, 'status': status, 'db': options.db,
-                'db_backup': backup,
+                'db_backup': backup, 'db_kind': requested_kind,
                 'env_ref': options.env_ref or branch, 'env_commit': commit, 'env_branch': branch,
                 # Known now when env_ref is trusted (the specs are that commit's); else once creating has fetched them.
                 'tests_commit': commit if (trusted_ref or not options.env_ref) else None,
@@ -4100,7 +4105,7 @@ def stored_source(data, content, place, log):
     if not BACKUP_FILE.fullmatch(backup.get('file') or '') or not (content / 'database' / backup['file']).is_file():
         raise RuntimeError('the session\'s copy of its DB backup is gone from its content')
     say(log, f'DB backup {backup["file"]} ({backup.get("env")}, made {backup.get("created_at")}, {backup.get("bytes")} bytes)')
-    return (f'backup={place / "database" / backup["file"]}',)
+    return backup_arguments(data, place)
 
 
 def quiesce_db_containers(log, project_name):
@@ -8199,24 +8204,52 @@ def media_worker(project, name, by):
                                     'finished_at': now(), 'error': error, 'worker': None})
 
 
-def newest_db_backup(root, environment):
-    """{file, created_at, bytes} of the newest DB backup of one environment in the build root's .generated/backups (any
-    series: worker, fresh, full, fresh-full), or None."""
+def backup_arguments(data, place):
+    backup = data['db_backup']
+    arguments = (f'backup={place / "database" / backup["file"]}',)
+    if data.get('db_kind') != 'db':
+        return arguments
+    match = BACKUP_FILE.fullmatch(backup['file'])
+    if not match or match[1] not in ('full', 'fresh-full') or data['db'] != f'backup:{match[2]}':
+        raise RuntimeError('the requested full backup does not match the stored file')
+    require_setup('test-backup-kind-v1', '10.7.0', 'full test database imports')
+    return (*arguments, 'backup_kind=db')
+
+
+def existing_session(session, source, requested_kind):
+    if requested_kind and (session.get('db') != source or session.get('db_kind') != requested_kind):
+        raise Refusal(409, 'this client_run_id already has a different database', 'client_run_id_conflict')
+    return public_session(session), False
+
+
+def newest_db_backup(root, environment, kind=None):
+    """Without an explicit kind, keep the original selection across all series."""
     directory = environment_directory(root)
     if directory is None:
         return None
     directory = directory / '.generated/backups'
+    if directory.is_symlink():
+        return None
     found = []
     with contextlib.suppress(OSError):
         for path in directory.iterdir():
             match = BACKUP_FILE.fullmatch(path.name)
-            if match and match[2] == environment and path.is_file() and not path.is_symlink():
-                found.append((match[3], path))
+            if not match or match[2] != environment or path.is_symlink() or not path.is_file():
+                continue
+            content = 'db' if match[1] in ('full', 'fresh-full') else 'db-short'
+            if kind is not None and kind != content:
+                continue
+            try:
+                moment = calendar.timegm(time.strptime(match[3], '%Y%m%dT%H%M%S'))
+            except ValueError:
+                continue
+            size = path.stat().st_size
+            if size:
+                found.append((moment, path, content, size))
     if not found:
         return None
-    stamp, path = max(found)
-    moment = calendar.timegm(time.strptime(stamp, '%Y%m%dT%H%M%S'))
-    return {'file': path.name, 'env': environment, 'created_at': iso(moment), 'bytes': path.stat().st_size}
+    moment, path, content, size = max(found)
+    return {'file': path.name, 'env': environment, 'kind': content, 'created_at': iso(moment), 'bytes': size}
 
 
 def session_backup(project, data, content, place, log):
@@ -8239,7 +8272,7 @@ def session_backup(project, data, content, place, log):
     except OSError:
         shutil.copyfile(source, target)
     say(log, f'DB backup {backup["file"]} ({backup.get("env")}, made {backup.get("created_at")}, {backup.get("bytes")} bytes)')
-    return (f'backup={place / "database" / backup["file"]}',)
+    return backup_arguments(data, place)
 
 
 def session_media(project, dataset, content, place, log):
@@ -8287,6 +8320,7 @@ def parser(internal):
     found.add_argument('command', choices=PUBLIC + (INTERNAL if internal else ()))
     for option in ('--project', '--db', '--env-ref', '--shop-ref', '--id', '--session', '--name', '--client-run-id'):
         found.add_argument(option)
+    found.add_argument('--db-kind', choices=('db', 'db-short'))
     found.add_argument('--ttl', type=int)
     found.add_argument('--minutes', type=int)
     found.add_argument('--offset', type=int)

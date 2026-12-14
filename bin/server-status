@@ -498,8 +498,7 @@ def deploy_histories():
 
 
 def backups(directory, environment, prefix='worker'):
-    """One series: worker (nightly and "backup now"), full (weekly) or fresh (developers' db-pull fresh=1):
-    how many, the newest one's time and size."""
+    """Choose by dump start time, as test sessions do. Report the file's modification time separately."""
     folder = directory / '.generated/backups'
     found = []
     if folder.is_dir() and not folder.is_symlink():
@@ -508,10 +507,16 @@ def backups(directory, environment, prefix='worker'):
                 match = SERIES.fullmatch(item.name)
                 if match and match[1] == prefix and match[2] == environment and item.is_file(follow_symlinks=False):
                     info = item.stat(follow_symlinks=False)
-                    found.append((info.st_mtime, info.st_size, item.name))
+                    if not info.st_size:
+                        continue
+                    try:
+                        started = datetime.strptime(match[3], '%Y%m%dT%H%M%S')
+                    except ValueError:
+                        continue
+                    found.append((started, info.st_mtime, info.st_size, item.name))
     if not found:
         return {'count': 0, 'newest': None}
-    modified, size, name = max(found)
+    _, modified, size, name = max(found)
     return {'count': len(found), 'newest': {'name': name, 'time': int(modified), 'size': size}}
 
 
@@ -668,6 +673,7 @@ def project(build_root, errors):
             state['backups'] = backups(directory, environment)
             state['full_backups'] = backups(directory, environment, 'full')
             state['fresh_backups'] = backups(directory, environment, 'fresh')
+            state['fresh_full_backups'] = backups(directory, environment, 'fresh-full')
             state['files_backups'] = backups(directory, environment, 'files')
             state['backup_files'] = backup_files(directory, environment)
         except OSError as error:

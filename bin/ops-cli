@@ -149,7 +149,7 @@ def retry_poll(error, identifier, failures, deadline, quiet):
 def cmd_session_change(url, token, options):
     creating = options.command == 'create'
     if creating:
-        body = {key: getattr(options, key) for key in ('project', 'db', 'env_ref', 'shop_ref', 'ttl_minutes', 'mock_memory_mb')
+        body = {key: getattr(options, key) for key in ('project', 'db', 'db_kind', 'env_ref', 'shop_ref', 'ttl_minutes', 'mock_memory_mb')
                 if getattr(options, key) is not None}
         body['client_run_id'] = options.client_run_id if options.client_run_id is not None else 'ops-' + secrets.token_hex(12)
         if options.wait_for_memory:
@@ -750,6 +750,7 @@ def build_parser():
     create = sub.add_parser('create', help='Create a test session on an automatically selected host')
     create.add_argument('project')
     create.add_argument('--db', help='dataset:NAME or backup:ENV (default: project setting)')
+    create.add_argument('--db-kind', choices=('db', 'db-short'), help='Newest full or registry backup of the selected source')
     create.add_argument('--env-ref', help='Environment branch, tag or commit')
     create.add_argument('--shop-ref', help='Shop branch, tag or commit')
     create.add_argument('--ttl-minutes', type=int, help='Session lifetime in minutes')

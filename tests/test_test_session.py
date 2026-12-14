@@ -2759,6 +2759,37 @@ class TombstoneTest(Base):
 
 
 class SessionApiTest(Base):
+    def test_only_explicit_full_imports_include_skip_rows_on_create_and_reset(self):
+        data = {"db": "backup:prod", "db_backup": {"file": "fresh-full-prod-20260103T010000Z.sql.gz"}}
+        place = self.project / "content"
+        self.assertEqual(len(self.ts.backup_arguments(data, place)), 1)
+        data["db_kind"] = "db"
+        with patch.object(self.ts, "require_setup") as check:
+            self.assertEqual(self.ts.backup_arguments(data, place)[1], "backup_kind=db")
+            self.assertEqual(check.call_args.args[0], "test-backup-kind-v1")
+        for name in ("full-stage-20260103T010000Z.sql.gz", "fresh-prod-20260103T010000Z.sql.gz"):
+            data["db_backup"]["file"] = name
+            with self.assertRaises(RuntimeError):
+                self.ts.backup_arguments(data, place)
+
+    def test_select_latest_backup_only_within_the_requested_environment_and_kind(self):
+        folder = self.project / "app/.generated/backups"
+        folder.mkdir(parents=True, exist_ok=True)
+        for i, series in enumerate(("worker-stage", "full-stage", "fresh-stage", "fresh-full-stage", "worker-prod"), 1):
+            (folder / f"{series}-2026010{i}T010000Z.sql.gz").write_bytes(b"sample")
+        (folder / "worker-stage-20260106T010000Z.sql.gz").touch()
+        (folder / "full-stage-20260107T010000Z.sql.gz").symlink_to("worker-prod-20260105T010000Z.sql.gz")
+        for kind, prefix in (("db-short", "fresh-stage-20260103"), ("db", "fresh-full-stage-20260104")):
+            found = self.ts.newest_db_backup(self.project, "stage", kind)
+            self.assertTrue(found["file"].startswith(prefix), found)
+            self.assertEqual(found["kind"], kind)
+        self.assertIsNone(self.ts.newest_db_backup(self.project, "prod", "db"))
+        self.refused(409, self.ts.create, self.options(db="backup:prod", db_kind="db"), reason="no_backup")
+        self.refused(400, self.ts.create, self.options(db_kind="db-short"))
+        self.refused(400, self.ts.create, self.options(db="backup:prod", db_kind="files"))
+        self.refused(409, self.ts.existing_session, {"db": "backup:prod", "db_backup": {"kind": "db"}},
+                     "backup:prod", "db-short", reason="client_run_id_conflict")
+
     def test_extend_never_passes_six_hours_from_creation(self):
         data = self.session(created_at=int(time.time()) - 5 * 3600, expires_at=int(time.time()) + 600)
         shown = self.ts.extend(data["id"], 120)

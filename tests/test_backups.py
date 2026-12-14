@@ -370,6 +370,21 @@ class BackupProjectsTest(BackupFixture):
         self.assertTrue((backups / "fresh-full-prod-20261009T013000Z.sql.gz").is_file())
         self.assertTrue((backups / ".lock-prod").is_file())
 
+    def test_a_targeted_local_refresh_replaces_no_existing_file_and_ignores_the_reuse_window(self):
+        folder = self.project("alpha_shop", "prod") / ".generated/backups"
+        folder.mkdir(parents=True)
+        earlier = folder / "fresh-prod-20261009T012959Z.sql.gz"
+        earlier.write_bytes(b"earlier")
+        for args in (("alpha_shop", "prod"), ("--fresh",), ("--fresh", "alpha_shop")):
+            self.assertEqual(self.run_script("backup-projects", "--no-reuse", *args).returncode, 64)
+        args = ("backup-projects", "--fresh", "--no-reuse", "alpha_shop", "prod")
+        result = self.run_script(*args)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(earlier.read_bytes(), b"earlier")
+        self.assertTrue((folder / "fresh-prod-20261009T013000Z.sql.gz").is_file())
+        self.assertNotEqual(self.run_script(*args).returncode, 0)
+        self.assertEqual(self.make_log.read_text().count("db-backup"), 1)
+
     def test_files_backups_follow_backup_file_paths_and_need_no_secret_store(self):
         self.setup_checkout()
         os.environ["STORES"] = ""  # a files backup reads the target, not the database

@@ -1066,7 +1066,7 @@ def backup_refusal(name, environment, state, files):
     return reason + '.'
 
 
-def plan_backup_local(form, status):
+def plan_backup_local(form, status, *, fresh=False):
     name = value(form, 'project', NAME, 'Project')
     environment = form.get('environment', '')
     if environment and not ENVIRONMENT.fullmatch(environment):
@@ -1087,6 +1087,9 @@ def plan_backup_local(form, status):
             raise Invalid(refusal)
     arguments = (['--full'] if full else ['--files'] if files else []) + ([name] if name else []) + \
         ([environment] if environment else [])
+    if fresh:
+        # A deployment may be newer than a recent local copy.
+        arguments[:0] = ['--fresh', '--no-reuse']
     what = ' '.join(part for part in (name or 'all projects', environment) if part)
     title = f'{"DB full backup" if full else "Files backup" if files else "DB short backup"} now: {what}'
     return Plan('backup-local', title, *command('backup-projects', arguments), timeout=12 * 3600)
@@ -1687,10 +1690,15 @@ def plan_testenv_create(form, status):
         raise Invalid('The server selects a test host automatically.')
     project = value(form, 'project', NAME, 'Project', required=True)
     database = value(form, 'db', TESTENV_DB, 'Database')
+    db_kind = value(form, 'db_kind', re.compile(r'db|db-short'), 'Backup content')
     dataset = value(form, 'dataset', TESTENV_DATASET, 'Data set')
     body = {'project': project}
     if database or dataset:
         body['db'] = database or f'dataset:{dataset}'
+    if db_kind:
+        if body.get('db', '').startswith('dataset:'):
+            raise Invalid('A fixed data set has no backup content choice.')
+        body['db_kind'] = db_kind
     for key, label in (('env_ref', 'Environment ref'), ('shop_ref', 'Shop ref')):
         given = git_ref(form, key, label)
         if given:
@@ -6364,7 +6372,7 @@ class Page:
                   if isinstance(self.origin, dict) and self.origin.get('commit') and self.testenv_live(session)
                   and session.get('env_branch') == self.origin.get('branch')
                   and session.get('env_commit') != self.origin.get('commit') else []),
-                ('Database', e(session.get('db') or '?') + (
+                ('Database', e(session.get('db') or '?') + (' · ' + e(session['db_kind']) if session.get('db_kind') else '') + (
                     f' <span class="muted">{e(session["db_backup"].get("file", ""))}, made '
                     f'{e(session["db_backup"].get("created_at", ""))}</span>'
                     if isinstance(session.get('db_backup'), dict) else '')),
@@ -6642,6 +6650,10 @@ class Page:
         forms = self.form('testenv-create', 'Create another session' if live else 'Create a session',
                           hidden + self.text_field('db', 'Database (optional)',
                                                    'backup:stage, backup:prod or dataset:dev; empty = the project\'s TEST_DB_DEFAULT') +
+                          '<label><span>Backup content</span><select name="db_kind">'
+                          '<option value="">Default (any backup or a fixed data set)</option>'
+                          '<option value="db-short">Short (table registry)</option>'
+                          '<option value="db">Full (all tables)</option></select></label>' +
                           self.text_field('env_ref', 'Environment ref (optional)', 'the deploy branch') +
                           self.text_field('shop_ref', 'Shop ref (optional)', 'the code repository\'s current branch') +
                           self.text_field('ttl', 'TTL in minutes (optional)', '120') +
@@ -7916,7 +7928,8 @@ def api_environment(page, entry, environment, units, now, detail=False):
              'deploy_count': deploys.get('count', 0),
              'backup_policy': None if state.get('development') else environment_policy(state),
              'backups': {series: api_series(state.get(key), now) for series, key in (
-                 ('db-short', 'backups'), ('db-full', 'full_backups'), ('files', 'files_backups'), ('fresh', 'fresh_backups'))},
+                 ('db-short', 'backups'), ('db-full', 'full_backups'), ('files', 'files_backups'),
+                 ('fresh', 'fresh_backups'), ('fresh-full', 'fresh_full_backups'))},
              'backup_file_paths': list(state.get('file_paths') or []),
              'database_settings': api_database(state),
              'ui': f'/project/{quote(entry["name"])}'}
@@ -7938,6 +7951,7 @@ def api_project(page, entry, units, now, detail=False):
     shown = [api_environment(page, entry, environment, units, now, detail) for environment in environments]
     return {'name': entry['name'], 'state': Page.project_kind([item['state'] for item in shown]) if shown else 'idle',
             'test_db_default': entry.get('test_db_default'),
+            'test_db_kinds': ['db', 'db-short'],
             'repository': entry.get('repository'), 'code_repository': entry.get('code_repository'),
             'branch': entry.get('branch'), 'monorepo': bool(entry.get('monorepo')),
             'last_deploy_at': max((item['last_deploy']['at'] for item in shown if item['last_deploy']), default=None),
@@ -7984,7 +7998,8 @@ def api_backups(data, now):
                      'database_settings': api_database(state),
                      'problems': [('old ' if problem == 'old' else 'no ') + BACKUP_SERIES[series] for series, problem, _ in row['problems']],
                      'newest': {series: api_series(state.get(key), now) for series, key in (
-                         ('db-short', 'backups'), ('db-full', 'full_backups'), ('files', 'files_backups'), ('fresh', 'fresh_backups'))},
+                         ('db-short', 'backups'), ('db-full', 'full_backups'), ('files', 'files_backups'),
+                         ('fresh', 'fresh_backups'), ('fresh-full', 'fresh_full_backups'))},
                      'ui': f'/project/{quote(row["entry"]["name"])}#backup-{quote(row["environment"])}'})
     rows.sort(key=lambda row: (row['state'] != 'bad', row['project'], environment_order(row['environment'])))
     return {'generated_at': iso(data.get('generated', now)), 'environments': rows,
@@ -8285,11 +8300,18 @@ TESTENV_TIMEOUT, TESTENV_SNAPSHOT_TIMEOUT = 120, 300
 TESTENV_STATUSES = (400, 403, 404, 409, 413, 503)
 TESTENV_ANSWER_LIMIT = 128 * 1024 * 1024
 # (method, path, level, what it does, its answers): the dispatcher, the index and the OpenAPI document come from this list.
+BACKUP_REFRESH = '/projects/{project}/backups/refresh'
+BACKUP_JOB = BACKUP_REFRESH + '/{job}'
+BACKUP_CONTENT = ('db', 'db-short', 'media', 'files')
 TESTENV_ROUTES = (
+    ('POST', BACKUP_REFRESH, 'manage', 'Fetch one backup into server storage. Choose an environment and kind '
+     '(db for full, db-short for registry, media or files). Media also requires test environment management. '
+     'Follow the returned job or media set. No test session is started.', (202, 400, 403, 404, 409, 500, 503)),
+    ('GET', BACKUP_JOB, 'manage', 'Status of a database or files refresh for this project.', (200, 404)),
     ('GET', '/test-sessions', 'view', 'Every test session and its assigned host. A project can have live sessions on different hosts.',
      (200, 503)),
     ('POST', '/test-sessions', 'manage', 'Create a test session: {project, db?: "dataset:<name>" | "backup:<env>" (default: the project\'s TEST_DB_DEFAULT), env_ref?, shop_ref?, '
-                                          'ttl_minutes?, client_run_id?, wait_for_memory?, mock_memory_mb?} → 202 {session}. The server chooses '
+                                          'db_kind?: "db" (full) or "db-short" (registry), ttl_minutes?, client_run_id?, wait_for_memory?, mock_memory_mb?} → 202 {session}. The server chooses '
                                           'a host from TEST_HOSTS automatically. A project can run one live session per host. The host-side '
                                           'tree is always a trusted commit (env_ref when trusted, else the deploy branch); an '
                                           'untrusted env_ref gives only its tests/playwright and config/playwright. 409 with '
@@ -8478,6 +8500,7 @@ TESTENV_ROUTES = (
 # The section an API route of this list needs (its level as TESTENV_ROUTES says); every other one: Test environments.
 # These are the server's own actions (admin_request): bin/update, bin/update-setup and bin/add-project as jobs.
 ROUTE_SECTIONS = {'/backup-remotes': 'projects', '/backup-remotes/{job}': 'projects',
+                  BACKUP_REFRESH: 'projects', BACKUP_JOB: 'projects',
                   '/setup/update': 'update', '/setup/update/{job}': 'update', '/server/update': 'update',
                   '/server/update/{job}': 'update', '/projects/{project}/targets': 'projects',
                   '/projects/{project}/targets/{job}': 'projects', '/projects/{project}/branch': 'projects',
@@ -8562,7 +8585,7 @@ def run_page_options(query):
 def testenv_intent(method, route, places, body):
     """The audit line of a change before it is made (what is asked; never a patch or a storage state)."""
     body = body if isinstance(body, dict) else {}
-    keys = ('project', 'db', 'set', 'env_ref', 'shop_ref', 'target', 'environment', 'session', 'client_run_id', 'path',
+    keys = ('project', 'db', 'db_kind', 'set', 'env_ref', 'shop_ref', 'target', 'environment', 'session', 'client_run_id', 'path',
             'minutes', 'kind', 'shard', 'rerun_failed', 'rerun_not_run', 'tests_ref', 'specs_ref', 'report', 'tag', 'ref', 'branch')
     # A page path without its query string (it may carry a token); nothing else free-form is logged.
     shown = ' '.join(f'{key}={(str(body[key]).split("?")[0] if key == "path" else str(body[key]))[:100]}' for key in keys
@@ -8649,6 +8672,10 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
         if any(key in body or key in query for key in ('host', 'test_host', 'target', 'test_target', 'target_test')):
             return 400, {'error': 'the server selects a test host automatically', 'status': 400}, None
         arguments = ['create', ('--by', caller)]
+        if 'db_kind' in body:
+            if body['db_kind'] not in ('db', 'db-short'):
+                return 400, {'error': 'db_kind: db or db-short', 'status': 400}, None
+            arguments.append(('--db-kind', body['db_kind']))
         for key, option in (('project', '--project'), ('db', '--db'), ('env_ref', '--env-ref'), ('shop_ref', '--shop-ref'),
                             ('client_run_id', '--client-run-id')):
             if body.get(key) is not None:
@@ -8733,6 +8760,7 @@ ADMIN_OUTPUT = 16000  # the end of a job's or a check's output an answer carries
 ADMIN_TEMPFAIL = 75   # EX_TEMPFAIL: bin/add-project --deploy-branch while a deploy of the project runs
 # A job's action -> the API routes it is read under (GET .../{job}).
 ADMIN_JOBS = {'/backup-remotes/{job}': ('backup-remote',),
+              BACKUP_JOB: ('backup-local',),
               '/setup/update/{job}': ('update-setup', 'update'), '/server/update/{job}': ('update',),
               '/projects/{project}/targets/{job}': ('project-target',), '/projects/{project}/branch/{job}': ('project-branch',)}
 
@@ -8854,12 +8882,43 @@ def admin_project(name, fresh=False):
     return entry, None
 
 
+def refresh_backup(project, body, caller, client):
+    if not isinstance(body, dict) or set(body) != {'environment', 'kind'}:
+        return 400, {'error': 'expected environment and kind', 'status': 400}, None
+    environment, kind = body['environment'], body['kind']
+    if not isinstance(environment, str) or not ENVIRONMENT.fullmatch(environment) or kind not in BACKUP_CONTENT:
+        return 400, {'error': 'invalid environment or backup kind', 'status': 400}, None
+    entry, error = admin_project(project, fresh=True)
+    if error:
+        return (*error, None)
+    if environment not in entry.get('environments', {}):
+        return 404, {'error': 'unknown project environment', 'status': 404}, None
+    if kind == 'media':
+        return testenv_request('POST', '/media-sets/refresh', {}, {}, {'project': project, 'set': environment},
+                               caller, True)
+    form = {'project': project, 'environment': environment, 'full': 'yes' if kind == 'db' else '',
+            'files': 'yes' if kind == 'files' else ''}
+    try:
+        plan = plan_backup_local(form, {'projects': [entry]}, fresh=True)
+    except Invalid as exc:
+        return 400, {'error': str(exc), 'status': 400}, None
+    code, answer, directory = admin_job(plan, caller, client, project=project)
+    if directory is None:
+        return code, {'status': code, 'reason': answer.get('reason', 'refused'),
+                      'error': 'the backup request could not start'}, None
+    return 202, {'job': {'id': directory.name, 'action': plan.action, 'running': True,
+                         'poll': f'{API_PREFIX}/projects/{project}/backups/refresh/{directory.name}',
+                         'retry_after': ADMIN_RETRY_DEFAULT}}, f'backup project={project} environment={environment} kind={kind}'
+
+
 def admin_request(method, route, places, query, body, caller, client):
     """(HTTP status, JSON, audit text or None) of the server's own actions through the API (ROUTE_SECTIONS): setup to a
     tag (bin/update-setup) or a ref (bin/update --setup-ref), Server OPS itself (bin/update --server-ref), a project's
     deploy branch (bin/add-project). The same plans the pages preview and run: the --check first,
     then the job, one action at a time; every step a line of ui-actions.log. No secret is in these commands' output."""
     project = places.get('{project}')
+    if route == BACKUP_REFRESH:
+        return refresh_backup(project, body, caller, client)
     if route == REMOTE_API:
         args = body.get('arguments') if isinstance(body, dict) else None
         try:
@@ -8885,6 +8944,9 @@ def admin_request(method, route, places, query, body, caller, client):
         if meta.get('action') not in ADMIN_JOBS[route] or (project is not None and meta.get('project') != project):
             return 404, {'error': f'job {places["{job}"]} is none of {API_PREFIX + route.replace("/{job}", "")}', 'status': 404}, None
         answer = {'job': job_answer(directory, meta, result, running, route, places)}
+        if route == BACKUP_JOB:
+            answer['job'].pop('output', None)
+            return 200, answer, None
         if route == REMOTE_API + '/{job}':
             return 200, answer, None
         if route == '/setup/update/{job}':
@@ -9069,7 +9131,8 @@ TESTENV_SCHEMAS = {
                                   'expired: reconcile tore it down at expires_at; destroyed: DELETE; failed: creating '
                                   'stopped at step (error says why), a new POST replaces it'},
         'db': {'type': 'string', 'description': 'as given: dataset:<name> or backup:<env>'},
-        'db_backup': {'type': ['object', 'null'], 'description': 'backup:<env>: the DB backup used (file, env, created_at, bytes)'},
+        'db_kind': {'enum': ['db', 'db-short', None], 'description': 'Explicit backup choice. Null keeps the original registry import.'},
+        'db_backup': {'type': ['object', 'null'], 'description': 'backup:<env>: the DB backup used (file, env, kind, created_at, bytes)'},
         'env_ref': {'type': 'string', 'description': 'as given, else the deploy branch'},
         'env_commit': {'type': 'string', 'description': 'the trusted commit whose Makefile, env and compose files run'},
         'env_branch': {'type': 'string', 'description': 'the trusted branch that contains env_commit'},
@@ -9247,6 +9310,7 @@ TESTENV_SCHEMAS = {
     'SessionRequest': {'type': 'object', 'required': ['project'], 'properties': {
         'project': {'type': 'string'},
         'db': {'type': 'string', 'description': 'dataset:<name> or backup:<env>; default the project\'s TEST_DB_DEFAULT'},
+        'db_kind': {'type': 'string', 'enum': ['db', 'db-short'], 'description': 'For backups only. Use the newest full or registry copy of that environment.'},
         'env_ref': {'type': 'string', 'description': 'a branch, tag or commit of the environment repository'},
         'shop_ref': {'type': 'string', 'description': 'a branch, tag or commit of the code'},
         'ttl_minutes': {'type': 'integer', 'minimum': 1}, 'client_run_id': {'type': 'string', 'pattern': '^[A-Za-z0-9._:-]{1,100}$'},
@@ -9290,6 +9354,9 @@ TESTENV_REQUESTS = {'/test-sessions': 'SessionRequest', '/test-sessions/{session
                     '/media-sets/refresh': 'MediaRefreshRequest', '/runs': 'RunRequest', '/runs/cancel': 'CancelKeyRequest'}
 # The request bodies of the server's own actions (admin_request).
 ADMIN_BODIES = {
+    BACKUP_REFRESH: {'type': 'object', 'additionalProperties': False, 'required': ['environment', 'kind'],
+                     'properties': {'environment': {'type': 'string', 'pattern': ENVIRONMENT.pattern},
+                                    'kind': {'type': 'string', 'enum': list(BACKUP_CONTENT)}}},
     '/backup-remotes': {'type': 'object', 'required': ['arguments'], 'properties': {
         'arguments': {'type': 'array', 'items': {'type': 'string'}, 'description': 'The arguments after ops-cli backups'},
         'check': {'type': 'boolean', 'description': 'Preview a change without applying it'}}},
@@ -9358,6 +9425,9 @@ def testenv_openapi():
                                                                                          'project, started}}'}}}}}
         elif route == '/projects/{project}/targets' and method == 'GET':
             ok = {'application/json': {'schema': {'$ref': '#/components/schemas/Targets'}}}
+        elif route in (BACKUP_REFRESH, BACKUP_JOB):
+            ok = {'application/json': {'schema': {'type': 'object', 'properties': {
+                'job': {'$ref': '#/components/schemas/Job'}, 'media_set': {'type': 'object'}, 'started': {'type': 'boolean'}}}}}
         elif route == REMOTE_API:
             ok = {'application/json': {'schema': {'type': 'object', 'properties': {
                 'result': {}, 'check': {'type': 'object'}, 'job': {'$ref': '#/components/schemas/Job'}}}}}
@@ -9660,6 +9730,11 @@ def handler(accounts):
                 self.api_logged(kind, name, 403)
                 return self.json_reply(403, {'error': 'Remote backups require an unscoped administrator.', 'status': 403})
             section = ROUTE_SECTIONS.get(route, 'testenv')
+            if route == BACKUP_JOB:
+                scope = self.caller_project_scope(kind, name)
+                if scope is not None and places['{project}'] not in scope:
+                    self.api_logged(kind, name, 403)
+                    return self.json_reply(403, {'error': 'project outside token scope', 'status': 403})
             if PERMISSION_LEVELS.index(permissions.get(section, '')) < PERMISSION_LEVELS.index(level):
                 self.api_logged(kind, name, 403)
                 return self.json_reply(403, {'error': f'the section "{SECTION_TITLES[section]}" needs the permission "{level}"; '
@@ -9715,6 +9790,9 @@ def handler(accounts):
                                                               'was done', 'status': 500})
                     log(f'ui-actions.log: {error.strerror}; {method} {route} goes on without its audit line')
             manage = PERMISSION_LEVELS.index(permissions.get('testenv', '')) >= PERMISSION_LEVELS.index('manage')
+            if route == BACKUP_REFRESH and isinstance(body, dict) and body.get('kind') == 'media' and not manage:
+                self.api_logged(kind, name, 403)
+                return self.json_reply(403, {'error': 'media needs test environment management', 'status': 403})
             if route in ROUTE_SECTIONS:
                 code, data, audit = admin_request(method, route, places, query, body, caller, self.caller())
             else:
