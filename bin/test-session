@@ -2494,7 +2494,7 @@ def public_session(data):
                                             'tests_commit', 'tests_source', 'shop_ref', 'shop_ref_used', 'shop_commit',
                                             'shop_source',
                                             'shop_dropped', 'step', 'error', 'created_by', 'destroyed_by', 'active_run', 'domain',
-                                            'client_run_id', 'memory_mb', 'playwright_memory_mb', 'php_memory_mb', 'php_cpus',
+                                            'client_run_id', 'memory_mb', 'mock_memory_mb', 'playwright_memory_mb', 'php_memory_mb', 'php_cpus',
                                             'cache_mode', 'tmpfs', 'host_problem',
                                             'egress', 'egress_source', 'fetch_note', 'media', 'setup', 'setup_rebuilt',
                                             'framework', 'framework_commit', 'framework_pinned', 'diagnostics', 'cleanup', 'ttl_minutes', 'auto_extensions', 'db_resets',
@@ -2632,6 +2632,9 @@ def session_budget(limits):
 
 
 def create(options):
+    requested_mock = getattr(options, 'mock_memory_mb', None)
+    if requested_mock is not None and (type(requested_mock) is not int or not 64 <= requested_mock <= 2048):
+        raise Refusal(400, 'mock_memory_mb: an integer from 64 to 2048')
     limits = settings()
     root = build_root(options.project)
     if not options.db:
@@ -2687,7 +2690,8 @@ def create(options):
             return public_session(known), False
         if deploy_running(root):
             raise Refusal(409, f'a deploy of {options.project} is running; try again when it has finished', 'deploy_locked')
-        remote, limits, pending_memory = choose_host(free, probes, records, getattr(options, 'wait_for_memory', False))
+        remote, limits, pending_memory = choose_host(
+            free, probes, records, getattr(options, 'wait_for_memory', False), requested_mock)
         identifier = 'ts-' + secrets.token_hex(6)
         project = options.project
         # A pool may shrink while sessions still own their original directories.
@@ -2713,6 +2717,7 @@ def create(options):
                 'wait_for_memory': bool(getattr(options, 'wait_for_memory', False)) or None,
                 'pending_memory_reason': pending_memory['error'] if pending_memory else None,
                 'needed_mb': pending_memory.get('needed_mb') if pending_memory else None,
+                'mock_memory_mb': limits['TEST_MOCK_MEMORY_MB'],
                 'memory_mb': session_memory_mb(limits), 'playwright_memory_mb': limits['TEST_RUN_MEMORY_MB'],
                 'php_memory_mb': session_memory(limits)['PHP'], 'php_cpus': float(session_cpus(limits)['PHP']),
                 'cache_mode': cache_mode(limits), 'tmpfs': tmpfs_mode(limits),
@@ -2763,7 +2768,15 @@ def free_hosts(project, client, hosts, records):
     return None, free
 
 
-def choose_host(free, probes, records, wait):
+def creation_limits(host, mock_memory_mb=None):
+    """Use the same mock reservation for admission, queue promotion and the generated environment."""
+    limits = host_settings(host)
+    if mock_memory_mb:
+        limits['TEST_MOCK_MEMORY_MB'] = max(limits['TEST_MOCK_MEMORY_MB'], mock_memory_mb)
+    return limits
+
+
+def choose_host(free, probes, records, wait, mock_memory_mb=None):
     """Account for sessions admitted since the probe. Prefer instant starts, then spare slots per unit of load."""
     choices, errors = [], []
     for name, remote in free.items():
@@ -2773,7 +2786,7 @@ def choose_host(free, probes, records, wait):
         if isinstance(result, Refusal):
             errors.append(result)
             continue
-        limits = host_settings(name)
+        limits = creation_limits(name, mock_memory_mb)
         memory, disk, load = result
         resident = [item for item in records if session_host(item) == name and live_session(item)]
         creating = [item for item in resident if item['status'] == 'creating']
@@ -3072,7 +3085,7 @@ def create_worker(identifier):
             held = update_hold()
     RECORDER['record'] = session_recorder(project, identifier)
     HOST.update(data.get('remote') or {})  # its whole life on the host it was created for
-    limits = host_settings(data.get('host'))
+    limits = creation_limits(data.get('host'), data.get('mock_memory_mb'))
     root = build_root(project)
     tree, content = directory / 'repo', directory / 'content'
     found = DATASET.fullmatch(data['db'])
@@ -7844,7 +7857,7 @@ def reconcile_pending_sessions(floor):
                     try_update_session(data['project'], data['id'], ('pending_memory',), pending_memory_reason=message)
                 blocked_hosts.add(host)
                 continue
-            host_limits = host_settings(host)
+            host_limits = creation_limits(host, data.get('mock_memory_mb'))
             memory, disk, _ = probe
             with locked(SESSIONS / '.lock'):
                 path = session_dir(data['project'], data['id']) / 'session.json'
@@ -7862,6 +7875,7 @@ def reconcile_pending_sessions(floor):
                 moment = now()
                 ttl = int(current.get('ttl_minutes') or host_limits['TEST_SESSION_TTL_MINUTES'])
                 current.update(status='creating', step='queued', pending_memory_reason=None, needed_mb=None,
+                               memory_mb=session_memory_mb(host_limits), mock_memory_mb=host_limits['TEST_MOCK_MEMORY_MB'],
                                expires_at=moment + ttl * 60,
                                audit=append_audit(current.get('audit'), 'promote', 'reconcile'))
                 write_json(path, current)
@@ -8291,6 +8305,7 @@ def parser(internal):
     found.add_argument('--lines', type=int)
     found.add_argument('--by', default='-')
     found.add_argument('--manage', action='store_true', help='the caller has "Test environments: manage"')
+    found.add_argument('--mock-memory-mb', type=int, help='minimum mock memory for this session (64-2048 MB)')
     found.add_argument('--wait-for-memory', action='store_true', help='queue session as pending_memory when memory is full')
     if internal:
         found.add_argument('--checked', action='store_true', help=argparse.SUPPRESS)  # stdin: {request, states} root read
@@ -8344,7 +8359,7 @@ def normalized(options):
     given = [options.command]
     for key in ('project', 'db', 'env_ref', 'shop_ref', 'id', 'session', 'name', 'client_run_id', 'ttl', 'minutes', 'by',
                 'offset', 'limit', 'at', 'status', 'test_id', 'artifacts_offset', 'artifacts_limit', 'wait', 'format',
-                'timing_sort', 'timing_offset', 'since', 'level', 'lines'):
+                'timing_sort', 'timing_offset', 'since', 'level', 'lines', 'mock_memory_mb'):
         value = getattr(options, key)
         if value is not None:
             given.append(f'--{key.replace("_", "-")}={value}')

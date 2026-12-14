@@ -1612,6 +1612,11 @@ def plan_testenv_create(form, status):
     ttl = value(form, 'ttl', re.compile(r'[0-9]{1,4}'), 'TTL (minutes)')
     if ttl:
         body['ttl_minutes'] = int(ttl)
+    minimum = value(form, 'mock_memory_mb', re.compile(r'[0-9]{1,4}'), 'Minimum mock memory (MB)')
+    if minimum:
+        if not 64 <= int(minimum) <= 2048:
+            raise Invalid('Minimum mock memory must be between 64 and 2048 MB.')
+        body['mock_memory_mb'] = int(minimum)
     if flag(form, 'wait_for_memory'):
         body['wait_for_memory'] = True
     return TestenvPlan('testenv-create', f'Create a test session of {project}', 'POST', '/test-sessions', {}, body,
@@ -6298,6 +6303,8 @@ class Page:
                           self.text_field('env_ref', 'Environment ref (optional)', 'the deploy branch') +
                           self.text_field('shop_ref', 'Shop ref (optional)', 'the code repository\'s current branch') +
                           self.text_field('ttl', 'TTL in minutes (optional)', '120') +
+                          self.text_field('mock_memory_mb', 'Minimum mock memory in MB (optional)',
+                                          '64–2048, leave blank for the host setting') +
                           '<label class="check"><input type="checkbox" name="wait_for_memory" value="yes"> wait for '
                           'memory if full (queue as pending_memory instead of 409)</label>',
                           note='Server OPS selects an available host automatically. Parallel sessions for this project '
@@ -7938,7 +7945,7 @@ TESTENV_ROUTES = (
     ('GET', '/test-sessions', 'view', 'Every test session and its assigned host. A project can have live sessions on different hosts.',
      (200, 503)),
     ('POST', '/test-sessions', 'manage', 'Create a test session: {project, db?: "dataset:<name>" | "backup:<env>" (default: the project\'s TEST_DB_DEFAULT), env_ref?, shop_ref?, '
-                                          'ttl_minutes?, client_run_id?, wait_for_memory?} → 202 {session}. The server chooses '
+                                          'ttl_minutes?, client_run_id?, wait_for_memory?, mock_memory_mb?} → 202 {session}. The server chooses '
                                           'a host from TEST_HOSTS automatically. A project can run one live session per host. The host-side '
                                           'tree is always a trusted commit (env_ref when trusted, else the deploy branch); an '
                                           'untrusted env_ref gives only its tests/playwright and config/playwright. 409 with '
@@ -8304,6 +8311,11 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
             if not isinstance(body['ttl_minutes'], int) or isinstance(body['ttl_minutes'], bool):
                 return 400, {'error': 'ttl_minutes: an integer', 'status': 400}, None
             arguments.append(('--ttl', str(body['ttl_minutes'])))
+        if body.get('mock_memory_mb') is not None:
+            value = body['mock_memory_mb']
+            if type(value) is not int or not 64 <= value <= 2048:
+                return 400, {'error': 'mock_memory_mb: an integer from 64 to 2048', 'status': 400}, None
+            arguments.append(('--mock-memory-mb', str(value)))
         if body.get('wait_for_memory') is not None:
             if not isinstance(body['wait_for_memory'], bool):
                 return 400, {'error': 'wait_for_memory: true or false', 'status': 400}, None
@@ -8731,6 +8743,7 @@ TESTENV_SCHEMAS = {
         'poisoned_at': {'type': ['string', 'null'], 'format': 'date-time'},
         'poisoned_by': {'type': ['string', 'null'], 'description': 'the run id that triggered the isolation sentinel failure'},
         'poisoned_reason': {'type': ['string', 'null'], 'description': 'the isolation sentinel failure reason'},
+        'mock_memory_mb': {'type': ['integer', 'null'], 'description': 'mock memory reserved at admission'},
         'wait_for_memory': {'type': ['boolean', 'null']},
         'pending_memory_reason': {'type': ['string', 'null'], 'description': 'why the session is waiting in pending_memory'},
         'actor': {'type': ['string', 'null'], 'description': 'the caller who created the session'},
@@ -8870,6 +8883,8 @@ TESTENV_SCHEMAS = {
         'env_ref': {'type': 'string', 'description': 'a branch, tag or commit of the environment repository'},
         'shop_ref': {'type': 'string', 'description': 'a branch, tag or commit of the code'},
         'ttl_minutes': {'type': 'integer', 'minimum': 1}, 'client_run_id': {'type': 'string', 'pattern': '^[A-Za-z0-9._:-]{1,100}$'},
+        'mock_memory_mb': {'type': 'integer', 'minimum': 64, 'maximum': 2048,
+                           'description': 'minimum mock container memory for this session'},
         'wait_for_memory': {'type': 'boolean', 'description': 'queue the session in pending_memory instead of returning 409 memory when RAM is full'}}},
     'ResetDbRequest': {'type': 'object', 'properties': {}, 'description': 'no body is needed'},
     'ResumeRequest': {'type': 'object', 'properties': {}, 'description': 'no body is needed'},

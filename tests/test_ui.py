@@ -1574,6 +1574,8 @@ class WebUiTest(Worker):
             status, _, answer = post("/api/v1/test-sessions", {"project": "alpha_shop", field: "local"})
             self.assertEqual(status, 400, answer)
             self.assertIn("automatically", answer["error"])
+        for bad in (True, "1024", 63, 2049):
+            self.assertEqual(post("/api/v1/test-sessions", {"project": "alpha", "mock_memory_mb": bad})[0], 400)
         self.assertEqual(post("/api/v1/test-sessions?host=local", {"project": "alpha_shop"})[0], 400)
         self.assertEqual(self.sudo_calls("test-session create"), [])
         status, _, answer = post("/api/v1/test-sessions", {"project": "alpha_shop", "db": "backup:demo"})
@@ -2234,7 +2236,8 @@ class WebUiTest(Worker):
         self.stub("ssh", 'exit 1\n')
         (self.root / "config/test-sessions.env").write_text("TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk\n"
                                                            "TEST_HOSTS=ssh://user@vm.example/srv/tests local\n")
-        form = {"action": "testenv-create", "project": "alpha_shop", "dataset": "dev", "ttl": "30"}
+        form = {"action": "testenv-create", "project": "alpha_shop", "dataset": "dev", "ttl": "30",
+                "mock_memory_mb": "1536"}
         web_ui = load_web_ui()
         self.assertEqual(web_ui.plan_testenv_create({"project": "alpha_shop", "db": "backup:stage"}, None).body["db"], "backup:stage")
         self.assertNotIn("db", web_ui.plan_testenv_create({"project": "alpha_shop"}, None).body)
@@ -2243,6 +2246,7 @@ class WebUiTest(Worker):
                                       headers={"Origin": "https://attacker.example"})[0], 403)
         for bad, message in (({"project": "--help"}, "Project"), ({"dataset": "../x"}, "Data set"),
                              ({"host": "local"}, "automatically"),
+                             ({"mock_memory_mb": "2049"}, "Minimum mock memory"),
                              ({"env_ref": "a..b"}, "Environment ref"), ({"ttl": "x"}, "TTL")):
             with self.subTest(bad=bad):
                 status, _, body = self.request("POST", "/preview", {**form, **bad, "csrf": self.csrf()})
@@ -2252,6 +2256,7 @@ class WebUiTest(Worker):
         self.assertEqual(status, 200, body)
         self.assertIn("POST /api/v1/test-sessions", body)
         self.assertIn("&quot;db&quot;: &quot;dataset:dev&quot;", body)
+        self.assertIn("&quot;mock_memory_mb&quot;: 1536", body)
         self.assertEqual(self.sudo_calls("test-session create"), [], "nothing is asked before Run")
         pending = re.search(r'name="pending" value="([^"]+)"', body)[1]
         status, headers, body = self.request("POST", "/run", {"csrf": self.csrf(), "pending": pending})

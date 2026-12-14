@@ -1935,7 +1935,11 @@ from the build root's own copies (else their remotes), and `content/`. Its `env/
 mailpit 256 MB (it keeps a run's mails: at 64 MB a long run restarted it 16 times), mock 1024 MB (WireMock's request
 journal grows with a run, and 512 MB with half a CPU restarted it under a design-matrix run); the other optional services 64–128 MB, fixed; Playwright `TEST_RUN_MEMORY_MB` (1024): 4960
 MB in all with the defaults and setup's 512 MB Doctrine runner. The memory gate and the check of the final model count
-the configured values. For new sessions, `TEST_DATABASE_QUERY_RESERVE_MB` (default 1280) leaves room inside the
+the configured values. For a request-heavy suite, add `--mock-memory-mb 1536` to `ops-cli create`
+(API field `mock_memory_mb`, 64–2048 MB). The create form accepts the same optional minimum for that copy. A higher host setting still
+wins. Placement, pending-session admission and the generated environment count the reservation. Existing
+sessions and other projects keep their limits. The session response reports the reserved `mock_memory_mb`.
+For new sessions, `TEST_DATABASE_QUERY_RESERVE_MB` (default 1280) leaves room inside the
 database limit for temporary tables, queries and connections. The runner subtracts this target from the limit,
 keeps at least 256 MB for the pool when space allows and caps the result at half the limit. It rounds
 `DATABASE_BUFFER_POOL` down to 128 MB chunks below 1 GB or whole GB above it, with a 64 MB minimum.
