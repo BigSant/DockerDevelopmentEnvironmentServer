@@ -1363,8 +1363,9 @@ class WebUiTest(Worker):
         self.assertNotIn(token, self.everything_written())
 
     def test_the_api_shows_deploys_backups_and_what_needs_a_look(self):
+        (self.tree.projects / "alpha_shop/app/env/common.env").write_text("PROJECT_NAME=alpha\nTEST_DB_DEFAULT=backup:prod\n")
         token, _ = self.new_token("agent", [self.agents_group(overview="view", projects="view")])
-        status, _, body = self.api_call("/api/v1/projects", token)
+        status, _, body = self.api_call("/api/v1/projects?fresh=1", token)
         self.assertEqual(status, 200, body)
         projects = {item["name"]: item for item in body["projects"]}
         self.assertEqual(set(projects), {"alpha_shop", "beta_docker", "shop-two"})
@@ -1377,6 +1378,8 @@ class WebUiTest(Worker):
         self.assertEqual(prod["last_successful_deploy"]["ref"], "v1.0.0")
         self.assertEqual(prod["deploy_count"], 2)
         self.assertEqual(alpha["last_deploy_at"], "2026-10-06T08:30:00Z")
+        self.assertEqual(alpha["test_db_default"], "backup:prod")
+        self.assertIsNone(projects["beta_docker"]["test_db_default"])
         self.assertEqual(prod["backup_policy"], {"db-short": "daily", "db-full": "weekly", "files": "daily"})
         short = prod["backups"]["db-short"]
         self.assertEqual((short["count"], short["size_bytes"]), (3, 4096))
@@ -1388,6 +1391,7 @@ class WebUiTest(Worker):
         # One project: the target and the containers too.
         status, _, alpha = self.api_call("/api/v1/projects/alpha_shop", token)
         self.assertEqual(status, 200)
+        self.assertEqual(alpha["test_db_default"], "backup:prod")
         prod = alpha["environments"][0]
         self.assertEqual(prod["target"]["mode"], "docker")
         self.assertFalse(prod["target"]["remote"])

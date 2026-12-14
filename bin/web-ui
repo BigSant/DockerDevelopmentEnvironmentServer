@@ -7937,6 +7937,7 @@ def api_project(page, entry, units, now, detail=False):
     environments = sorted(entry.get('environments') or {}, key=environment_order)
     shown = [api_environment(page, entry, environment, units, now, detail) for environment in environments]
     return {'name': entry['name'], 'state': Page.project_kind([item['state'] for item in shown]) if shown else 'idle',
+            'test_db_default': entry.get('test_db_default'),
             'repository': entry.get('repository'), 'code_repository': entry.get('code_repository'),
             'branch': entry.get('branch'), 'monorepo': bool(entry.get('monorepo')),
             'last_deploy_at': max((item['last_deploy']['at'] for item in shown if item['last_deploy']), default=None),

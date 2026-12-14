@@ -208,6 +208,68 @@ class OpsCliTest(unittest.TestCase):
             self.assertEqual(len(data["sessions"]), 2)
 
 
+class BackupFreshnessTest(unittest.TestCase):
+    def setUp(self):
+        self.cli = load_cli()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        config = Path(folder.name) / "backup.env"
+        config.write_text("BACKUP_SSH=setup@worker.example\n")
+        self.args = ["--json", "ensure-db", "alpha", "stage", "--since", "2026-01-02T02:00:00+02:00",
+                     "--backup-config", str(config)]
+        self.old = "worker-stage-20260101T235959Z.sql.gz 321\n"
+        self.new = "fresh-stage-20260102T000005Z.sql.gz 456\n"
+
+    def invoke(self, replies, *extra):
+        import subprocess
+        out, err = io.StringIO(), io.StringIO()
+        calls = []
+
+        def ssh(argv, **kwargs):
+            self.assertEqual(argv[0], "ssh")
+            self.assertIn("StrictHostKeyChecking=yes", argv)
+            self.assertEqual(argv[-2], "setup@worker.example")
+            calls.append(argv[-1])
+            value = replies[len(calls) - 1]
+            if isinstance(value, Exception):
+                raise value
+            return subprocess.CompletedProcess(argv, 65, "", value[1]) if isinstance(value, tuple) else (
+                subprocess.CompletedProcess(argv, 0, value, ""))
+
+        with patch.object(self.cli.subprocess, "run", side_effect=ssh), patch("sys.stdout", out), patch("sys.stderr", err):
+            code = self.cli.main(self.args + list(extra))
+        return code, calls, out.getvalue(), err.getvalue()
+
+    def test_only_refresh_a_stale_or_missing_backup_and_wait_for_its_name(self):
+        code, calls, out, _ = self.invoke([self.new])
+        self.assertEqual((code, calls), (0, ["info alpha stage"]))
+        self.assertFalse(json.loads(out)["refreshed"])
+        self.assertEqual(self.invoke([self.new], "--check")[:2], (0, ["info alpha stage"]))
+        for before in (self.old, "alpha-stage-20260102T000010.sql.gz 500\n",
+                       (65, "setup-server-backup-pull: no stage backup of alpha yet\n")):
+            code, calls, out, _ = self.invoke([before, self.new])
+            self.assertEqual((code, calls), (0, ["info alpha stage", "fresh alpha stage"]))
+            self.assertEqual(json.loads(out)["created_at"], "2026-01-02T00:00:05Z")
+            self.assertTrue(json.loads(out)["refreshed"])
+
+    def test_reject_reused_stale_or_unverifiable_results_without_downloading(self):
+        import subprocess
+        for value in (self.old, self.new.replace("stage", "prod"), self.new.replace("456", "0"),
+                      self.new.replace("fresh", "full"), self.new.replace("20260102", "99990102"),
+                      "bad reply", (65, "private"), subprocess.TimeoutExpired("ssh", 1)):
+            code, calls, out, err = self.invoke([self.old, value])
+            self.assertNotEqual(code, 0)
+            self.assertNotIn("private", out + err)
+            self.assertEqual(calls, ["info alpha stage", "fresh alpha stage"])
+        self.assertEqual(self.invoke([(65, "private")])[:2], (2, ["info alpha stage"]))
+        self.assertEqual(self.invoke([self.old], "--check")[:2], (2, ["info alpha stage"]))
+
+    def test_never_send_untrusted_remote_words_or_naive_times(self):
+        for i, bad in [(2, "alpha;other"), (3, "../prod"), (5, "2026-01-02T00:00:00")]:
+            with patch.object(self, "args", self.args[:i] + [bad] + self.args[i + 1:]):
+                self.assertEqual(self.invoke([])[:2], (2, []))
+
+
 class SessionWorkflowTest(unittest.TestCase):
     def setUp(self):
         self.cli = load_cli()
