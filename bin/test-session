@@ -1757,10 +1757,11 @@ def fetch_ref(repository, ref, origin, log):
     copy, never the build root). A commit id: the object itself (fetched by its id when it is missing). A name: the
     remote's refs/heads/<ref> first, else its refs/tags/<ref> (a tag never stands in for an existing branch); only when
     the remote cannot be asked, the copy the build root had (source says so). (None, None) when there is no such ref."""
+    # A new gitlink may be absent from the session's submodule remote. Read submodule objects separately when needed.
+    fetch = ['git', *GIT_HARDENING, '-C', str(repository), 'fetch', '-q', '--no-tags', '--no-recurse-submodules']
     if COMMIT.fullmatch(ref or ''):
         commit = peel(repository, ref)
-        if not commit and origin and not run_logged(log, ['git', *GIT_HARDENING, '-C', str(repository), 'fetch', '-q',
-                                                          '--no-tags', '--', origin, ref], env=git_environment(), timeout=300):
+        if not commit and origin and not run_logged(log, [*fetch, '--', origin, ref], env=git_environment(), timeout=300):
             commit = peel(repository, ref)
         return commit, 'commit'
     if origin:
@@ -1770,8 +1771,8 @@ def fetch_ref(repository, ref, origin, log):
             names = [line.split('\t')[1] for line in listing.stdout.splitlines() if '\t' in line]
             for name, source in ((f'refs/heads/{ref}', 'branch'), (f'refs/tags/{ref}', 'tag')):
                 if name in names:
-                    if run_logged(log, ['git', *GIT_HARDENING, '-C', str(repository), 'fetch', '-q', '--no-tags', '--', origin,
-                                        f'+{name}:refs/setup/fetched'], env=git_environment(), timeout=300):
+                    if run_logged(log, [*fetch, '--', origin, f'+{name}:refs/setup/fetched'],
+                                  env=git_environment(), timeout=300):
                         raise RuntimeError(f'git fetch of {name} failed')
                     return exact_commit(repository, 'refs/setup/fetched'), source
             return None, None
