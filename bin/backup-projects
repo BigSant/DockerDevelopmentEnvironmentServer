@@ -943,11 +943,25 @@ def job(name, environment, kind='daily', progress=False, keep_daily=False):
         if progress:
             size = target.stat().st_size
             print(f'progress backup {size} {size}', file=sys.stderr, flush=True)
+        delivery_error = False
+        if not kind.startswith('fresh') and os.path.isfile(CONFIG / 'backup-remotes.json'):
+            helper = Path(os.path.realpath(__file__)).with_name('backup-remote' if Path(__file__).name == 'backup-projects'
+                                                               else 'setup-server-backup-remote')
+            try:
+                result = subprocess.run([str(helper), 'enqueue', name, target.name], timeout=60, capture_output=True, text=True)
+                if result.returncode:
+                    raise Refused(result.stderr.strip())
+                queued = json.loads(result.stdout).get('queued', [])
+                if queued:
+                    say('    Queued for ' + ', '.join(queued), error=progress)
+            except (OSError, ValueError, Refused, subprocess.SubprocessError) as error:
+                delivery_error = True
+                say(f'{name} {environment}: local archive saved, remote queue failed: {error}', error=True)
         keep, remove = rotate(series(backups, environment, kind), kind, keep_daily)
         for old in remove:
             (backups / old).unlink()
         say(f'    {name} {environment}: kept {len(keep)}, removed {len(remove)}' + (f': {" ".join(remove)}' if remove else ''))
-    return 0
+    return int(delivery_error)
 
 
 # --- Planning and running every project ----------------------------------------------------------
@@ -1131,7 +1145,7 @@ def child_environment(name, environment, kind='daily'):
         account = pwd.getpwnam(ACCOUNT)
         env = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8',
                'HOME': account.pw_dir, 'USER': ACCOUNT, 'LOGNAME': ACCOUNT, 'SHELL': '/bin/bash'}
-        for key in ('SETUP_SERVER_BACKUP_TIME',):
+        for key in ('SETUP_SERVER_BACKUP_TIME', 'SETUP_SERVER_BACKUP_ONCE'):
             if key in os.environ:
                 env[key] = os.environ[key]
     else:

@@ -30,7 +30,7 @@ CONFIG=${SETUP_SERVER_CONFIG:-/etc/setup-server}
 LIBRARY=${SETUP_SERVER_LIBRARY:-/usr/local/lib/setup-server}
 # Installed copy of a command : the installer whose --refresh rewrites it.
 COPIES=(setup-server-backup:install-backups setup-server-metrics:install-metrics setup-server-backup-pull:add-backup-key
-        setup-server-access:add-backup-key setup-server-ui:install-ui)
+        setup-server-access:add-backup-key setup-server-ui:install-ui setup-server-backup-remote:install-backups)
 RELEASE_TAG='^v[0-9]+\.[0-9]+\.[0-9]+$'
 
 usage() {
@@ -178,8 +178,12 @@ stale_copies() {  # the installed copies this checkout would write differently, 
     done
 }
 refresh_copies() {  # rewrite the installed copies from this (new) checkout; fails when one fails
-    local copy
+    local copy backups_done=0
     for copy in "${copies[@]}"; do
+        if [ "${copy#*:}" = install-backups ]; then
+            [ "$backups_done" = 0 ] || continue
+            backups_done=1
+        fi
         say "Refreshing $SBIN/${copy%%:*} (sudo bin/${copy#*:} --refresh)"
         if ! grep -q -- '--refresh' "$CHECKOUT/bin/${copy#*:}" 2>/dev/null; then
             echo "    note: this version has no bin/${copy#*:} --refresh; the installed copy is left as it is"

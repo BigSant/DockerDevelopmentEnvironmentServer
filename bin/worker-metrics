@@ -261,7 +261,37 @@ def backups(metrics, found, now):
                                 f'Seconds since the newest {what} backup of the project and environment was written',
                                 round(max(0.0, now - modified)), labels)
                     metrics.add(f'{metric}_newest_size_bytes', f'Size of the newest {what} backup in bytes', size, labels)
+    remote_metrics(metrics, now)
     return complete
+
+
+def remote_metrics(metrics, now):
+    try:
+        config = json.loads((CONFIG / 'backup-remotes.json').read_text())
+    except FileNotFoundError:
+        return
+    try:
+        state = json.loads((ROOT / 'backup-transfers/state.json').read_text())
+    except FileNotFoundError:
+        state = {}
+    groups = {}
+    for item in state.get('jobs', {}).values():
+        groups.setdefault((item['destination'], item['target']), []).append(item)
+    for name, dest in config['destinations'].items():
+        jobs = groups.get((name, dest['id']), [])
+        waiting = [j for j in jobs if j['state'] in ('queued', 'sending', 'failed')]
+        labels = {'destination': name}
+        metrics.add('setup_worker_backup_remote_pending', 'Undelivered remote backup transfers.', len(waiting), labels)
+        metrics.add('setup_worker_backup_remote_failed', 'Remote transfers waiting for retry.',
+                    sum(j['state'] == 'failed' for j in waiting), labels)
+        metrics.add('setup_worker_backup_remote_rejected', 'Transfers refused by the queue in recent history.',
+                    sum(j['state'] == 'rejected' for j in jobs), labels)
+        metrics.add('setup_worker_backup_remote_oldest_age_seconds', 'Age of the oldest pending transfer, zero when idle.',
+                    max([0] + [round(now - j['created']) for j in waiting]), labels)
+        last = state.get('checks', {}).get(name)
+        if last and last['id'] == dest['id'] and last.get('key') == dest['key']:
+            metrics.add('setup_worker_backup_remote_free_bytes', 'Remote space at the last connection check.',
+                        last['free_bytes'], labels)
 
 
 # Seconds between two backups of a series at each backup policy frequency (monthly: every 4 weeks).

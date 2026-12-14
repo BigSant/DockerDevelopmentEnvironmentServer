@@ -1,0 +1,814 @@
+#!/usr/bin/python3
+"""Manage remote backup destinations and deliver individual, completed archives."""
+
+import argparse
+import base64
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = Path(os.environ.get('SETUP_SERVER_ROOT', '/srv/setup-server'))
+CONFIG = Path(os.environ.get('SETUP_SERVER_CONFIG', '/etc/setup-server'))
+ACCOUNT = os.environ.get('SETUP_SERVER_USER', 'setup')
+POLICY = CONFIG / 'backup-remotes.json'
+SPOOL = ROOT / 'backup-transfers'
+STATE = SPOOL / 'state.json'
+NAME = re.compile(r'[a-z0-9][a-z0-9_-]*')
+ENV = re.compile(r'[a-z][a-z0-9]{1,15}')
+URI = re.compile(r'ssh://([a-z_][a-z0-9_.-]{0,31})@([A-Za-z0-9][A-Za-z0-9.-]{0,251})(?::([0-9]{1,5}))?(/[A-Za-z0-9._/-]{1,240})')
+ARCHIVE = re.compile(r'(worker|full|files)-([a-z][a-z0-9]{1,15})-\d{8}T\d{6}Z\.(sql|tar)\.gz')
+SERIES = {'worker': 'db-short', 'full': 'db-full', 'files': 'files'}
+DEFAULTS = {'enabled': True, 'retry': 300, 'limit_gib': 100, 'reserve_gib': 5}
+ACTIVE = ('queued', 'sending', 'failed')
+PUBLIC = ('status', 'settings', 'destination', 'key', 'defaults', 'bulk', 'route', 'create', 'archives', 'send',
+          'queue', 'history', 'retry', 'cancel', 'verify')
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def load(path, default):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return default
+
+
+def policy():
+    return load(POLICY, {'settings': dict(DEFAULTS), 'destinations': {}, 'defaults': {}, 'routes': {},
+                         'paused': [], 'bindings': {}, 'registered': [], 'changes': []})
+
+
+@contextlib.contextmanager
+def lock(path, nonblocking=False):
+    with open(path, 'a') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+        yield
+
+
+def save(path, data, mode=0o600):
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix='.' + path.name)
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(data, stream, sort_keys=True)
+            stream.write('\n')
+            os.fchmod(fd, mode)
+            stream.flush()
+            os.fsync(fd)
+        os.replace(temp, path)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def worker():
+    if os.geteuid() == 0:
+        user = pwd.getpwnam(ACCOUNT)
+        require(user.pw_uid != 0, 'Choose an unprivileged backup account')
+        os.initgroups(user.pw_name, user.pw_gid)
+        os.setgid(user.pw_gid)
+        os.setuid(user.pw_uid)
+        os.environ.update(HOME=user.pw_dir, USER=user.pw_name, LOGNAME=user.pw_name)
+        os.chdir('/')
+    os.umask(0o077)
+
+
+def child(*args):
+    result = subprocess.run([sys.executable, os.path.realpath(__file__), *args], capture_output=True,
+                            text=True, timeout=60, cwd='/')
+    require(result.returncode == 0, result.stderr.strip() or 'Could not read the backup account state')
+    return json.loads(result.stdout)
+
+
+def directory(project):
+    require(NAME.fullmatch(project), 'Invalid project')
+    root = ROOT / 'projects' / project
+    require(root.is_dir() and not root.is_symlink() and not (root / 'development.json').exists()
+            and not (root / 'app').is_symlink(), f'Unknown or development project: {project}')
+    for path in (root / 'app', root / 'app/docker'):
+        if not path.is_symlink() and (path / 'Makefile').is_file() and (path / 'env').is_dir():
+            return path
+    raise ValueError(f'No project environment in {project}')
+
+
+def environments(project):
+    directory_path = directory(project)
+    try:
+        text = (directory_path / 'env/common.env').read_text(errors='replace')
+    except FileNotFoundError:
+        text = ''
+    extra = []
+    for line in text.splitlines():
+        match = re.fullmatch(r'''\s*(?:export\s+)?STAGE_ENVIRONMENTS\s*=\s*(["']?)([^"'#]*)\1\s*(?:#.*)?''', line)
+        if match:
+            extra = re.split(r'[\s,]+', match[2])
+    extra += [p.name[7:-4] for p in (ROOT / 'projects' / project).glob('target.*.env') if p.is_file()]
+    return ['prod', 'stage'] + sorted({env for env in extra if ENV.fullmatch(env)
+                                      and env not in ('local', 'test', 'prod', 'stage')})
+
+
+def inventory():
+    projects = {}
+    for path in sorted((ROOT / 'projects').glob('*')):
+        try:
+            projects[path.name] = environments(path.name)
+        except (ValueError, FileNotFoundError):
+            continue
+    return projects
+
+
+def identifier():
+    return secrets.token_hex(12)
+
+
+def revision(config, projects):
+    return hashlib.sha256(json.dumps([config, projects], sort_keys=True).encode()).hexdigest()
+
+
+def endpoint(uri):
+    match = URI.fullmatch(uri)
+    require(match, 'Expected ssh://user@host[:port]/absolute/directory')
+    user, host, port, path = match.groups()
+    path = path.rstrip('/')
+    require(0 < int(port or 22) <= 65535 and '..' not in host and user != 'root', 'Invalid SSH host, user or port')
+    require(path and not {'', '.', '..'}.intersection(path.split('/')[1:]),
+            'Use a dedicated directory, e.g. /srv/backups')
+    return user, host, int(port or 22), path
+
+
+def series_list(value):
+    items = value.split(',')
+    require(all(item in SERIES.values() for item in items), 'Select db-short, db-full or files')
+    return [s for s in SERIES.values() if s in items]
+
+
+def selected(options, projects):
+    if options.command == 'route':
+        pairs = [f'{options.project}:{options.scope}']
+    elif options.pairs:
+        pairs = options.pairs.split(',')
+        require(not options.projects and options.scope == 'all', 'Use --pairs with scope all only')
+    else:
+        names = options.projects.split(',') if options.projects else list(projects)
+        require(all(name in projects for name in names), 'Unknown project in selection')
+        pairs = [f'{name}:{env}' for name in names for env in projects[name]
+                 if options.scope in ('all', env) or options.scope == 'others' and env not in ('prod', 'stage')]
+    require(pairs, 'No matching project environments')
+    for pair in pairs:
+        name, _, env = pair.partition(':')
+        require(env in projects.get(name, []), f'Unknown project environment: {pair}')
+    return sorted(set(pairs))
+
+
+def assign(config, table, pair, dest, values, messages):
+    row = config[table].setdefault(pair, {})
+    before = row.get(dest, [])
+    if values == before:
+        if not row:
+            del config[table][pair]
+        return
+    if values:
+        row[dest] = values
+    else:
+        row.pop(dest, None)
+        if not row:
+            del config[table][pair]
+    if table == 'routes':
+        key = pair + ':' + dest
+        if not values and key in config['paused']:
+            config['paused'].remove(key)
+        for series in set(before) ^ set(values):
+            binding = key + ':' + series
+            if series in values:
+                config['bindings'][binding] = identifier()
+            else:
+                config['bindings'].pop(binding, None)
+    messages.append(f'{table} {pair} / {dest}: {",".join(before) or "off"} -> {",".join(values) or "off"}')
+
+
+def change(config, projects, opt):
+    messages = []
+    command, action = opt.command, getattr(opt, 'action', '')
+    targets = config['destinations']
+    name = getattr(opt, 'dest', '')
+    if name:
+        require(NAME.fullmatch(name) and len(name) <= 64 and name != 'local',
+                'Invalid destination name. The name local is reserved.')
+        if command != 'destination' or action != 'add':
+            require(name in targets, f'Unknown destination: {name}')
+    if command == 'settings':
+        for key in DEFAULTS:
+            value = getattr(opt, key)
+            if value is not None:
+                if key == 'enabled':
+                    value = value == 'yes'
+                else:
+                    require((60 if key == 'retry' else 1) <= value <= (86400 if key == 'retry' else 1000000),
+                            'Use 60 to 86400 seconds and positive GiB limits')
+                if value != config['settings'][key]:
+                    messages.append(f'{key}: {config["settings"][key]} -> {value}')
+                    config['settings'][key] = value
+    elif command == 'destination' and action in ('add', 'edit'):
+        require((name in targets) == (action == 'edit'), 'Destination already exists')
+        address = endpoint(opt.uri)
+        require(not any(endpoint(d['uri']) == address for n, d in targets.items() if n != name),
+                'This SSH directory is already registered')
+        old = targets.get(name, {})
+        key = opt.key or old.get('key', 'default')
+        require(NAME.fullmatch(key), 'Invalid SSH key name')
+        if key != 'default':
+            require(key in child('key', 'list'), 'Create the SSH key first')
+        if old.get('uri') != opt.uri:
+            if old:
+                require(not any(name in row for table in ('routes', 'defaults') for row in config[table].values()),
+                        'Detach routes and defaults first, or add a new destination')
+            targets[name] = {'uri': opt.uri, 'key': key, 'id': identifier(), 'paused': old.get('paused', False)}
+            messages.append(f'{action} {name}: {opt.uri}, key {key}. Verify the host key before sending.')
+        elif key != old['key']:
+            old['key'] = key
+            messages.append(f'{name}: use key {key}')
+    elif command == 'destination' and action == 'trust':
+        require(re.fullmatch(r'SHA256:[A-Za-z0-9+/]{43}', opt.fingerprint), 'Give the complete SHA256 host fingerprint')
+        d = targets[name]
+        if d.get('fingerprint') != opt.fingerprint:
+            messages.append(f'{name} {d["uri"]}: trust {opt.fingerprint}')
+            if d.get('host_key'):
+                d['id'] = identifier()
+            if not opt.check:
+                line, observed = child('scan', name)
+                require(observed == opt.fingerprint, 'The remote host fingerprint does not match')
+                d.update(fingerprint=observed, host_key=line)
+    elif command == 'destination' and action == 'remove':
+        for table in ('routes', 'defaults'):
+            for pair in list(config[table]):
+                assign(config, table, pair, name, [], messages)
+        del targets[name]
+        messages.append(f'Remove {name}. Remote files stay in place.')
+    elif command == 'destination' and action in ('pause', 'resume'):
+        targets[name]['paused'] = action == 'pause'
+        messages.append(f'{action} {name}')
+    elif command == 'key':
+        require(NAME.fullmatch(opt.key), 'Invalid key name')
+        require(opt.key == 'default' or opt.key in child('key', 'list'), 'Create the SSH key first')
+        if targets[name]['key'] != opt.key:
+            targets[name]['key'] = opt.key
+            messages.append(f'{name}: use key {opt.key}')
+    elif command in ('register', 'forget'):
+        project = opt.project
+        require(NAME.fullmatch(project), 'Invalid project name')
+        if command == 'forget' or opt.new:
+            config.setdefault('generations', {})[project] = identifier()
+            for pair in list(config['routes']):
+                if pair.startswith(project + ':'):
+                    for dest in list(config['routes'][pair]):
+                        assign(config, 'routes', pair, dest, [], messages)
+            if project in config['registered']:
+                config['registered'].remove(project)
+            if command == 'forget':
+                messages.append(f'Forget {project}')
+        if command == 'register' and project not in config['registered']:
+            require(opt.check or project in projects, 'Project must be registered before applying defaults')
+            for env in projects.get(project, ['prod', 'stage']):
+                group = env if env in ('prod', 'stage') else 'others'
+                for dest, values in config['defaults'].get(group, {}).items():
+                    assign(config, 'routes', f'{project}:{env}', dest, values, messages)
+            if project not in projects:
+                for dest, values in config['defaults'].get('others', {}).items():
+                    messages.append(f'Additional environments found after cloning: {dest} / {",".join(values)}')
+            config['registered'].append(project)
+            messages.append(f'Apply new project defaults once to {project}')
+    else:
+        table = 'defaults' if command == 'defaults' else 'routes'
+        pairs = [opt.scope] if command == 'defaults' else selected(opt, projects)
+        for pair in pairs:
+            key = pair + ':' + name
+            if action in ('pause', 'resume'):
+                require(name in config[table].get(pair, {}), 'No assignment to pause or resume')
+                paused = set(config['paused'])
+                (paused.add if action == 'pause' else paused.discard)(key)
+                config['paused'] = sorted(paused)
+                messages.append(f'{action} {key}')
+                continue
+            values = series_list(opt.series) if action != 'remove' else []
+            if action == 'add':
+                values = series_list(','.join(values + config[table].get(pair, {}).get(name, [])))
+            assign(config, table, pair, name, values, messages)
+    return messages
+
+
+def configure(opt):
+    require(os.geteuid() == 0 or opt.check or 'SETUP_SERVER_CONFIG' in os.environ, 'Run as root')
+    if not opt.check:
+        CONFIG.mkdir(mode=0o711, parents=True, exist_ok=True)
+        if os.geteuid() == 0 and not CONFIG.is_symlink() and not CONFIG.stat().st_mode & 0o001:
+            CONFIG.chmod((CONFIG.stat().st_mode & 0o7777) | 0o011)
+    with contextlib.nullcontext() if opt.check else lock(CONFIG / '.backup-remotes.lock'):
+        config = policy()
+        projects = child('inventory')
+        before = revision(config, projects)
+        require(not opt.expect or opt.expect == before, 'Settings or projects changed. Preview again.')
+        messages = change(config, projects, opt)
+        if opt.check and messages and (opt.command == 'forget' or getattr(opt, 'action', '') in ('remove', 'set', 'edit', 'trust')):
+            pending = child('queue')
+            original = policy()
+            cancelled = sum(item['state'] != 'sending' and eligibility(original, item) in ('', 'paused')
+                            and eligibility(config, item) not in ('', 'paused') for item in pending)
+            if cancelled:
+                messages.append(f'Pending transfers to cancel: {cancelled}. Files already delivered stay in place.')
+        if messages and not opt.check:
+            config['changes'] = (config['changes'] + [{'time': int(time.time()), 'action': opt.command,
+                                                        'details': messages[:50], 'count': len(messages)}])[-50:]
+            save(POLICY, config, 0o644)
+        return {'changes': messages, 'revision': before if opt.check else revision(config, projects)}
+
+
+def key_file(name):
+    require(NAME.fullmatch(name) and len(name) <= 64, 'Invalid key name')
+    return ROOT / '.ssh' / ('id_ed25519' if name == 'default' else 'backup-' + name)
+
+
+def keys():
+    public = {}
+    for name in ['default', *sorted(p.name[7:-4] for p in (ROOT / '.ssh').glob('backup-*.pub'))]:
+        if not NAME.fullmatch(name) or len(name) > 64:
+            continue
+        path = key_file(name).with_suffix('.pub')
+        if path.is_symlink() or not path.is_file():
+            continue
+        with path.open(errors='replace') as stream:
+            line = stream.readline(1024)
+        match = re.match(r'^(ssh-ed25519 [A-Za-z0-9+/]{68})(?:\s|$)', line)
+        if match:
+            public[name] = match[1]
+    return public
+
+
+def execute(argv, timeout=30, label='SSH'):
+    result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, text=True, errors='replace')
+    if result.returncode:
+        reason = next((hint for text, hint in [('No space left', 'disk full'), ('Permission denied', 'permission denied'),
+                      ('Host key verification failed', 'host key mismatch'), ('REMOTE HOST IDENTIFICATION', 'host key mismatch'),
+                      ('Connection refused', 'connection refused'), ('timed out', 'timeout'), ('not found', 'command missing')]
+                       if text in result.stderr), f'exit {result.returncode}')
+        raise ValueError(f'{label}: {reason}')
+    return result.stdout.strip()
+
+
+def scan(dest):
+    _, host, port, _ = endpoint(dest['uri'])
+    result = execute(['ssh-keyscan', '-T', '10', '-t', 'ed25519', '-p', str(port), host], label='Read host key')
+    for line in result.splitlines():
+        fields = line.split()
+        if len(fields) == 3 and fields[1] == 'ssh-ed25519':
+            digest = hashlib.sha256(base64.b64decode(fields[2], validate=True)).digest()
+            label = host if port == 22 else f'[{host}]:{port}'
+            return f'{label} ssh-ed25519 {fields[2]}', 'SHA256:' + base64.b64encode(digest).decode().rstrip('=')
+    raise ValueError('No ED25519 host key returned')
+
+
+@contextlib.contextmanager
+def connection(dest):
+    user, host, port, base = endpoint(dest['uri'])
+    require(dest.get('host_key'), 'Confirm the SSH host fingerprint first')
+    key = key_file(dest['key'])
+    require(key.is_file() and not key.is_symlink(), f'SSH key {dest["key"]} is missing')
+    with tempfile.NamedTemporaryFile(mode='w') as pins:
+        pins.write(dest['host_key'] + '\n')
+        pins.flush()
+        args = ['ssh', '-F', '/dev/null', '-i', str(key), '-p', str(port), '-o', 'IdentitiesOnly=yes',
+                '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=30',
+                '-o', 'ServerAliveCountMax=3', '-o', 'StrictHostKeyChecking=yes', '-o', 'GlobalKnownHostsFile=/dev/null',
+                '-o', 'UserKnownHostsFile=' + pins.name]
+        yield args, user + '@' + host, base
+
+
+def digest(path):
+    result = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            result.update(chunk)
+    return result.hexdigest()
+
+
+def transfer(dest, relative, source, checksum, probe=False):
+    require(re.fullmatch(r'[A-Za-z0-9_./-]+', relative) and all(part not in ('', '.', '..') for part in relative.split('/')),
+            'Invalid destination path')
+    with connection(dest) as (ssh, host, base):
+        final = base + '/' + relative
+        parent = final.rsplit('/', 1)[0]
+        def remote(script, label):
+            return execute([*ssh, host, 'set -eu; umask 077; ' + script], timeout=7200, label=label)
+
+        if source is not None:
+            remote(f'test -d {base} && test "$(realpath {base})" = {base} || exit 3; '
+                   f'mkdir -p {parent}; test "$(realpath {parent})" = {parent}', 'Prepare remote directory')
+        previous = remote(f'test ! -L {final}; if test -f {final}; then sha256sum {final}; fi', 'Read remote checksum')
+        if previous:
+            require(previous.split()[0] == checksum, 'Remote checksum conflict. Existing file preserved')
+            return
+        require(source is not None, 'Remote archive is missing')
+        temp = f'{parent}/.ops-{hashlib.sha256(relative.encode()).hexdigest()}.part'
+        require(source.is_file() and not source.is_symlink(), 'Queued archive missing')
+        execute(['rsync', '-pt', '--chmod=F600', '--checksum', '--timeout=180', '-e', shlex.join(ssh),
+                 '--', str(source), f'{host}:{temp}'], timeout=8 * 3600, label='rsync')
+        actual = remote(f'test ! -L {temp}; sha256sum {temp}', 'Verify uploaded archive')
+        require(actual and actual.split()[0] == checksum, 'Uploaded SHA-256 mismatch')
+        if probe:
+            remote(f'rm -- {temp}', 'Remove test file')
+        else:
+            remote(f'ln -T -- {temp} {final}; rm -- {temp}', 'Publish verified archive')
+
+
+def state():
+    return load(STATE, {'jobs': {}, 'checks': {}})
+
+
+@contextlib.contextmanager
+def transaction():
+    SPOOL.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(not SPOOL.is_symlink(), 'Invalid queue directory')
+    with lock(SPOOL / '.lock'):
+        data = state()
+        yield data
+        jobs = data['jobs']
+        recent = sorted((i for i in jobs if jobs[i]['state'] not in ACTIVE), key=lambda i: jobs[i]['updated'], reverse=True)
+        delivered = set()
+        for index, key in enumerate(recent):
+            item = jobs[key]
+            group = (item['pair'], item['destination'], item['series'])
+            if item['state'] == 'delivered' and group not in delivered:
+                delivered.add(group)
+            elif index >= 500:
+                del jobs[key]
+        save(STATE, data)
+        active = {item['file'] for item in jobs.values() if item['state'] in ACTIVE}
+        for path in SPOOL.glob('*.archive'):
+            if path.name not in active:
+                path.unlink()
+
+
+def probe(dest, testing):
+    with connection(dest) as (ssh, host, base):
+        result = execute([*ssh, host, f'set -eu; command -v rsync sha256sum realpath ln >/dev/null; '
+                          f'test -d {base}; test -w {base}; test "$(realpath {base})" = {base}; '
+                          f'df -Pk {base} | tail -1'], label='Check SSH, tools and writable directory')
+        free = int(result.split()[-3]) * 1024
+    if testing:
+        with tempfile.NamedTemporaryFile() as temp:
+            temp.write(os.urandom(256))
+            temp.flush()
+            source = Path(temp.name)
+            transfer(dest, 'test-' + identifier(), source, digest(source), probe=True)
+    return {'free_bytes': free, 'tested': testing, 'time': int(time.time()), 'id': dest['id'], 'key': dest['key']}
+
+
+def archive(project, filename):
+    match = ARCHIVE.fullmatch(filename)
+    require(match and (match[1] == 'files') == (match[3] == 'tar'), 'Invalid archive name')
+    env = match[2]
+    require(env in environments(project), 'Unknown environment')
+    folder = directory(project) / '.generated/backups'
+    path = folder / filename
+    require(not folder.is_symlink() and not folder.parent.is_symlink() and not path.is_symlink()
+            and path.is_file() and path.stat().st_size, 'Local archive missing or unsafe')
+    return path, f'{project}:{env}', SERIES[match[1]]
+
+
+def binding(config, pair, name, series):
+    return config['bindings'].get(f'{pair}:{name}:{series}')
+
+
+def eligibility(config, item):
+    project = item['pair'].partition(':')[0]
+    if item.get('generation') != config.get('generations', {}).get(project):
+        return 'Project removed or replaced'
+    dest = config['destinations'].get(item['destination'])
+    if not dest or dest['id'] != item['target']:
+        return 'Destination changed or removed'
+    if item['binding'] and binding(config, item['pair'], item['destination'], item['series']) != item['binding']:
+        return 'Assignment changed or removed'
+    if not config['settings']['enabled'] or dest['paused'] or item['pair'] + ':' + item['destination'] in config['paused']:
+        return 'paused'
+    return ''
+
+
+def enqueue(project, filename, override=None, checking=False):
+    config = policy()
+    if override is None:
+        match = ARCHIVE.fullmatch(filename)
+        if not match or not any(SERIES[match[1]] in kinds for kinds in
+                                config['routes'].get(f'{project}:{match[2]}', {}).values()):
+            return {'archive': filename, 'destinations': []}
+    source, pair, series = archive(project, filename)
+    routes = config['routes'].get(pair, {})
+    targets = [name for name, kinds in routes.items() if series in kinds] if override is None else list(override)
+    if override is not None:
+        require(all(config['destinations'].get(name, {}).get('id') == identity for name, identity in override.items()),
+                'Destination changed. Select it again.')
+    if not targets or checking:
+        return {'archive': filename, 'destinations': targets}
+    size = source.stat().st_size
+    with transaction() as data:
+        jobs = data['jobs']
+        existing = {j['destination'] for j in jobs.values() if j['pair'] == pair and j['archive'] == filename
+                    and j['state'] in ACTIVE and eligibility(config, j) in ('', 'paused')}
+        targets = sorted(set(targets) - existing)
+        if not targets:
+            return {'already_queued': True}
+        settings = config['settings']
+        total = sum({j['file']: j['bytes'] for j in jobs.values() if j['state'] in ACTIVE}.values())
+        error = ''
+        filename_link = identifier() + '.archive'
+        if total + size > settings['limit_gib'] * 1024**3:
+            error = 'Queue size limit reached'
+        elif shutil.disk_usage(SPOOL).free < settings['reserve_gib'] * 1024**3:
+            error = 'Queue disk reserve reached'
+        else:
+            try:
+                os.link(source, SPOOL / filename_link, follow_symlinks=False)
+            except OSError as exc:
+                error = f'Cannot retain archive in queue: {exc.strerror}'
+        now = int(time.time())
+        for name in targets:
+            job = identifier()
+            jobs[job] = {'id': job, 'pair': pair, 'destination': name, 'target': config['destinations'][name]['id'],
+                         'generation': config.get('generations', {}).get(project),
+                         'binding': binding(config, pair, name, series) if override is None else None,
+                         'archive': filename, 'series': series, 'file': filename_link, 'bytes': size,
+                         'state': 'rejected' if error else 'queued', 'error': error, 'created': now,
+                         'updated': now, 'attempts': 0, 'next': now}
+    require(not error, error)
+    wake()
+    return {'archive': filename, 'queued': targets}
+
+
+def wake():
+    os.close(os.open(SPOOL / 'wake', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+
+
+def relative(item):
+    return '/'.join([*item['pair'].split(':'), item['series'], item['archive']])
+
+
+def deliver(job):
+    with transaction() as data:
+        item = data['jobs'].get(job)
+        if not item or item['state'] not in ACTIVE:
+            return
+        config = policy()
+        reason = eligibility(config, item)
+        if reason == 'paused' or not reason and item['next'] > time.time():
+            return
+        if reason:
+            item.update(state='cancelled', error=reason, updated=int(time.time()))
+            return
+        item.update(state='sending', updated=int(time.time()), attempts=item['attempts'] + 1)
+    try:
+        project, env = item['pair'].split(':')
+        require(env in environments(project), 'Project environment no longer exists')
+        require(re.fullmatch('[a-f0-9]{24}\\.archive', item['file']), 'Invalid queue file')
+        source = SPOOL / item['file']
+        require(not source.is_symlink() and source.is_file() and source.stat().st_size == item['bytes'], 'Archive changed')
+        checksum = digest(source)
+        require(item.get('checksum', checksum) == checksum, 'Queued file checksum changed')
+        item['checksum'] = checksum
+        config = policy()
+        reason = eligibility(config, item)
+        require(not reason, reason)
+        transfer(config['destinations'][item['destination']], relative(item), source, checksum)
+        item.update(state='delivered', checksum=checksum, error='', next=0)
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+        item.update(state='failed', error=str(error)[:250], next=int(time.time()) + config['settings']['retry'])
+        print(f'{job}: {item["error"]}', file=sys.stderr)
+    with transaction() as data:
+        item['updated'] = int(time.time())
+        data['jobs'][job] = item
+
+
+def drain():
+    if not STATE.exists():
+        return {}
+    try:
+        guard = open(SPOOL / '.worker', 'a')
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        guard.close()
+        return {'running': True}
+    with guard:
+        tasks = {}
+        config = policy()
+        for job, item in state()['jobs'].items():
+            if item['state'] not in ACTIVE:
+                continue
+            reason = eligibility(config, item)
+            if reason != 'paused' and (item['next'] <= time.time() or reason):
+                tasks.setdefault(item['destination'], []).append((item['created'], job))
+        def send_batch(items):
+            for _, job in sorted(items):
+                deliver(job)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(send_batch, tasks.values()))
+    return {'destinations': len(tasks)}
+
+
+def parser():
+    cli = argparse.ArgumentParser(description=__doc__, epilog='Add --check to preview a change without writing or connecting.')
+    commands = cli.add_subparsers(dest='command', required=True)
+    for name in ('status', 'queue', 'history'):
+        commands.add_parser(name)
+    settings = commands.add_parser('settings')
+    settings.add_argument('action', choices=('set', 'show'))
+    settings.add_argument('--enabled', choices=('yes', 'no'))
+    for key in ('retry', 'limit-gib', 'reserve-gib'):
+        settings.add_argument('--' + key, type=int)
+    destination = commands.add_parser('destination').add_subparsers(dest='action', required=True)
+    destination.add_parser('list')
+    for action in ('add', 'edit', 'trust', 'fingerprint', 'check', 'test', 'pause', 'resume', 'remove'):
+        cmd = destination.add_parser(action)
+        cmd.add_argument('dest')
+        if action in ('add', 'edit'):
+            cmd.add_argument('uri')
+            cmd.add_argument('--key')
+        if action == 'trust':
+            cmd.add_argument('fingerprint')
+    key = commands.add_parser('key').add_subparsers(dest='action', required=True)
+    key.add_parser('list')
+    for action in ('create', 'public', 'use'):
+        cmd = key.add_parser(action)
+        if action == 'use':
+            cmd.add_argument('dest')
+        cmd.add_argument('key')
+    for name in ('defaults', 'bulk', 'route'):
+        actions = commands.add_parser(name).add_subparsers(dest='action', required=True)
+        actions.add_parser('list')
+        for action in ('set', 'add', 'remove', *(('pause', 'resume') if name == 'route' else ())):
+            cmd = actions.add_parser(action)
+            if name == 'route':
+                cmd.add_argument('project')
+            cmd.add_argument('scope', choices=('prod', 'stage', 'others') if name == 'defaults' else None,
+                             help='Environment name, or all / others for bulk')
+            cmd.add_argument('dest')
+            if name == 'bulk':
+                cmd.add_argument('--projects', help='Comma-separated project names')
+                cmd.add_argument('--pairs', help='Comma-separated project:environment pairs')
+            if action in ('set', 'add'):
+                cmd.add_argument('--series', required=True, help='Comma-separated db-short,db-full,files')
+    for action in ('register', 'forget', 'archives', 'create', 'send'):
+        cmd = commands.add_parser(action)
+        cmd.add_argument('project')
+        if action == 'register':
+            cmd.add_argument('--new', action='store_true')
+        elif action == 'create':
+            cmd.add_argument('environment')
+            cmd.add_argument('series', choices=list(SERIES.values()))
+            cmd.add_argument('--destinations', help='Comma-separated names or local for this backup only')
+        elif action == 'send':
+            cmd.add_argument('archive')
+            cmd.add_argument('dest')
+    for action in ('retry', 'cancel', 'verify'):
+        commands.add_parser(action).add_argument('job')
+    return cli
+
+
+def manage(opt):
+    cmd, action = opt.command, getattr(opt, 'action', '')
+    if cmd in ('register', 'forget') or cmd in ('route', 'defaults', 'bulk', 'settings') and action not in ('list', 'show') \
+            or cmd == 'destination' and action in ('add', 'edit', 'pause', 'resume', 'trust', 'remove') or action == 'use':
+        return configure(opt)
+    config = policy()
+    if opt.expect:
+        require(opt.expect == revision(config, child('inventory')), 'Settings or projects changed. Preview again.')
+    targets = config['destinations']
+    if cmd == 'create':
+        require(NAME.fullmatch(opt.project) and ENV.fullmatch(opt.environment), 'Invalid project or environment')
+        argv = [str(Path(os.path.realpath(__file__)).with_name('backup-projects')), opt.project, opt.environment]
+        if opt.series != 'db-short':
+            argv.append('--files' if opt.series == 'files' else '--full')
+        if opt.check:
+            argv.append('--check')
+        if opt.destinations:
+            require(opt.destinations == 'local' or all(n in targets for n in opt.destinations.split(',')), 'Unknown destination')
+            names = [] if opt.destinations == 'local' else opt.destinations.split(',')
+            os.environ['SETUP_SERVER_BACKUP_ONCE'] = json.dumps({n: targets[n]['id'] for n in names})
+        else:
+            os.environ.pop('SETUP_SERVER_BACKUP_ONCE', None)
+            saved = config['routes'].get(f'{opt.project}:{opt.environment}', {})
+            names = [name for name, series in saved.items() if opt.series in series]
+        print('Destinations: local' + ''.join(f', {name}' for name in names), flush=True)
+        return subprocess.call(argv)
+    worker()
+    if cmd == 'status':
+        projects = inventory()
+        return {**config, **state(), 'projects': projects, 'revision': revision(config, projects), 'keys': keys()}
+    if cmd == 'settings':
+        return config['settings']
+    if cmd in ('route', 'bulk', 'defaults'):
+        return config['defaults' if cmd == 'defaults' else 'routes']
+    if cmd == 'destination':
+        if action == 'list':
+            return targets
+        require(opt.dest in targets, 'Unknown destination')
+        dest = targets[opt.dest]
+        if opt.check:
+            return {'action': action, 'uri': dest['uri']}
+        if action == 'fingerprint':
+            return {'fingerprint': scan(dest)[1]}
+        result = probe(dest, action == 'test')
+        with transaction() as data:
+            data['checks'][opt.dest] = result
+        return result
+    if cmd == 'key':
+        if action == 'list':
+            return keys()
+        path = key_file(opt.key)
+        if action == 'create':
+            require(opt.key != 'default' and not path.exists() and not path.with_suffix('.pub').exists(), 'Choose a new key name')
+            if opt.check:
+                return {'create': opt.key}
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            execute(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'backup-' + opt.key, '-f', str(path)],
+                    label='Create SSH key')
+        require(opt.key in keys(), 'Public key not found')
+        return {'public': keys()[opt.key]}
+    if cmd == 'archives':
+        folder = directory(opt.project) / '.generated/backups'
+        names = []
+        for path in sorted(folder.glob('*'), reverse=True):
+            with contextlib.suppress(ValueError):
+                archive(opt.project, path.name)
+                names.append(path.name)
+        return {'archives': names}
+    if cmd == 'send':
+        require(opt.dest in targets, 'Unknown destination')
+        return enqueue(opt.project, opt.archive, {opt.dest: targets[opt.dest]['id']}, opt.check)
+    if cmd in ('queue', 'history'):
+        return [item for item in state()['jobs'].values() if (item['state'] in ACTIVE) == (cmd == 'queue')]
+    item = state()['jobs'].get(opt.job)
+    require(item, 'Unknown transfer')
+    if cmd == 'verify':
+        require(item['state'] == 'delivered' and targets.get(item['destination'], {}).get('id') == item['target'],
+                'Choose a delivered file on the original destination')
+        if not opt.check:
+            transfer(targets[item['destination']], relative(item), None, item['checksum'])
+        return {'archive': item['archive'], 'checksum': item['checksum'], 'verified': not opt.check}
+    require(item['state'] in ('queued', 'failed'), 'Choose a queued or failed delivery')
+    if cmd == 'retry':
+        require(not eligibility(config, item), 'Assignment paused, removed or changed')
+    if not opt.check:
+        with transaction() as data:
+            require(data['jobs'].get(opt.job) == item, 'Transfer changed, refresh first')
+            data['jobs'][opt.job].update(state='queued' if cmd == 'retry' else 'cancelled',
+                                         next=0, updated=int(time.time()), error='')
+        wake()
+    return {cmd: item['archive'], 'destination': item['destination']}
+
+
+def main(args):
+    if args and args[0] in ('inventory', 'enqueue', 'drain', 'scan'):
+        worker()
+        if args == ['inventory']:
+            return inventory()
+        if args == ['drain']:
+            return drain()
+        if args[0] == 'scan':
+            return scan(policy()['destinations'][args[1]])
+        if args[0] == 'enqueue' and len(args) == 3:
+            once = os.environ.get('SETUP_SERVER_BACKUP_ONCE')
+            override = json.loads(once) if once else None
+            require(override is None or isinstance(override, dict), 'Invalid destination override')
+            return enqueue(*args[1:], override=override)
+        raise ValueError('Invalid internal command')
+    if args[:1] == ['--manage']:
+        args = args[1:]
+        require(args and args[0] in PUBLIC, 'Unknown backup action')
+    opts = [arg for arg in args if arg.startswith('--expect=')]
+    require(len(opts) <= 1, 'Multiple revisions')
+    opt = parser().parse_args([arg for arg in args if arg != '--check' and arg not in opts])
+    opt.check = '--check' in args
+    opt.expect = opts[0][9:] if opts else ''
+    return manage(opt)
+
+
+if __name__ == '__main__':
+    try:
+        answer = main(sys.argv[1:])
+        if isinstance(answer, int):
+            sys.exit(answer)
+        print(json.dumps(answer, sort_keys=True, indent=2))
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(f'backup-remote: {error}', file=sys.stderr)
+        sys.exit(65)

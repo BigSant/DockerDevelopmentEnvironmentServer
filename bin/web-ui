@@ -353,7 +353,7 @@ NEW_SECTIONS_VIEW_FROM = {'projects': 'overview'}
 # start, stop and restart (unit runner, github-runner@SCOPE) also count for "Runners" (unit_sections).
 ACTION_SECTIONS = {'pipeline': ('overview',), 'unit': ('overview',), 'remove-project': ('projects', 'overview'),
                    'backup-local': ('overview', 'projects', 'files', 'actions'), 'add-project': ('projects',),
-                   'project-target': ('projects',), 'project-branch': ('projects',), 'backup-policy': ('projects',),
+                   'project-target': ('projects',), 'project-branch': ('projects',), 'backup-policy': ('projects',), 'backup-remote': ('projects',),
                    'install-runner': ('runners',), 'remove-runner': ('runners',), 'install-backups': ('actions',),
                    'install-metrics': ('actions',),
                    'prepare-host': ('actions',), 'install-ssh': ('actions',), 'move-bitbucket-ssh': ('actions',),
@@ -366,7 +366,7 @@ ACTION_SECTIONS = {'pipeline': ('overview',), 'unit': ('overview',), 'remove-pro
                    'testenv-destroy': ('testenv',), 'testenv-settings': ('testenv',),
                    'testenv-fetch': ('testenv', 'projects'), 'testenv-media': ('testenv',), 'testenv-snapshot': ('testenv',)}
 # Actions that change this host's settings: an administrator's only (the group administrators), whatever the sections.
-ADMIN_ACTIONS = ('testenv-settings',)
+ADMIN_ACTIONS = ('testenv-settings', 'backup-remote')
 ADMINISTRATORS = 'administrators'
 # Test environments are the administrators' only (README: Test environments): a new install's other groups see none.
 VIEW_ALL = {key: 'view' for key, _, _ in SECTIONS if key not in ('users', 'testenv')}
@@ -1090,6 +1090,92 @@ def plan_backup_local(form, status):
     what = ' '.join(part for part in (name or 'all projects', environment) if part)
     title = f'{"DB full backup" if full else "Files backup" if files else "DB short backup"} now: {what}'
     return Plan('backup-local', title, *command('backup-projects', arguments), timeout=12 * 3600)
+
+
+REMOTE_PAGE = '/projects/backups/remotes'
+REMOTE_API = '/backup-remotes'
+
+
+def remote_plan(args):
+    if not isinstance(args, list) or not args or len(args) > 40 or any(
+            not isinstance(arg, str) or not re.fullmatch(r'[A-Za-z0-9_.,:/@+=-]{1,30000}', arg)
+            or arg == '--check' for arg in args):
+        raise Invalid('Give a backup action and its arguments. Use SSH addresses without passwords.')
+    if any('://' in arg and not re.fullmatch(r'ssh://[a-z_][a-z0-9_.-]*@[a-zA-Z0-9.-]+(?::\d+)?/[a-zA-Z0-9_./-]+', arg)
+           for arg in args):
+        raise Invalid('Use ssh://user@host[:port]/absolute/directory without a password.')
+    base = ['sudo', '-n', str(LIBRARY / 'bin/backup-remote'), '--manage', *args]
+    title = 'Remote backups · ' + ' '.join(args[:2])
+    plan = Plan('backup-remote', title, base + ['--check'], base, timeout=12 * 3600)
+    if 'remove' in args or 'trust' in args or args[0] in ('bulk', 'cancel', 'send'):
+        plan.danger = 'Check the destination and affected environments. Removing an assignment cancels pending deliveries.'
+    plan.back = (REMOTE_PAGE, 'projects')
+    return plan
+
+
+def remote_read(*args):
+    code, output = check(remote_plan(list(args)))
+    if code:
+        raise Invalid(output.strip()[:500] or 'Could not read the backup settings.')
+    try:
+        return json.loads(output)
+    except ValueError:
+        raise Invalid('Could not read backup settings. Check the installed backup-remote command.') from None
+
+
+def plan_backup_remote(form, status):
+    op = value(form, 'operation', required=True)
+    dest = value(form, 'destination', NAME, 'Destination')
+    scope = value(form, 'scope')
+    key = value(form, 'key', NAME, 'SSH key')
+    if op in ('add', 'edit'):
+        args = ['destination', op, dest, value(form, 'uri', required=True, limit=300), '--key', key or 'default']
+    elif op in ('remove', 'pause', 'resume', 'fingerprint', 'check', 'test', 'trust'):
+        args = ['destination', op, dest]
+        if op == 'trust':
+            args.append(value(form, 'fingerprint', required=True))
+    elif op == 'key':
+        args = ['key', 'create', key]
+    elif op == 'settings':
+        args = ['settings', 'set', '--enabled', value(form, 'enabled', required=True)]
+        for field in ('retry', 'limit-gib', 'reserve-gib'):
+            args += ['--' + field, value(form, field, required=True)]
+    elif op in ('defaults', 'bulk', 'route', 'route-pause', 'route-resume'):
+        mode = value(form, 'mode') or 'set'
+        kinds = [s for s in BACKUP_POLICY if flag(form, s)]
+        if op.startswith('route-'):
+            mode = op[6:]
+        if mode in ('set', 'add') and not kinds:
+            raise Invalid('Select backup series or choose Remove to detach this destination.')
+        if op == 'bulk' and scope == 'selected':
+            pairs = [k[5:] for k in form if k.startswith('pair:') and flag(form, k)]
+            if not pairs:
+                raise Invalid('Select at least one project environment.')
+            args = ['bulk', mode, 'all', dest, '--pairs', ','.join(pairs)]
+        elif op.startswith('route'):
+            args = ['route', mode, value(form, 'project', NAME, required=True), scope, dest]
+        else:
+            args = [op, mode, scope, dest]
+        if mode in ('set', 'add'):
+            args += ['--series', ','.join(kinds)]
+    elif op in ('retry', 'cancel', 'verify'):
+        args = [op, value(form, 'job', required=True)]
+    elif op == 'send':
+        args = ['send', value(form, 'project', NAME, required=True), value(form, 'archive', required=True), dest]
+    elif op == 'create':
+        args = ['create', value(form, 'project', NAME, required=True), scope, value(form, 'series', required=True)]
+        once = value(form, 'once')
+        if once == 'selected':
+            selection = [k[5:] for k in form if k.startswith('once:') and flag(form, k)]
+            if not selection:
+                raise Invalid('Select a destination for this backup.')
+            args += ['--destinations', ','.join(selection)]
+        elif once == 'local':
+            args += ['--destinations', 'local']
+    else:
+        raise Invalid('Unknown remote backup action.')
+    expected = value(form, 'revision', re.compile('[a-f0-9]{64}'), required=True)
+    return remote_plan(args + ['--expect=' + expected])
 
 
 def plan_backup_policy(form, status):
@@ -1822,7 +1908,7 @@ def plan_testenv_settings(form, status):
                        '/testenv/settings', danger)
 
 
-ACTIONS = {'add-project': plan_add_project, 'remove-project': plan_remove_project, 'project-target': plan_project_target,
+ACTIONS = {'backup-remote': plan_backup_remote, 'add-project': plan_add_project, 'remove-project': plan_remove_project, 'project-target': plan_project_target,
            'project-branch': plan_project_branch,
            'install-runner': plan_install_runner, 'remove-runner': plan_remove_runner, 'install-backups': plan_install_backups,
            'install-metrics': plan_install_metrics, 'add-backup-key': plan_add_backup_key, 'key-bulk': plan_key_bulk,
@@ -3140,6 +3226,9 @@ letter-spacing:.08em;text-transform:uppercase;color:var(--dim)}
 .matrix td:first-child{width:auto}
 .envs{grid-template-columns:minmax(0,1fr)}.env{flex-wrap:wrap}
 .tabs{overflow-x:auto;flex-wrap:nowrap}
+.tabs.remote-tabs{flex-wrap:wrap;border:0}
+.remote-tabs a,.remote-tabs a.on{padding:8px 10px;border:1px solid var(--rule);border-radius:4px;margin:0}
+.remote-tabs a.on{border-color:var(--amber)}
 .toolbar>a.btn{margin-left:0}
 .runs li{grid-template-columns:18px minmax(0,1fr);gap:2px 10px}.runs li>:nth-child(n+3){grid-column:2}.runs li .hide{display:none}}
 @media (max-width:600px){.ramp,.ramp.backups,.keyhead{grid-template-columns:1fr}.ramp li+li{border-left:none}
@@ -3455,6 +3544,27 @@ def database_missing(state):
 def has_files(state):
     """Whether an environment has files to back up (BACKUP_FILE_PATHS) or files backups kept."""
     return bool(state.get('file_paths') or (state.get('files_backups') or {}).get('count'))
+
+
+def remote_summary(state):
+    result = []
+    policy = environment_policy(state)
+    for name, info in state.get('remote_backups', {}).items():
+        label = e(name)
+        if info['paused']:
+            label += ' ' + badge('paused', 'warn')
+        if info['failed']:
+            label += ' ' + badge(f'{info["failed"]} failed', 'bad')
+        elif info['pending']:
+            label += ' ' + badge(f'{info["pending"]} pending', 'warn')
+        for series in info['series']:
+            last = info['delivered'].get(series)
+            when = ago(last) if last else 'waiting'
+            if policy.get(series) == 'off':
+                when = (when + ' · ' if last else '') + 'manual only'
+            label += f'<br>{e(series)} · {e(when)}'
+        result.append(label)
+    return '<br>'.join(result) or 'Local only'
 
 
 def backup_watch(state):
@@ -4182,6 +4292,219 @@ class Page:
                              'problems': problems, 'registered': registered, 'kind': kind})
         return rows
 
+    def remote_backups(self, query, units):
+        def param(key, fallback=''):
+            return query.get(key, [fallback])[0]
+
+        try:
+            data = remote_read('status')
+        except Invalid as error:
+            return self.layout('Remote backups', f'<div class="callout bad"><p>{e(error)}</p>'
+                               '<p>Run sudo bin/install-backups and sudo bin/install-ui after upgrading.</p></div>',
+                               section='projects')
+        destinations, projects, jobs = data['destinations'], data['projects'], data['jobs']
+        selected = param('destination', next(iter(destinations), ''))
+        current = destinations.get(selected)
+        tab = param('tab', 'destinations')
+        pair = param('pair')
+        pairs = [f'{name}:{env}' for name, envs in projects.items() for env in envs]
+        settings = data['settings']
+        text = self.text_field
+
+        def link(label, **params):
+            return f'<a href="{REMOTE_PAGE}?{e(urlencode(params))}">{e(label)}</a>'
+
+        def select(key, label, options, chosen=''):
+            markup = ''.join(f'<option value="{e(val)}"{" selected" if val == chosen else ""}>{e(words)}</option>'
+                             for val, words in options)
+            return f'<label><span>{e(label)}</span><select name="{e(key)}">{markup}</select></label>'
+
+        def tick(key, label, checked=False):
+            return (f'<label class="check"><input type="checkbox" name="{e(key)}" value="yes"'
+                    f'{" checked" if checked else ""}> {e(label)}</label>')
+
+        def kinds(values):
+            return '<div class="toolbar">' + ''.join(tick(k, BACKUP_SERIES[k], k in values) for k in BACKUP_POLICY) + '</div>'
+
+        def form(op, title, fields, note='', **values):
+            common = {'operation': op, 'revision': data['revision'], **values}
+            return ('<form class="action" method="post" action="/preview">' +
+                    self.hidden('backup-remote', common.items()) + f'<h3>{e(title)}</h3>{fields}'
+                    f'<div class="form-foot"><p class="note">{e(note)}</p><button>Preview</button></div></form>')
+
+        def button(op, title, **values):
+            return self.button('backup-remote', {'operation': op, 'revision': data['revision'], **values}, title,
+                               'stop' if op in ('cancel', 'remove') else '')
+
+        pending = sum(job['state'] in ('queued', 'sending') for job in jobs.values())
+        failed = sum(job['state'] == 'failed' for job in jobs.values())
+        rejected = sum(job['state'] == 'rejected' for job in jobs.values())
+        body = ('<p><a href="/projects/backups">← Backups</a> · Local archives follow their existing schedule and rotation.</p>'
+                '<div class="stats">' + ''.join(f'<div class="stat"><b>{e(n)}</b>{e(label)}</div>'
+                for n, label in ((len(destinations), 'destinations'), (len(data['routes']), 'environments'),
+                                 (pending, 'in progress'), (failed, 'failed'))) + '</div>')
+        if not settings['enabled']:
+            body += '<div class="callout warn">Delivery paused. New assignments still queue archives.</div>'
+        if units and any(unit_kind(units, 'setup-server-backup-remote.' + suffix) != 'ok' for suffix in ('timer', 'path')):
+            body += ('<p class="callout warn">Automatic delivery needs both the retry timer and the file watcher. '
+                     '<a href="/actions#form-install-backups">Install backup timers</a></p>')
+        if failed:
+            body += '<p class="callout bad">' + link('Review failed transfers', tab='transfers') + '</p>'
+        if rejected:
+            body += '<p class="callout warn">' + link(f'Queue history · {rejected} rejected', tab='transfers') + '</p>'
+        tabs = [('destinations', 'Destinations'), ('routes', 'Environments'), ('defaults', 'New project defaults'),
+                ('transfers', 'Transfers'), ('settings', 'Settings')]
+        body += '<nav class="tabs remote-tabs" aria-label="Remote backups">' + ''.join(
+            f'<a href="{REMOTE_PAGE}?tab={key}&amp;destination={e(selected)}"'
+            f'{" class=on aria-current=page" if key == tab else ""}>{title}</a>' for key, title in tabs) + '</nav>'
+
+        def address_fields(info):
+            keys = list(dict.fromkeys(['default', *data['keys'], info.get('key', 'default')]))
+            return (text('uri', 'SSH directory', 'ssh://user@host.example:22/srv/backups', info.get('uri', '')) +
+                    select('key', 'SSH key', [(k, k) for k in keys], info.get('key', 'default')))
+
+        if tab == 'destinations':
+            if destinations:
+                rows = ''
+                for name, dest in destinations.items():
+                    last = data['checks'].get(name, {})
+                    checked = last.get('id') == dest['id'] and last.get('key') == dest['key']
+                    state = badge('paused', 'warn') if dest['paused'] else badge('verify host', 'warn') if not dest.get(
+                        'fingerprint') else badge('tested' if last.get('tested') else 'checked', 'ok') if checked else badge('untested', 'muted')
+                    free = size(last['free_bytes']) + ' · ' + ago(last['time']) if checked else 'Unknown'
+                    rows += ('<tr><td data-label="Destination">' + link(name, destination=name) + '</td>'
+                             f'<td data-label="SSH directory">{e(dest["uri"])}</td><td data-label="Status">{state}</td>'
+                             f'<td data-label="Free space">{e(free)}</td><td data-label="Environments">' +
+                             link(str(sum(name in r for r in data['routes'].values())) + ' assigned', tab='routes', destination=name) +
+                             '</td></tr>')
+                body += ('<div class="scroll"><table class="board"><thead><tr>' + ''.join(
+                    f'<th scope="col">{label}</th>' for label in ('Destination', 'SSH directory', 'Status', 'Free space', 'Environments')) +
+                    '</tr></thead><tbody>' + rows + '</tbody></table></div>')
+            else:
+                body += '<p>No destinations yet. Start with a writable directory on a server with SSH, rsync and sha256sum.</p>'
+            if current:
+                body += (f'<h2>{e(selected)}</h2><p>{e(current["uri"])} · {e(current.get("fingerprint", "Host key not confirmed"))}</p>'
+                         '<div class="toolbar">' + button('fingerprint', 'Read fingerprint', destination=selected) +
+                         button('check', 'Check connection', destination=selected) + button('test', 'Test transfer', destination=selected) +
+                         (button('resume', 'Resume', destination=selected) if current['paused'] else
+                          button('pause', 'Pause', destination=selected)) + button('remove', 'Remove', destination=selected) + '</div>'
+                         '<div class="deck">' +
+                         form('trust', 'Confirm host key', text('fingerprint', 'ED25519 fingerprint', 'SHA256:…'),
+                              'Compare the fingerprint with the server administrator before trusting it.', destination=selected) +
+                         form('edit', 'Edit destination', address_fields(current),
+                              'Detach assignments and defaults before changing the SSH directory.', destination=selected) + '</div>')
+            body += ('<h2>Register a destination</h2><div class="deck">' +
+                     form('add', 'Add destination', text('destination', 'Name', 'vault') + address_fields({}),
+                          'Use a separate name for each remote directory.') +
+                     form('key', 'Create SSH key', text('key', 'Key name', 'archive'),
+                          'Only the public key is shown. Authorize it on the receiving account.') + '</div>')
+            if data['keys']:
+                body += '<h2>Public keys</h2>' + ''.join(f'<details><summary>{e(name)}</summary>{term(public)}</details>'
+                                                       for name, public in data['keys'].items())
+        elif tab in ('routes', 'defaults'):
+            body += '<div class="toolbar">Destination ' + ' · '.join(
+                f'<strong>{e(name)}</strong>' if name == selected else link(name, tab=tab, destination=name, pair=pair)
+                for name in destinations) + '</div>'
+            if not current:
+                body += '<p>' + link('Add a destination first', tab='destinations') + '</p>'
+            else:
+                scopes = [('prod', 'Production'), ('stage', 'Stage'), ('others', 'Additional environments')]
+                modes = [('set', 'Set exactly these series'), ('add', 'Add series'), ('remove', 'Remove assignment')]
+                if tab == 'defaults':
+                    body += ('<h2>New projects</h2><p>Applied once when adding a project. Existing projects keep their assignments. '
+                             'Additional environments include names such as demo. Local and test are excluded.</p><div class="deck">')
+                    for scope, label in scopes:
+                        chosen = data['defaults'].get(scope, {}).get(selected, [])
+                        body += form('defaults', label + ' · ' + selected, kinds(chosen) + select('mode', 'Change', modes),
+                                     'Current default: ' + (', '.join(chosen) or 'local only for this destination'),
+                                     destination=selected, scope=scope)
+                    body += '</div>'
+                else:
+                    body += '<h2>Existing environments</h2><p>Change one destination at a time. Other destinations keep their assignments.</p>'
+                    if not pairs:
+                        body += '<p>No project environments yet. ' + link('Set new project defaults', tab='defaults',
+                                                                             destination=selected) + '</p>'
+                    else:
+                        fields = select('scope', 'Apply to', [('selected', 'Checked rows only'), *scopes, ('all', 'All environments')]) + \
+                            select('mode', 'Change', modes) + kinds([])
+                        rows = ''
+                        for item in pairs:
+                            saved = data['routes'].get(item, {}).get(selected, [])
+                            status = 'paused' if item + ':' + selected in data['paused'] else ', '.join(saved) or 'Off'
+                            rows += ('<tr><td data-label="Environment">' + tick('pair:' + item, item, item == pair) + '</td>'
+                                     f'<td data-label="Current series">{e(status)}</td><td data-label="Edit">' +
+                                     link('Edit ' + item, tab='routes', destination=selected, pair=item) + '</td></tr>')
+                        fields += ('<div class="scroll"><table class="list"><thead><tr><th scope="col">Environment</th>'
+                                   '<th scope="col">Current series</th><th scope="col">Edit</th></tr></thead><tbody>' +
+                                   rows + '</tbody></table></div>')
+                        if pair in pairs:
+                            project, scope = pair.split(':')
+                            chosen = data['routes'].get(pair, {}).get(selected, [])
+                            values = dict(project=project, scope=scope, destination=selected)
+                            body += '<div class="deck">' + form('route', pair + ' · ' + selected, kinds(chosen) +
+                                select('mode', 'Change', modes), 'Saved choices apply to scheduled and manual backups.', **values)
+                            once = (select('series', 'Backup', list(BACKUP_SERIES.items())[:3]) +
+                                    select('once', 'Send to', [('saved', 'Saved assignments'), ('local', 'Local only'),
+                                                               ('selected', 'Only checked destinations')]) +
+                                    ''.join(tick('once:' + name, name) for name in destinations))
+                            body += form('create', 'Backup now · ' + pair, once, 'An override applies only to this backup.',
+                                         project=project, scope=scope) + '</div>'
+                            if chosen:
+                                paused = pair + ':' + selected in data['paused']
+                                body += '<div class="toolbar">' + button('route-resume' if paused else 'route-pause',
+                                    'Resume assignment' if paused else 'Pause assignment', **values) + '</div>'
+                            try:
+                                archives = [a for a in remote_read('archives', project)['archives'] if a.split('-')[1] == scope]
+                                if archives:
+                                    body += form('send', 'Send existing archive · ' + selected,
+                                                 select('archive', 'Local archive', [(a, a) for a in archives]),
+                                                 'This sends the selected archive once.', project=project, destination=selected)
+                            except Invalid as error:
+                                body += f'<p class="callout bad">{e(error)}</p>'
+                        body += form('bulk', 'Bulk change · ' + selected, fields,
+                                     'Production, Stage, Additional and All apply across every project. Choose Checked rows only for a subset.',
+                                     destination=selected)
+        elif tab == 'transfers':
+            ordered = sorted(jobs.values(), key=lambda job: (job['state'] != 'failed', -job['updated']))
+            waiting = [job['created'] for job in ordered if job['state'] in ('queued', 'failed', 'sending')]
+            if waiting:
+                body += f'<p>Oldest pending transfer queued {e(ago(min(waiting)))}.</p>'
+            if not ordered:
+                body += '<p>No transfers yet. ' + link('Choose environments', tab='routes', destination=selected) + '</p>'
+            for job in ordered:
+                state, job_id = job['state'], job['id']
+                label = badge(state, 'bad' if state in ('failed', 'rejected') else 'ok' if state == 'delivered' else 'muted')
+                body += (f'<details{" open" if state == "failed" else ""}><summary>{label} {e(job["pair"])} · '
+                         f'{e(job["destination"])} · {e(job["series"])} · {e(ago(job["updated"]))}</summary>'
+                         f'<p>{e(job["archive"])} · {e(size(job["bytes"]))} · {e(job["attempts"])} attempts</p>')
+                if job.get('error'):
+                    body += f'<p>{e(job["error"])}</p>'
+                if state == 'rejected':
+                    body += '<p>After fixing the queue, ' + link('send the local archive if available', tab='routes',
+                            pair=job['pair'], destination=job['destination']) + '.</p>'
+                if state in ('queued', 'failed'):
+                    retry = f'Next attempt after {local_time(job["next"])}' if job['next'] > time.time() else 'Ready for delivery'
+                    if not settings['enabled'] or destinations.get(job['destination'], {}).get('paused') or \
+                            job['pair'] + ':' + job['destination'] in data['paused']:
+                        retry = 'Delivery paused'
+                    body += (f'<p>{e(retry)}</p><div class="toolbar">' +
+                             button('retry', 'Retry', job=job_id) + button('cancel', 'Cancel delivery', job=job_id) + '</div>')
+                if state == 'delivered':
+                    body += button('verify', 'Verify copy', job=job_id)
+                body += '</details>'
+            body += '<p>' + link('Refresh transfers', tab='transfers') + '</p>'
+        else:
+            body += form('settings', 'Delivery queue',
+                         select('enabled', 'Delivery', [('yes', 'Enabled'), ('no', 'Paused')], 'yes' if settings['enabled'] else 'no') +
+                         text('retry', 'Retry interval (seconds)', current=settings['retry']) +
+                         text('limit-gib', 'Queue limit (GiB)', current=settings['limit_gib']) +
+                         text('reserve-gib', 'Keep free (GiB)', current=settings['reserve_gib']),
+                         'Pausing keeps queued files. Queue limits protect space for local backups.')
+            body += '<h2>Recent changes</h2>' + (''.join(f'<details><summary>{e(local_time(change["time"]))} · '
+                f'{e(change["action"])} · {e(change["count"])}</summary>' + term('\n'.join(change['details'])) +
+                '</details>' for change in reversed(data['changes'])) or '<p>No settings changed yet.</p>')
+        return self.layout('Remote backups', body, section='projects')
+
     def backups_page(self, data, error, query=None):
         """Every project environment's backup policy and its newest DB short, DB full and files backup: those late or missing
         first, filtered like Projects; each row leads to the environment's policy form on its project page."""
@@ -4212,6 +4535,7 @@ class Page:
                       ('DB full', self.newest_cell(state, 'full_backups', policy['db-full'], 'db-full' in late)),
                       ('Files', self.newest_cell(state, 'files_backups', policy['files'], 'files' in late) if files else
                        '<span class="muted" title="no BACKUP_FILE_PATHS">—</span>'))
+            values += (('Remote backups', remote_summary(state)),)
             cells = (f'<td class="project" data-label="Project"><a href="{link}">{e(entry["name"])}</a>{note}</td>' +
                      ''.join(f'<td data-label="{label}"><span>{text}</span></td>' for label, text in values))
             rows.append((entry, environment, policy, kind, f'<tr class="is-{kind}">{cells}</tr>'))
@@ -4242,7 +4566,7 @@ class Page:
         else:
             body += ('<div class="scroll"><table class="board backups"><thead><tr><th scope="col">Project</th>'
                      '<th scope="col">Environment</th><th scope="col">Policy</th><th scope="col">DB short</th><th scope="col">DB full</th>'
-                     '<th scope="col">Files</th></tr></thead><tbody>' + ''.join(row[-1] for row in shown) + '</tbody></table></div>')
+                     '<th scope="col">Files</th><th scope="col">Remote backups</th></tr></thead><tbody>' + ''.join(row[-1] for row in shown) + '</tbody></table></div>')
             body += ('<p class="note">The newest backup of each series and how old it is. Red: the series the alarm watches is late '
                      'or missing – the DB short one, or the DB full one when the policy backs up DB full only (daily 26 h, weekly 8 days, '
                      'monthly 29 days); files while the files timer runs. A series the policy turns off is no alarm; — in Files: '
@@ -4251,6 +4575,10 @@ class Page:
                      'A row leads to the environment\'s policy form on its project page.</p>')
         body += (f'<p class="foot">Status: {e(local_time(data.get("generated", time.time())))} · '
                  '<a href="/projects/backups?fresh=1">Refresh</a></p>')
+        if self.admin:
+            body = f'<div class="toolbar"><a class="btn" href="{REMOTE_PAGE}">Remote backups</a>' \
+                   f'<a href="{REMOTE_PAGE}?tab=routes">Bulk assignments</a>' \
+                   f'<a href="{REMOTE_PAGE}?tab=defaults">New project defaults</a></div>' + body
         return self.layout('Backups', body, section='projects')
 
     @staticmethod
@@ -4320,6 +4648,15 @@ class Page:
                  'environment\'s own target wins over the shared one. For an existing project the fields left empty keep its targets.',
             command='bin/add-project') + '</div>'
         body += '<p><a href="/projects">← Projects</a></p>'
+        if self.admin:
+            try:
+                defaults = remote_read('defaults', 'list')
+                summary = ' · '.join(f'{e(scope)} → {e(dest)} ({e(", ".join(series))})'
+                                     for scope, row in defaults.items() for dest, series in row.items()) or 'Local only'
+            except Invalid:
+                summary = 'Check the preview for assignments.'
+            body = (f'<p><a href="{REMOTE_PAGE}?tab=defaults">Remote backup defaults</a> apply once to new projects. '
+                    f'Tests-only projects are excluded.</p><p>{summary}</p>') + body
         return self.layout('Add a project', body, section='projects')
 
     def project_settings(self, entry):
@@ -4440,6 +4777,11 @@ class Page:
                 policy = environment_policy(state)
                 text = policy_html(policy, has_files(state))
                 linked = self.may('backup-policy')
+                if self.admin or state.get('remote_backups'):
+                    remote = remote_summary(state)
+                    if self.admin:
+                        remote += f' <a href="{REMOTE_PAGE}?tab=routes&amp;pair={e(name)}:{e(environment)}">Edit assignments</a>'
+                    rows.append(('Remote backups', remote))
                 rows.append(('Backup policy', (f'<a href="#backup-{e(environment)}">{text}</a>' if linked else text) +
                              (' <span class="muted">(default)</span>' if policy == BACKUP_DEFAULT else '')))
             if files:
@@ -7636,6 +7978,7 @@ def api_backups(data, now):
         state = row['state']
         rows.append({'project': row['entry']['name'], 'environment': row['environment'],
                      'mode': 'files' if files_only(state) else 'docker', 'state': row['kind'], 'registered': row['registered'],
+                     'remote_backups': state.get('remote_backups', {}),
                      'policy': row['policy'], 'policy_text': policy_text(row['policy'], row['files']),
                      'database_settings': api_database(state),
                      'problems': [('old ' if problem == 'old' else 'no ') + BACKUP_SERIES[series] for series, problem, _ in row['problems']],
@@ -8113,6 +8456,9 @@ TESTENV_ROUTES = (
                                             'exit, started_at, finished_at, output, retry_after (while running)}, server_ops: '
                                             '{installed, checkout, commit}}. Poll it until running is false.',
      (200, 400, 404)),
+    ('POST', '/backup-remotes', 'manage', 'Remote backup settings, assignments, queue and checks. Requires an unscoped administrator.',
+     (200, 202, 400, 409, 500, 503)),
+    ('GET', '/backup-remotes/{job}', 'manage', 'A remote backup action. Requires an unscoped administrator.', (200, 404)),
     ('GET', '/projects/{project}/targets', 'view', 'A project\'s deploy targets: {project, targets: [{environment ("all": '
                                                    'the shared target.env), file, mode, remote, ssh, path, docker_context}], branch}.',
      (200, 400, 404, 503)),
@@ -8130,7 +8476,8 @@ TESTENV_ROUTES = (
 )
 # The section an API route of this list needs (its level as TESTENV_ROUTES says); every other one: Test environments.
 # These are the server's own actions (admin_request): bin/update, bin/update-setup and bin/add-project as jobs.
-ROUTE_SECTIONS = {'/setup/update': 'update', '/setup/update/{job}': 'update', '/server/update': 'update',
+ROUTE_SECTIONS = {'/backup-remotes': 'projects', '/backup-remotes/{job}': 'projects',
+                  '/setup/update': 'update', '/setup/update/{job}': 'update', '/server/update': 'update',
                   '/server/update/{job}': 'update', '/projects/{project}/targets': 'projects',
                   '/projects/{project}/targets/{job}': 'projects', '/projects/{project}/branch': 'projects',
                   '/projects/{project}/branch/{job}': 'projects'}
@@ -8384,7 +8731,8 @@ ADMIN_RETRY_DEFAULT = 5
 ADMIN_OUTPUT = 16000  # the end of a job's or a check's output an answer carries (characters)
 ADMIN_TEMPFAIL = 75   # EX_TEMPFAIL: bin/add-project --deploy-branch while a deploy of the project runs
 # A job's action -> the API routes it is read under (GET .../{job}).
-ADMIN_JOBS = {'/setup/update/{job}': ('update-setup', 'update'), '/server/update/{job}': ('update',),
+ADMIN_JOBS = {'/backup-remotes/{job}': ('backup-remote',),
+              '/setup/update/{job}': ('update-setup', 'update'), '/server/update/{job}': ('update',),
               '/projects/{project}/targets/{job}': ('project-target',), '/projects/{project}/branch/{job}': ('project-branch',)}
 
 
@@ -8511,6 +8859,22 @@ def admin_request(method, route, places, query, body, caller, client):
     deploy branch (bin/add-project). The same plans the pages preview and run: the --check first,
     then the job, one action at a time; every step a line of ui-actions.log. No secret is in these commands' output."""
     project = places.get('{project}')
+    if route == REMOTE_API:
+        args = body.get('arguments') if isinstance(body, dict) else None
+        try:
+            plan = remote_plan(args)
+            if args[0] in ('status', 'archives', 'queue', 'history') or args[1:2] in (['list'], ['show'], ['public']):
+                return 200, {'result': remote_read(*args)}, 'remote backups read'
+        except Invalid as error:
+            return 400, {'error': str(error), 'status': 400}, None
+        if not isinstance(body.get('check', False), bool):
+            return 400, {'error': 'check must be boolean', 'status': 400}, None
+        code, answer, directory = admin_job(plan, caller, client, body.get('check', False))
+        if directory is not None:
+            meta, result, running = admin_wait(directory, 3)
+            answer['job'] = job_answer(directory, meta, result, running, REMOTE_API + '/{job}')
+            code = 202 if running else 200
+        return code, answer, f'backup-remote {args[0]} status={code}'
     if method == 'GET' and route in ADMIN_JOBS:
         directory = JOBS / places['{job}']
         try:
@@ -8520,6 +8884,8 @@ def admin_request(method, route, places, query, body, caller, client):
         if meta.get('action') not in ADMIN_JOBS[route] or (project is not None and meta.get('project') != project):
             return 404, {'error': f'job {places["{job}"]} is none of {API_PREFIX + route.replace("/{job}", "")}', 'status': 404}, None
         answer = {'job': job_answer(directory, meta, result, running, route, places)}
+        if route == REMOTE_API + '/{job}':
+            return 200, answer, None
         if route == '/setup/update/{job}':
             answer['setup'] = setup_state(read=not running)
         elif route == '/server/update/{job}':
@@ -8923,6 +9289,9 @@ TESTENV_REQUESTS = {'/test-sessions': 'SessionRequest', '/test-sessions/{session
                     '/media-sets/refresh': 'MediaRefreshRequest', '/runs': 'RunRequest', '/runs/cancel': 'CancelKeyRequest'}
 # The request bodies of the server's own actions (admin_request).
 ADMIN_BODIES = {
+    '/backup-remotes': {'type': 'object', 'required': ['arguments'], 'properties': {
+        'arguments': {'type': 'array', 'items': {'type': 'string'}, 'description': 'The arguments after ops-cli backups'},
+        'check': {'type': 'boolean', 'description': 'Preview a change without applying it'}}},
     '/setup/update': {'type': 'object', 'properties': {
         'tag': {'type': 'string', 'pattern': '^v[0-9]+\\.[0-9]+\\.[0-9]+$', 'description': 'a setup release (bin/update-setup)'},
         'allow_downgrade': {'type': 'boolean', 'description': 'also a release/ref that is not a descendant of '
@@ -8988,6 +9357,9 @@ def testenv_openapi():
                                                                                          'project, started}}'}}}}}
         elif route == '/projects/{project}/targets' and method == 'GET':
             ok = {'application/json': {'schema': {'$ref': '#/components/schemas/Targets'}}}
+        elif route == REMOTE_API:
+            ok = {'application/json': {'schema': {'type': 'object', 'properties': {
+                'result': {}, 'check': {'type': 'object'}, 'job': {'$ref': '#/components/schemas/Job'}}}}}
         elif route in ROUTE_SECTIONS:
             ok = {'application/json': {'schema': {'type': 'object', 'properties': {
                 'job': {'$ref': '#/components/schemas/Job'},
@@ -9221,6 +9593,11 @@ def handler(accounts):
                 return {'testenv': 'manage', 'overview': 'view', 'projects': 'view'}
             return accounts.permissions(name, 'tokens' if kind == 'token' else 'users')
 
+        def backup_admin(self, kind, name):
+            entries = accounts.snapshot()['tokens' if kind == 'token' else 'users']
+            return kind in ('user', 'token') and self.caller_project_scope(kind, name) is None and \
+                ADMINISTRATORS in entries.get(name, {}).get('groups', [])
+
         def caller_project_scope(self, kind, name):
             if kind == 'env_token':
                 for entry in env_project_tokens():
@@ -9259,6 +9636,10 @@ def handler(accounts):
                 return
             kind, name = found
             code, data = api_answer(path, query, kind, name, self.caller_permissions(kind, name))
+            if code == 200 and 'endpoints' in data:
+                for endpoint in data['endpoints']:
+                    if endpoint['path'].startswith(API_PREFIX + REMOTE_API):
+                        endpoint.update(needs='unscoped administrator', allowed=self.backup_admin(kind, name))
             self.api_logged(kind, name, code)
             self.json_reply(code, data)
 
@@ -9274,6 +9655,9 @@ def handler(accounts):
                 return
             kind, name = found
             permissions = self.caller_permissions(kind, name)
+            if route.startswith(REMOTE_API) and not self.backup_admin(kind, name):
+                self.api_logged(kind, name, 403)
+                return self.json_reply(403, {'error': 'Remote backups require an unscoped administrator.', 'status': 403})
             section = ROUTE_SECTIONS.get(route, 'testenv')
             if PERMISSION_LEVELS.index(permissions.get(section, '')) < PERMISSION_LEVELS.index(level):
                 self.api_logged(kind, name, 403)
@@ -9670,6 +10054,11 @@ def handler(accounts):
             if path == '/projects':
                 data, error = status(fresh='fresh' in query)
                 return self.reply(200, page.projects(data, error, query))
+            if path == REMOTE_PAGE:
+                if not page.admin:
+                    return self.reply(403, page.invalid('Only administrators can manage backup destinations.'))
+                snapshot, _ = status()
+                return self.reply(200, page.remote_backups(query, (snapshot or {}).get('units', {})))
             if path == '/projects/backups':
                 data, error = status(fresh='fresh' in query)
                 return self.reply(200, page.backups_page(data, error, query))

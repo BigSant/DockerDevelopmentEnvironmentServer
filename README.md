@@ -24,6 +24,7 @@ The first server is the VPN server (Ubuntu Desktop), the first project is alpha.
 | `bin/update` | Updates this Server OPS checkout and the shared setup checkout to the given tag, checks health, and on failure returns both to their previous commits. It does not restart the runner service. |
 | `bin/install-auto-update` | Installs a one-minute systemd timer for the administrator's two existing `master` clones: only after a successful GitHub CI, without touching local work. It also works on a manually prepared CachyOS; it does not need `prepare-host`. |
 | `bin/install-backups` | DB backups: nightly (`setup-server-backup.timer`, according to the table registry) and weekly full (`setup-server-backup-full.timer`, the data of all tables); a nightly file backup (`setup-server-backup-files.timer`, the project's `BACKUP_FILE_PATHS` paths from the target); the command `/usr/local/sbin/setup-server-backup` (a copy of `bin/backup-projects`) and a sudo rule "backup now" for the pipeline. How often each project environment is backed up (or DB full only, or not at all): `bin/backup-projects --set`, the backup policy (step 6). |
+| `bin/backup-remote` | Manage SSH destinations, new project defaults, bulk assignments and verified rsync deliveries. See [Remote backup copies](#remote-backup-copies). |
 | `bin/backup-import` | A DB dump handed over by someone (`mysqldump … \| gzip`) stored as one environment's backup of a project (`fresh-<env>-<time>Z.sql.gz` in its build root), for a project whose environment has no target here yet, so a test session with `db=backup:<env>` finds it. See *Test environments*. |
 | `bin/install-ssh` | SSH from the VPN: `openssh-server` (Ubuntu Desktop does not have it), started and starting after a reboot, settings `/etc/ssh/sshd_config.d/10-setup-server.conf` – from the given networks and from this server only with a key, no password; with ufw enabled – an allow rule for those networks. Needed for `make db-pull` and the web UI tunnel. |
 | `bin/add-backup-key` | A developer's SSH key for downloading DB backups (`make db-pull`) – only for the allowed project environments (`--pull PROJECT:ENV=db`, `=fresh` – also to order a new backup, `make db-pull fresh=1`; `--pull-all` – all projects): only from the given network (VPN), only the command `/usr/local/sbin/setup-server-backup-pull` (a copy of `bin/backup-pull`), no shell and no Docker. With `--grant PROJECT:ENV=LEVEL` – also access to that project's target through this server (`make ssh`), via `/usr/local/sbin/setup-server-access` (a copy of `bin/server-access`). |
@@ -509,7 +510,7 @@ and change nothing. Run them with `--check` first.
    that have a backup is kept, plus the newest backups of 4 more weeks (ISO week) – up to 11 in total, roughly
    5 weeks back. Older ones are deleted only after a successful new backup; on failure nothing is deleted.
    Only `worker-<env>-…Z.sql.gz` files are touched: deploy backups (`<project>-<env>-….sql.gz`) and other
-   files stay (setup's `make db-backup-prune` cleans those). Backups are kept only on this server's disk.
+   files stay (setup's `make db-backup-prune` cleans those). Local rotation leaves [remote copies](#remote-backup-copies) alone.
 
    **Errors.** One project's error does not stop the others; at the end `==> Backups: N ok, M failed: project/env`,
    and the service ends with an error (`failed`). To check:
@@ -687,6 +688,106 @@ and change nothing. Run them with `--check` first.
    password typed in them (e.g. `mysql -p`) is recorded as well. Without a terminal there is no recording: the command is already in the request. The UI shows
    each key's activity (logins, backups, shells with their duration, commands, rejected attempts) and the session recordings –
    `server-status --activity [KEY]`, `--session KEY FILE`. The installed copy of the command is updated by `bin/update`.
+
+## Remote backup copies
+
+Backups stay local by default. In **Projects → Backups → Remote backups**, an administrator can save one or more
+destinations per project, environment and series (`db-short`, `db-full`, `files`). Scheduled runs and **Backup now**
+then queue a copy of each matching archive automatically. The local schedule and rotation stay the same.
+Fresh requests, imported dumps and pre-deploy backups are excluded from automatic delivery.
+
+On the OPS server run `sudo bin/install-backups` and `sudo bin/install-ui` once after upgrading. The first installs the
+delivery service, path trigger and retry timer. The second updates the UI's sudo rule. A normal `bin/update` refreshes
+installed programs only. With no destinations there is no remote traffic.
+
+### Connect a destination
+
+1. Prepare an SSH account with a dedicated, writable directory on the receiver, for example `/srv/backups`.
+   Use a non-root account, an absolute path without symlinks, rsync and GNU coreutils including `sha256sum`, `realpath`
+   and `ln`. The receiver must allow hard links and offer an ED25519 host key.
+2. Under **Destinations**, create a dedicated SSH key or select `default` for the worker's existing `id_ed25519`.
+   Authorize its public key for the receiving account. Private keys stay in the worker's `.ssh` directory.
+3. Add a name and `ssh://user@host[:port]/absolute/directory`. Give each directory its own name.
+   Use **Read fingerprint**, compare it with the ED25519 fingerprint obtained independently from the receiver's
+   administrator, then **Confirm host key**. A changed host key blocks transfers until confirmed.
+4. **Check connection** checks the directory, tools and free space. **Test transfer** also sends a small random file,
+   verifies its SHA-256 checksum and removes the test file. Each action goes through **Preview** and **Run**.
+
+The same actions work through `bin/ops-cli backups` with an administrator token. On the host, use
+`sudo bin/backup-remote` or `sudo setup-server-backup-remote` with the same arguments. Append `--check` to preview a change.
+
+```bash
+ops-cli backups key create archive
+ops-cli backups destination add vault ssh://backup@vault.example:2222/srv/backups --key archive
+ops-cli backups destination fingerprint vault
+ops-cli backups destination trust vault "$VERIFIED_FINGERPRINT"
+ops-cli backups destination check vault
+ops-cli backups destination test vault
+```
+
+### Choose what to copy
+
+**New project defaults** applies once when adding a project with a deploy target. Choose series for production,
+stage and additional environments separately for each destination. Additional environments are the other names
+known at registration, such as `demo`. Development projects, `local` and `test` are excluded. Changing defaults
+leaves existing projects alone, including any exceptions. Use **Environments** for those projects or for environments
+added later. Check individual rows or apply a bulk change to all projects in one group. **Set** replaces the series
+for this destination, **Add** keeps existing series, and **Remove** detaches the destination. Repeat for each receiver.
+
+```bash
+ops-cli backups defaults set prod vault --series db-full,files
+ops-cli backups defaults set stage vault --series db-full
+ops-cli backups bulk set prod vault --series db-full,files --check
+ops-cli backups bulk set prod vault --series db-full,files
+ops-cli backups bulk add all vault --pairs alpha:prod,beta:demo --series db-short
+ops-cli backups bulk remove stage vault --projects alpha,beta
+ops-cli backups route set alpha prod vault --series db-full
+ops-cli backups route list
+```
+
+**Edit** an environment for a one-time override or to send an existing archive. Saved rules apply to future backups.
+Enabling a rule does not upload old archives. A rule for a series with its schedule off only runs on a manual backup.
+
+```bash
+ops-cli backups create alpha prod db-full                         # saved destinations
+ops-cli backups create alpha prod db-full --destinations local    # local only this time
+ops-cli backups create alpha prod files --destinations vault      # local and vault this time
+ops-cli backups archives alpha
+ops-cli backups send alpha full-prod-20261214T033000Z.sql.gz vault
+```
+
+### Delivery and recovery
+
+The queue in `/srv/setup-server/backup-transfers` holds a hard link to each pending archive before local rotation.
+Keep this directory on the same filesystem as the project archives. **Settings** controls the queue limit (100 GiB),
+minimum free disk space (5 GiB) and retry interval (300 seconds). A queue refusal leaves the local archive in place
+and reports an error. After fixing the cause, send the archive from **Environments** while it is still available.
+
+The worker starts on new files and checks for retries every minute. It sends with rsync over SSH, compares SHA-256
+checksums, and publishes the file under `DIRECTORY/PROJECT/ENV/SERIES/FILENAME`. An identical file counts as delivered.
+A different file with the same name stays untouched and raises a conflict. **Configure retention on the receiver**.
+OPS never prunes remote archives.
+
+**Transfers** shows outcomes for each destination. Retry or cancel an outstanding delivery, or verify a delivered
+file again. A pause keeps new and pending archives queued. Removing an assignment cancels its pending automatic
+deliveries on the next worker pass. Replacing a destination or its trusted host key invalidates old queued jobs.
+
+```bash
+ops-cli backups destination pause vault
+ops-cli backups destination resume vault
+ops-cli backups settings set --retry 600 --limit-gib 200 --reserve-gib 10
+ops-cli backups queue
+ops-cli backups retry "$JOB"
+ops-cli backups history
+ops-cli backups verify "$JOB"
+```
+
+The root-owned `/etc/setup-server/backup-remotes.json` holds assignments, destinations and recent changes.
+`ops-cli backups overview` and `GET /api/v1/backups` show per-environment status with normal project read access.
+Management through `POST /api/v1/backup-remotes` requires an administrator without a project scope. Send
+`{"arguments":["route","list"]}` or pass a change with `"check":true` for a preview. Poll jobs at
+`GET /api/v1/backup-remotes/{job}`. The worker exposes `setup_worker_backup_remote_*` metrics per destination
+for pending, failed and rejected transfers, the oldest pending age and free space at the last successful check.
 
 ## File backups (`BACKUP_FILE_PATHS`)
 
@@ -1446,6 +1547,7 @@ with an error, there is no "Run"). One action runs at a time; its page refreshes
 | Remove an environment's own target (project page) | `sudo -n L/add-project --remove-target ENV --name NAME` |
 | Deploy branch (API: `POST /api/v1/projects/NAME/branch`) | `sudo -n L/add-project --deploy-branch BRANCH --name NAME` |
 | Remove project (on the project page) | `sudo -n L/remove-project [--with-backups] NAME` |
+| Remote backups (*Projects → Backups*) | `sudo -n L/backup-remote --manage …` ([destinations, assignments, transfers and settings](#remote-backup-copies)) |
 | Install runner (*Runners*) | `sudo -n L/install-runner --provider bitbucket\|github [--name …] [--instance N] [--tarball URL\|FILE [--sha256 …]]`; the dialog text – via stdin |
 | Remove runner (*Runners*) | `sudo -n L/install-runner --provider github --remove --scope …` (the GitHub "Remove" command – via stdin, not shown) or `--remove` (Bitbucket) |
 | Backup timers (nightly DB short, weekly DB full and files) | `sudo -n L/install-backups [--at HH:MM] [--full-at "DAY HH:MM"] [--files-at HH:MM]` – when they run; how often each environment is backed up is its backup policy (project page, *Projects → Backups*) |
@@ -1717,8 +1819,8 @@ status – never the token. Past about 10 000 lines (1.5 MB) it keeps the newest
 sudo tail -n 20 /var/lib/setup-server-ui/api-access.log
 ```
 
-The API also runs test environments (below) and the four server actions an agent needs for them, so a whole test cycle
-runs without SSH (below: "The server's own actions"); everything else in it changes nothing.
+The API also manages [remote backup copies](#remote-backup-copies), test environments and the four server actions
+an agent needs for a test cycle without SSH (see "The server's own actions").
 
 ### Test environments (sessions, runs, snapshots)
 

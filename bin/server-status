@@ -78,11 +78,12 @@ TARGET_KEYS = ('DEPLOY_MODE', 'DEPLOY_CONTEXT', 'DEPLOY_SSH', 'DEPLOY_PATH', 'AP
 UNITS = ('setup-server-runner.service', 'setup-server-backup.service', 'setup-server-backup.timer',
          'setup-server-backup-full.service', 'setup-server-backup-full.timer',
          'setup-server-backup-files.service', 'setup-server-backup-files.timer',
+         'setup-server-backup-remote.service', 'setup-server-backup-remote.timer', 'setup-server-backup-remote.path',
          'setup-server-metrics.service', 'setup-server-ui.service')
 GITHUB_UNIT = 'setup-server-github-runner@{}.service'
 # The journal of these only (a glob for the GitHub runners).
 JOURNAL_UNITS = ('setup-server-runner.service', 'setup-server-runner@*.service', 'setup-server-github-runner@*.service', 'setup-server-backup.service',
-                 'setup-server-backup-full.service', 'setup-server-backup-files.service', 'setup-server-metrics.service',
+                 'setup-server-backup-full.service', 'setup-server-backup-files.service', 'setup-server-backup-remote.service', 'setup-server-metrics.service',
                  'setup-server-ui.service')
 PROPERTIES = ('Id', 'LoadState', 'ActiveState', 'SubState', 'Result', 'NRestarts', 'ActiveEnterTimestamp',
               'ExecMainExitTimestamp', 'ExecMainStatus', 'LastTriggerUSec', 'NextElapseUSecRealtime', 'UnitFileState',
@@ -672,6 +673,41 @@ def project(build_root, errors):
     return entry
 
 
+def remote_backups():
+    try:
+        config = json.loads(read_text(CONFIG / 'backup-remotes.json') or '{}')
+        transfers = json.loads(read_text(ROOT / 'backup-transfers/state.json') or '{}')
+        summary = {}
+        for pair, row in config.get('routes', {}).items():
+            for name, series in row.items():
+                dest = config['destinations'][name]
+                paused = not config['settings']['enabled'] or dest['paused'] or pair + ':' + name in config['paused']
+                summary.setdefault(pair, {})[name] = {'series': series, 'paused': paused, 'pending': 0, 'failed': 0,
+                                                       'last': None, 'delivered': {}}
+        for item in transfers.get('jobs', {}).values():
+            name = item['destination']
+            entry = summary.get(item['pair'], {}).get(name)
+            if not entry or item['target'] != config['destinations'][name]['id'] or item['series'] not in entry['series']:
+                continue
+            project = item['pair'].partition(':')[0]
+            if item.get('generation') != config.get('generations', {}).get(project):
+                continue
+            binding = ':'.join([item['pair'], name, item['series']])
+            if item.get('binding') and item['binding'] != config['bindings'].get(binding):
+                continue
+            if item['state'] == 'delivered':
+                series = item['series']
+                entry['delivered'][series] = max(entry['delivered'].get(series, 0), int(item['updated']))
+                entry['last'] = max(entry['last'] or 0, int(item['updated']))
+            if item['state'] in ('queued', 'sending', 'failed'):
+                entry['pending'] += 1
+                entry['failed'] += int(item['state'] == 'failed')
+        return summary
+    except (ValueError, KeyError, TypeError, AttributeError):
+        ERRORS.append('Cannot read remote backup settings or queue')
+        return {}
+
+
 def projects():
     """Every build root under projects/ (as bin/backup-projects and bin/worker-metrics find them)."""
     errors, found = ERRORS, []
@@ -689,8 +725,12 @@ def projects():
     contexts = {state['context'] for entry in found for state in entry['environments'].values()
                 if state['context'] and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', state['context'])}
     running = containers(contexts, errors) if contexts else {}
+    remotes = remote_backups()
     for entry in found:
         for environment, state in list(entry['environments'].items()):
+            pair = entry['name'] + ':' + environment
+            if pair in remotes:
+                state['remote_backups'] = remotes[pair]
             if state['mode'] == 'files':  # nothing runs in containers there: no containers, no secret store
                 state['containers'], state['secrets'] = [], None
             else:
