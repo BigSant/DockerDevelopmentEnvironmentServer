@@ -2391,7 +2391,7 @@ schemas):
 | `GET /runs[?session=ID]` | testenv: view | `{"runs": [Run…]}` (newest 200, the ones waiting in a queue too; summaries: no `tests`, `artifacts`, `snapshot`, `errors`) |
 | `POST /runs` | testenv: manage | `202 {"run": Run, "created": true}` (supports optional `shard`: `"i/N"` with `1 <= i <= N <= 64` passed as `shard=i/N` to `make e2e`; warns in `note`/`warnings` when `projects` omits a `-alone` counterpart; a session's run while another runs there: `status: "queued"`, `queued: true`, `position`); `200 … "created": false` for a known `client_run_id` |
 | `POST /runs/cancel` | testenv: manage | `200 {"cancelled": true, "run": Run\|null}`; body `{"project", "client_run_id"}`; idempotent |
-| `GET /runs/{id}[?wait=S]` | testenv: view | `{"run": Run}`; `?wait=` (≤ 600 s) answers once the run is final or the time is up (a long poll) |
+| `GET /runs/{id}[?wait=S]` | testenv: view | `{"run": Run}`; `?wait=` (≤ 600 s) waits for the final verdict and release of that run’s session slot. If the time expires during cleanup, the verdict includes `cleanup_pending: true` |
 | `POST /runs/{id}/cancel` | testenv: manage | `200 {"run": Run}` (no body): `cancelled` (or `cancelling` while the stop completes); a finished run unchanged |
 | `GET /runs/{id}/artifacts/{name}` | testenv: view (manage with roles) | the file |
 | `POST /setup/update` | update: manage | `202 {"job", "setup"}`: `bin/update-setup <tag>` in the background (body `{"tag": "vX.Y.Z"}`; without it the newest of setup's MAJOR version; `"allow_downgrade": true` also back or without a live session's capability; `"force": true` also while live test sessions are active; else exit 65), as the Update page's form; `409 job_running` while another action runs |
@@ -2422,6 +2422,10 @@ bin/ops-cli reset-db ts-0123456789ab
 bin/ops-cli resume ts-0123456789ab
 bin/ops-cli destroy ts-0123456789ab --wait
 ```
+
+The CLI waits for a finished run to release its session slot before returning from `wait`, `run --wait` or
+`parallel`. This includes remote container cleanup. A different run may already own the slot if work was queued.
+A timeout during cleanup returns exit code 2 and keeps the verdict available in JSON.
 
 **Faster feedback on multiple hosts**
 

@@ -4426,7 +4426,11 @@ class AutotestRunsTest(Base):
     def test_a_long_poll_answers_when_the_run_is_final(self):
         session = self.ready()
         run = self.post(session)
-        timer = threading.Timer(0.5, lambda: self.ts.update_run(run["id"], status="passed"))
+        def finish():
+            self.ts.update_run(run["id"], status="passed")
+            self.ts.update_session(session["project"], session["id"], active_run=None)
+
+        timer = threading.Timer(0.5, finish)
         timer.start()
         self.addCleanup(timer.cancel)
         moment = time.monotonic()
@@ -4436,6 +4440,24 @@ class AutotestRunsTest(Base):
         moment = time.monotonic()
         self.assertEqual(self.show("run-show", f"--id={run['id']}", "--wait=1")["run"]["status"], "passed")
         self.assertEqual(self.show("run-show", f"--id={run['id']}", "--wait=601")["status"], 400)
+
+    def test_a_long_poll_waits_for_its_slot_after_a_terminal_verdict(self):
+        session = self.ready()
+        run = self.post(session)
+        self.ts.update_run(run["id"], status="failed")
+        self.ts.update_session(session["project"], session["id"], active_run=run["id"])
+        pending = self.show("run-show", f"--id={run['id']}", "--wait=0")["run"]
+        self.assertEqual(pending["status"], "failed")
+        self.assertTrue(pending["cleanup_pending"])
+        self.assertNotIn("cleanup_pending", self.show("run-show", f"--id={run['id']}")["run"])
+        timer = threading.Timer(0.2, lambda: self.ts.update_session(
+            session["project"], session["id"], active_run="run-bbbbbbbbbbbb"))
+        timer.start()
+        self.addCleanup(timer.cancel)
+        done = self.show("run-show", f"--id={run['id']}", "--wait=4")["run"]
+        self.assertEqual(done["status"], "failed")
+        self.assertNotIn("cleanup_pending", done)
+        self.assertEqual(self.ts.find_session(session["id"])["active_run"], "run-bbbbbbbbbbbb")
 
     def test_the_unified_report_as_json_and_as_a_zip(self):
         session = self.ready()

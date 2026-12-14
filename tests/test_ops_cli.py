@@ -228,6 +228,18 @@ class SessionWorkflowTest(unittest.TestCase):
             code = self.cli.main(list(args))
         return code, out.getvalue(), err.getvalue()
 
+    def test_wait_keeps_polling_a_terminal_run_that_still_holds_its_slot(self):
+        rid = "run-aaaaaaaaaaaa"
+        pending = {"run": {"id": rid, "status": "passed", "cleanup_pending": True}}
+        ready = {"run": {"id": rid, "status": "passed"}}
+        code, out, _ = self.invoke("--json", "wait", rid, api=[(200, pending), (200, ready)])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out), ready)
+        with patch.object(self.cli, "poll_run", return_value=pending):
+            code, out, _ = self.invoke("--json", "wait", rid)
+        self.assertEqual(code, 2)
+        self.assertTrue(json.loads(out)["run"]["cleanup_pending"])
+
     def test_create_wait_polls_pending_memory_and_preserves_create_result(self):
         session = self.sessions[0]
         responses = [(202, {"session": dict(session, status="pending_memory"), "created": True}),

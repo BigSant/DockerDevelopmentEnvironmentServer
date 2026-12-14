@@ -255,6 +255,10 @@ def cmd_status(url, token, options):
     return 0
 
 
+def run_finished(run):
+    return run.get('status') in TERMINAL and not run.get('cleanup_pending')
+
+
 def poll_run(url, token, rid, total_timeout, chunk=WAIT_CHUNK_MAX, quiet=False):
     """Long-poll GET /runs/{rid}?wait=<chunk> until terminal status or local timeout (no sleep loops)."""
     deadline = time.monotonic() + max(1, int(total_timeout))
@@ -276,7 +280,7 @@ def poll_run(url, token, rid, total_timeout, chunk=WAIT_CHUNK_MAX, quiet=False):
         if not isinstance(run, dict):
             raise RuntimeError('invalid run in polling response')
         status = run.get('status')
-        if status in TERMINAL:
+        if run_finished(run):
             return last
         if not quiet:
             prog = run.get('progress') or {}
@@ -291,7 +295,7 @@ def wait_for_run(url, token, rid, total_timeout=3600, chunk=WAIT_CHUNK_MAX, as_j
     status = run.get('status')
     if as_json:
         dump_json(last)
-    elif status not in TERMINAL:
+    elif not run_finished(run):
         print(f'Timed out waiting for {rid} (last status: {status or "?"})', file=sys.stderr)
     else:
         summary = run.get('summary') or {}
@@ -304,7 +308,7 @@ def wait_for_run(url, token, rid, total_timeout=3600, chunk=WAIT_CHUNK_MAX, as_j
             print(f'Error: {run["error"]}')
         if run.get('note'):
             print(f'Note:  {run["note"]}')
-    if status not in TERMINAL:
+    if not run_finished(run):
         return 2
     return 0 if status in ('passed', 'done') else 1
 
@@ -456,7 +460,7 @@ def cmd_parallel(url, token, options):
             for key in ('status', 'summary', 'error', 'note', 'executed', 'release_gate', 'shard_evidence'):
                 if key in run:
                     row[key] = run[key]
-            if run.get('status') not in TERMINAL:
+            if not run_finished(run):
                 row['timeout'] = True
                 raise RuntimeError(f'timed out waiting for {rid}')
             if run.get('id') != rid:

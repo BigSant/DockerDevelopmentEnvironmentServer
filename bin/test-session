@@ -6656,6 +6656,13 @@ def session_specs_ref(session, ref, log):
     return specs, commit, source
 
 
+def run_releasing_slot(data):
+    """A worker may publish its final verdict before remote cleanup releases its session."""
+    if data.get('status') not in TERMINAL or not data.get('session'):
+        return False
+    return any(s.get('id') == data['session'] and s.get('active_run') == data['id'] for s in sessions())
+
+
 def finish_run(identifier):
     with on_host((read_json(run_dir(identifier) / 'run.json') or {}).get('remote')):
         return finish_run_here(identifier)
@@ -8416,15 +8423,19 @@ def dispatch(options):
         return answer(cancel_by_key(options.project, options.client_run_id, options.by))
     if command == 'run-show':
         data = find_run(options.id)
+        releasing = False
         if options.wait is not None:
-            # A long poll: the answer once the run is final, or when the time is up (as it is then).
             if not 0 <= options.wait <= WAIT_MAX:
                 raise Refusal(400, f'wait: 0–{WAIT_MAX} seconds')
             deadline = time.monotonic() + options.wait
-            while data.get('status') not in TERMINAL and time.monotonic() < deadline:
+            releasing = run_releasing_slot(data)
+            while (data.get('status') not in TERMINAL or releasing) and time.monotonic() < deadline:
                 time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
                 data = find_run(options.id)
+                releasing = run_releasing_slot(data)
         shown = public_run(data, full=options.manage)
+        if releasing:
+            shown['cleanup_pending'] = True
         # Its progress (titles of tests): to whoever sees the run's tests (view sees no text of a run with storage states).
         if data.get('kind') == 'run' and ('tests' in shown or not data.get('roles')):
             with contextlib.suppress(OSError):
