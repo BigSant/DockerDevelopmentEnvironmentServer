@@ -515,6 +515,15 @@ class ServerStatusTest(Worker):
         data = json.loads(result.stdout)
         self.assertEqual(len(data["projects"]), 3, "the other files of the project are still read")
 
+    def test_the_latest_full_copy_is_selected_by_dump_time_even_after_an_older_file_was_copied(self):
+        alpha = self.tree.projects / "alpha_shop/app"
+        for date, age, size in (("20260101", 1, 150), ("20260102", 120, 200), ("20260103", 15, 0), ("20260230", 5, 400)):
+            self.tree.backup(alpha, f"fresh-full-prod-{date}T010000Z.sql.gz", age, size)
+        data = json.loads(self.status().stdout)
+        prod = next(item for item in data["projects"] if item["name"] == "alpha_shop")["environments"]["prod"]
+        newest = prod["fresh_full_backups"]["newest"]
+        self.assertEqual((newest["name"], newest["size"]), ("fresh-full-prod-20260102T010000Z.sql.gz", 200))
+
     def test_the_project_lists_every_backup_of_an_environment_newest_first(self):
         alpha = self.tree.projects / "alpha_shop/app"
         stamp = lambda age: time.strftime("%Y%m%dT%H%M%S", time.gmtime(time.time() - age))
@@ -932,6 +941,8 @@ class FakeBitbucket(ThreadingHTTPServer):
 # reason the web UI does not need it. A new route or field fails test_every_testenv_route_and_request_field_has_a_web_counterpart
 # until one of the two is done.
 API_ONLY_ROUTES = {
+    ('POST', '/projects/{project}/backups/refresh'): 'Agents use one local-only request across four kinds. The web has '
+                                                      'separate backup and media forms with different retention policies.',
     ('POST', '/runs/cancel'): 'cancels by an agent\'s client_run_id, also before its run exists (a tombstone); a person '
                               'cancels the run itself: Cancel on its page (POST /runs/{run}/cancel)',
 }
@@ -955,6 +966,7 @@ for _key in [key for key, why in API_ONLY_REQUEST_FIELDS.items() if why is None]
 # ('action', path, action) - the page has the action's form (previewed, then run); ('job', path) - the job page of an
 # action run from the web. {session}, {run}, {project} and {job} are the fixture's.
 WEB_COUNTERPARTS = {
+    ('GET', '/projects/{project}/backups/refresh/{job}'): ('job', '/job/{job}'),
     ('POST', '/backup-remotes'): ('action', '/projects/backups/remotes', 'backup-remote'),
     ('GET', '/backup-remotes/{job}'): ('job', '/job/{job}'),
     ('GET', '/test-sessions'): ('page', '/testenv'),
@@ -1393,6 +1405,8 @@ class WebUiTest(Worker):
         self.assertEqual(status, 200)
         self.assertEqual(alpha["test_db_default"], "backup:prod")
         prod = alpha["environments"][0]
+        self.assertEqual(alpha["test_db_kinds"], ["db", "db-short"])
+        self.assertIn("fresh-full", prod["backups"])
         self.assertEqual(prod["target"]["mode"], "docker")
         self.assertFalse(prod["target"]["remote"])
         self.assertIn({"name": "alpha-prod-php-fpm", "state": "running", "status": "Up 3 hours (healthy)", "health": "healthy"},
@@ -1588,6 +1602,11 @@ class WebUiTest(Worker):
             self.assertEqual(post("/api/v1/test-sessions", {"project": "alpha", "mock_memory_mb": bad})[0], 400)
         self.assertEqual(post("/api/v1/test-sessions?host=local", {"project": "alpha_shop"})[0], 400)
         self.assertEqual(self.sudo_calls("test-session create"), [])
+        for bad in (None, "files", "full", "--manage", 42):
+            self.assertEqual(post("/api/v1/test-sessions", {"project": "alpha_shop", "db_kind": bad})[0], 400)
+        status, _, answer = post("/api/v1/test-sessions", {"project": "alpha_shop", "db": "backup:prod", "db_kind": "db"})
+        self.assertEqual((status, answer.get("reason")), (409, "no_backup"))
+        self.assertEqual(self.sudo_calls("backup-projects"), [])
         status, _, answer = post("/api/v1/test-sessions", {"project": "alpha_shop", "db": "backup:demo"})
         self.assertEqual((status, answer.get("reason")), (409, "no_backup"), "a backup session needs a backup here")
         status, _, answer = post("/api/v1/test-sessions", {"project": "alpha_shop", "db": "backup:prod"})
@@ -3957,6 +3976,48 @@ class WebUiTest(Worker):
         self.assertIn(archive, transfers)
         cli("cancel", job["id"])
         self.assertIn("cancelled", self.request("GET", endpoint + "?tab=transfers")[2])
+
+    def test_backup_refresh_is_separate_from_session_creation(self):
+        token = self.admin_token("maker", projects="manage")
+        path = "/api/v1/projects/alpha_shop/backups/refresh"
+        def post(**fields):
+            return self.json_call("POST", path, token, fields)
+        for args in ({}, {"kind": "db"}, {"kind": "file", "environment": "prod"},
+                     {"kind": "db", "environment": "--all"}, {"kind": "files", "environment": "prod", "extra": 1}):
+            self.assertEqual(post(**args)[0], 400)
+        self.assertEqual(post(kind="db-short", environment="demo")[0], 404)
+        self.assertEqual(post(kind="media", environment="prod")[0], 403)
+        self.assertEqual(self.sudo_calls("backup-projects"), [])
+        for kind, flag in (("db", "--full "), ("db-short", ""), ("files", "--files ")):
+            status, _, data = post(kind=kind, environment="prod")
+            self.assertEqual(status, 202, data)
+            poll = data["job"]["poll"]
+            done = self.wait_job(poll, token)["job"]
+            self.assertEqual(done["exit"], 0, done)
+            self.assertNotIn("output", done)
+            self.assertEqual(self.api_call(poll.replace("alpha_shop", "beta_docker"), token)[0], 404)
+            self.assertIn(f"--fresh --no-reuse {flag}alpha_shop prod", self.sudo_calls("backup-projects")[-1])
+        self.assertEqual(self.sudo_calls("test-session create"), [])
+
+    def test_backup_refresh_media_uses_the_environment_and_respects_project_scope(self):
+        self.prepare_testenv()
+        capabilities = self.tree.root / "setup/docker/project.mk"
+        capabilities.write_text(capabilities.read_text().replace("media-set-v1", "media-set-v1 media-set-v2"))
+        code, _, page = self.request("POST", "/tokens/save", {
+            "csrf": self.csrf(), "new": "1", "name": "localmaker", "group:administrators": "1", "projects": "alpha_shop",
+        })
+        self.assertEqual(code, 200)
+        token = re.search(r"ops_[A-Za-z0-9_-]{20,}", page)[0]
+        path = "/api/v1/projects/alpha_shop/backups/refresh"
+        other = path.replace("alpha_shop", "beta_docker")
+        payload = {"kind": "media", "environment": "prod"}
+        self.assertEqual(self.json_call("POST", other, token, payload)[0], 403)
+        self.assertEqual(self.api_call(other + "/20260101T000000Z-abcdef", token)[0], 403)
+        status, _, answer = self.json_call("POST", path, token, payload)
+        self.assertEqual(status, 202, answer)
+        self.assertEqual(answer["media_set"]["set"], "prod")
+        self.assertTrue(self.sudo_calls("test-session media-refresh --project=alpha_shop --name=prod"))
+        self.assertEqual(self.sudo_calls("test-session create"), [])
 
     def test_remote_backups_require_an_unscoped_administrator(self):
         token, _ = self.new_token("operator", ["operators"])

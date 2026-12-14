@@ -302,6 +302,15 @@ class SessionWorkflowTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertTrue(json.loads(out)["run"]["cleanup_pending"])
 
+    def test_create_selects_content_without_requesting_a_new_backup(self):
+        def api(url, token, method, path, body=None, **kwargs):
+            self.requests.append((method, path, body))
+            return 202, {"session": self.sessions[0]}
+        code, _, err = self.invoke("--json", "create", "alpha", "--db", "backup:stage", "--db-kind", "db", api=api)
+        self.assertEqual(code, 0, err)
+        (method, path, body), = self.requests
+        self.assertEqual((method, path, body["db"], body["db_kind"]), ("POST", "/test-sessions", "backup:stage", "db"))
+
     def test_create_wait_polls_pending_memory_and_preserves_create_result(self):
         session = self.sessions[0]
         responses = [(202, {"session": dict(session, status="pending_memory"), "created": True}),

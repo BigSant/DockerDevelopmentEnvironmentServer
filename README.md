@@ -1840,14 +1840,46 @@ and Docker Engine 28.2+ (an isolated network gateway; else `503 gate_unknown`).
 **The session's database: a data set or a backup.** `db=dataset:<name>` loads the committed data set
 (`database/data/<name>`). `db=backup:<env>` (setup 6.0.0+, `test-from-backup-v1`) loads the project's **newest DB
 backup of that environment** in the build root's `.generated/backups` (any series: `worker`, `fresh`, `full`,
-`fresh-full`; setup drops the registry's skip tables' data either way) with setup's `make test-prepare backup=FILE`:
+`fresh-full`) with setup's `make test-prepare backup=FILE`:
 the shop as the server has it, so a back-office change reaches the tests with the next backup. Whether setup
 anonymises it is the project's `TEST_ANONYMIZE` (`off` by default; `contacts`, `full`), and the runner always gives
 the BO/FO test accounts `@example.test` addresses. Without `db` the project's `TEST_DB_DEFAULT` (its
 `env/common.env`, e.g. `backup:stage`) is used. The session (`show`, the UI's session page, the API's `db_backup`)
 names the file and when it was made; no backup of that environment is `409 no_backup`.
 
-**Check the backup before creating a session.** The projects API exposes `test_db_default`
+**Prepare data separately from a test session.** Inspect `GET /api/v1/projects/alpha?fresh=1` for
+`test_db_default`, `test_db_kinds`, deployment times and available archives. For media use
+`GET /api/v1/media-sets?project=alpha`. Reuse an existing snapshot when a check only needs
+the screen layout. A check of a recently changed record needs data from after the change.
+
+To fetch a missing or stale archive, send `POST /api/v1/projects/alpha/backups/refresh` with
+`{"environment":"stage","kind":"db-short"}`. The archive stays on the server. No test session starts.
+
+| Kind | Content | How to confirm completion |
+|---|---|---|
+| `db-short` | Registry dump, including the structure of skipped tables | Follow `job.poll` and check the short or fresh series |
+| `db` | All database tables | Follow `job.poll` and check the full or fresh-full series |
+| `files` | Configured backup paths | Follow `job.poll` and check the files series |
+| `media` | The environment's test media set | Check `GET /api/v1/media-sets?project=alpha` for the selected set |
+
+Database and files requests use the local on-demand backup worker with `--fresh --no-reuse`.
+Check timestamps before requesting a new copy. An explicit refresh bypasses the normal
+30-minute reuse window. After the job exits with code zero, verify the new timestamp.
+A files archive stays separate from test media and is never unpacked into a test session.
+
+To load an archive, send a separate `POST /api/v1/test-sessions` with
+`{"project":"alpha","db":"backup:stage","db_kind":"db-short"}` or run
+`bin/ops-cli create alpha --db backup:stage --db-kind db-short`. The Tests page has the same
+source and content choices. The source selects the environment and `db_kind` selects
+the newest matching file by its UTC start time. A missing match returns `409 no_backup`.
+No timestamp or filename is accepted as a selector. Session creation never orders a backup.
+
+`db_kind=db` requires setup capability `test-backup-kind-v1`. It includes rows normally
+skipped by the registry. The project's anonymisation and after-import steps still apply.
+Without `db_kind` the original behaviour remains, including the registry filter even on a
+full file. A fixed data set cannot take `db_kind`. A reset uses the session's own copy and import mode.
+
+**Check the backup over SSH.** The projects API exposes `test_db_default`
 (`backup:<env>`, `dataset:<name>` or null). For a backup, compare the start of the dump with the later of
 the delivery and the environment's `last_successful_deploy.at`. The filename records the start in UTC.
 `newest_at` is the file modification time and can be later than a deployment that started during the dump.
@@ -2505,6 +2537,8 @@ schemas):
 
 | Method, path | Needs | Answer |
 |---|---|---|
+| `POST /projects/{project}/backups/refresh` | projects: manage, also testenv: manage for media | `{"environment":"stage","kind":"db-short"}`. Returns `202` with a job or a media set. |
+| `GET /projects/{project}/backups/refresh/{job}` | projects: manage | Project-scoped job status, without command output. |
 | `GET /test-sessions` | testenv: view | `{"sessions": [Session…]}`: every project's sessions (each with `project`, `status`) |
 | `POST /test-sessions` | testenv: manage | `202 {"session": Session}` (status `creating`, or `pending_memory` with `"wait_for_memory": true` when RAM is full); `400`, `404`, `409`, `503` |
 | `GET /test-sessions/{id}` | testenv: view | `{"session": Session, "runs": [Run…]}` (each run with its `client_run_id`) |

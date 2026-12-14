@@ -97,7 +97,7 @@ NAME = re.compile(r'[a-z0-9][a-z0-9_-]*')
 SERIES = re.compile(r'(?=files-.*\.tar\.gz$|(?!files-).*\.sql\.gz$)(worker|full|fresh|fresh-full|files)-'
                     r'([a-z][a-z0-9]{1,15})-(\d{8}T\d{6})Z\.(?:sql|tar)\.gz')
 STAMP = '%Y%m%dT%H%M%S'
-USAGE = f"""Usage: {Path(sys.argv[0]).name} [--check] [--full | --files] [--fresh] [--progress] [PROJECT [ENV]]
+USAGE = f"""Usage: {Path(sys.argv[0]).name} [--check] [--full | --files] [--fresh [--no-reuse]] [--progress] [PROJECT [ENV]]
        {Path(sys.argv[0]).name} --set PROJECT ENV SERIES=FREQUENCY ... [--check]
        {Path(sys.argv[0]).name} --store-database [PROJECT [ENV]] [--check]
   (none)      every project under {PROJECTS} with env/stage.env, env/prod.env or the env file of an environment its
@@ -108,6 +108,7 @@ USAGE = f"""Usage: {Path(sys.argv[0]).name} [--check] [--full | --files] [--fres
   --full      every table's data, the full-<env> series (the weekly timer); keeps {KEEP_FULL}
   --fresh     the fresh-<env> series a developer asked for (bin/backup-pull); with --full fresh-full-<env>.
               Not made again while a backup with the same content is younger than {FRESH_REUSE // 60} minutes
+  --no-reuse  with --fresh PROJECT ENV, create a new local copy even if a recent one exists
   --files     not the database: the files BACKUP_FILE_PATHS lists (setup's make files-backup), the files-<env> series
               (the files timer), of every environment that has the setting; 7 daily + 4 weekly kept. With --fresh
               (bin/backup-pull) not made again while one is younger than {FRESH_REUSE // 60} minutes
@@ -895,7 +896,7 @@ def say(text, error=False):
 
 
 # --- One backup, run as the setup account --------------------------------------------------------
-def job(name, environment, kind='daily', progress=False, keep_daily=False):
+def job(name, environment, kind='daily', progress=False, keep_daily=False, no_reuse=False):
     """keep_daily: rotate the full series daily + weekly (its policy is db-full=daily). The caller decides: it reads
     backup-policy.conf as root, where this account may not."""
     if os.geteuid() == 0:
@@ -918,11 +919,13 @@ def job(name, environment, kind='daily', progress=False, keep_daily=False):
     requested = time.time()
     with locked(backups, environment, kind):
         previous, modified = newest_backup(backups, environment, kind)
-        if kind.startswith('fresh') and previous and modified >= requested - FRESH_REUSE:
+        if kind.startswith('fresh') and not no_reuse and previous and modified >= requested - FRESH_REUSE:
             say(f'==> {name} {environment}: {previous.name} is {int((time.time() - modified) // 60)} min old; '
                 f'used instead of a new {kind} backup')
             return 0
         target = backups / file_name(kind, environment, stamp())
+        if no_reuse and (target.exists() or target.is_symlink()):
+            raise Refused('A backup already exists for this second. Retry with a new start time.')
         say(f'==> {name} {environment}: backing up into {target}')
         expected = previous.stat().st_size if previous else 0
         with Progress(backups, expected, progress):
@@ -1156,7 +1159,7 @@ def child_environment(name, environment, kind='daily'):
     return env
 
 
-def run(jobs, progress=False):
+def run(jobs, progress=False, no_reuse=False):
     failed = []
     for name, environment, kind in jobs:
         try:
@@ -1170,6 +1173,8 @@ def run(jobs, progress=False):
             options = {key: value for key, value in as_account().items() if key in ('user', 'group', 'extra_groups')}
         command = [sys.executable, os.path.realpath(__file__), '--job', name, environment, kind,
                    *(['--progress'] if progress else []), *(['--keep-daily'] if keeps_daily(name, environment, kind) else [])]
+        if no_reuse:
+            command.append('--no-reuse')
         process = subprocess.Popen(command, env=env, cwd=str(PROJECTS / name),
                                    start_new_session=True, stdout=sys.stderr if progress else None, **options)
         timeout = FULL_TIMEOUT if 'full=1' in KINDS[kind][1] else JOB_TIMEOUT
@@ -1408,11 +1413,12 @@ def store_database(arguments, checking):
 
 
 def main(arguments):
-    checking = full = fresh = files = progress = False
+    checking = full = fresh = files = progress = no_reuse = False
     positional = []
     if arguments[:1] == ['--job'] and len(arguments) >= 4 and len(set(arguments[4:])) == len(arguments[4:]) \
-            and set(arguments[4:]) <= {'--progress', '--keep-daily'}:
-        return job(*arguments[1:4], progress='--progress' in arguments[4:], keep_daily='--keep-daily' in arguments[4:])
+            and set(arguments[4:]) <= {'--progress', '--keep-daily', '--no-reuse'}:
+        return job(*arguments[1:4], progress='--progress' in arguments[4:], keep_daily='--keep-daily' in arguments[4:],
+                   no_reuse='--no-reuse' in arguments[4:])
     if '--store-database' in arguments:
         rest = [argument for argument in arguments if argument not in ('--store-database', '--check')]
         if arguments.count('--store-database') > 1 or '--set' in arguments or len(rest) > 2 or \
@@ -1433,6 +1439,8 @@ def main(arguments):
             full = True
         elif argument == '--fresh':
             fresh = True
+        elif argument == '--no-reuse':
+            no_reuse = True
         elif argument == '--files':
             files = True
         elif argument == '--progress':
@@ -1450,6 +1458,9 @@ def main(arguments):
             pwd.getpwnam(ACCOUNT)
         except KeyError:
             raise Refused(f'No account {ACCOUNT}; run bin/prepare-host first') from None
+    if no_reuse and (not fresh or len(positional) != 2):
+        say('--no-reuse requires --fresh PROJECT ENV', error=True)
+        return 64
     if files and full:
         say('--files backs up files, not the database: no --full with it', error=True)
         return 64
@@ -1478,7 +1489,7 @@ def main(arguments):
     if not jobs:
         say('==> Nothing to back up in this run: the backup policy skips every environment or none is due')
         return unset
-    return (check(jobs) if checking else run(jobs, progress)) or unset
+    return (check(jobs) if checking else run(jobs, progress, no_reuse)) or unset
 
 
 if __name__ == '__main__':
