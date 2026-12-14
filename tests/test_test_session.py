@@ -4641,7 +4641,7 @@ class ResetDbTest(Base):
         self.reset(session)  # again: counted
         self.assertEqual(self.ts.find_session(session["id"])["db_resets"], 2)
 
-    def test_reset_db_restarts_php_fpm_and_mysql_before_test_prepare(self):
+    def test_reset_stops_php_until_test_prepare_starts_the_loaded_shop(self):
         session = self.ready(framework=True)
         project_name = f"{self.ts.session_name(session)}-test"
         fake_containers = [
@@ -4649,20 +4649,45 @@ class ResetDbTest(Base):
             {"name": f"{project_name}-php-fpm", "status": "running", "restarts": "0", "oom": False, "exit": "0", "started": ""},
             {"name": f"{project_name}-mock", "status": "running", "restarts": "0", "oom": False, "exit": "0", "started": ""},
         ]
-        restarted = []
+        commands = []
 
         def fake_run_logged(log, command, **kwargs):
-            restarted.append(command)
+            commands.append(command)
             return 0
 
+        def make(log, app, target, *arguments, **kwargs):
+            commands.append([target])
+            return self.fake_make(log, app, target, *arguments, **kwargs)
+
         self.ts.reset_db(session["id"], "token:agent")
-        with patch.object(self.ts, "make", self.fake_make), \
+        with patch.object(self.ts, "make", make), \
              patch.object(self.ts, "stack_containers", return_value=fake_containers), \
              patch.object(self.ts, "run_logged", side_effect=fake_run_logged):
             self.ts.reset_db_worker(session["id"])
-        self.assertEqual(restarted, [
-            ["docker", "restart", "--time", "10", f"{project_name}-php-fpm", f"{project_name}-mysql-8.0.46"],
-        ], "php-fpm first, then mysql, excluding mock")
+        self.assertEqual(commands, [
+            ["docker", "stop", "--time", "10", f"{project_name}-php-fpm"],
+            ["docker", "restart", "--time", "10", f"{project_name}-mysql-8.0.46"],
+            ["test-prepare"],
+            ["autotest-prepare"],
+        ])
+
+    def test_reset_stops_on_a_failed_php_stop_before_restarting_the_database(self):
+        self.ts.SESSIONS.mkdir(parents=True, exist_ok=True)
+        stack = [{"name": "alpha-test-php-fpm"}, {"name": "alpha-test-mariadb"}]
+        with patch.object(self.ts, "stack_containers", return_value=stack), \
+                patch.object(self.ts, "run_logged", return_value=1) as command:
+            with self.assertRaisesRegex(RuntimeError, "stop.*php-fpm"):
+                self.ts.quiesce_db_containers(self.ts.SESSIONS / "log", "alpha-test")
+        self.assertEqual(command.call_count, 1)
+
+    def test_reset_only_restarts_the_database_in_the_selected_stack(self):
+        self.ts.SESSIONS.mkdir(parents=True, exist_ok=True)
+        stack = [{"name": "alpha-test-mariadb"}, {"name": "beta-test-php-fpm"}, {"name": "alpha-test-mock"}]
+        with patch.object(self.ts, "stack_containers", return_value=stack), \
+                patch.object(self.ts, "run_logged", return_value=0) as command:
+            self.ts.quiesce_db_containers(self.ts.SESSIONS / "log", "alpha-test")
+        self.assertEqual(command.call_count, 1)
+        self.assertEqual(command.call_args.args[1], ["docker", "restart", "--time", "10", "alpha-test-mariadb"])
 
     def test_a_session_without_the_framework_or_an_older_setup_skips_autotest_prepare(self):
         session = self.ready()

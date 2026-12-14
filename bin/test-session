@@ -4091,22 +4091,26 @@ def stored_source(data, content, place, log):
 
 
 def quiesce_db_containers(log, project_name):
-    """Before reset-db runs make test-prepare: restart php-fpm and the database container so runaway PHP workers or
-    long-running MySQL queries holding metadata locks cannot stall DROP/CREATE DATABASE or the SQL import."""
+    """Keep PHP stopped through the import. test-prepare starts the shop after the database is loaded."""
     containers = stack_containers(project_name) or []
     prefix = f'{project_name}-'
-    targets = []
+    php, databases = [], []
     for item in containers:
         name = item.get('name') or ''
-        suffix = name[len(prefix):] if name.startswith(prefix) else name
-        if suffix.startswith(('php-fpm', 'mysql', 'mariadb')):
-            targets.append(name)
-    if not targets:
-        return
-    # Restart php-fpm first so no new queries hit the database while it restarts.
-    targets.sort(key=lambda n: 0 if 'php-fpm' in n else 1)
-    say(log, f'database reset: restarting {", ".join(targets)} to clear busy queries and locks')
-    run_logged(log, ['docker', 'restart', '--time', '10', *targets], env=child_environment(), timeout=120)
+        if not name.startswith(prefix):
+            continue
+        suffix = name[len(prefix):]
+        if suffix.startswith('php-fpm'):
+            php.append(name)
+        elif suffix.startswith(('mysql', 'mariadb')):
+            databases.append(name)
+    # A running PHP service makes the loader execute policy and cache commands against the old application mount.
+    # The database still needs a restart to release metadata locks held by earlier queries.
+    for action, targets in (('stop', php), ('restart', databases)):
+        if targets:
+            say(log, f'database reset: {action} {", ".join(targets)} before import')
+            if run_logged(log, ['docker', action, '--time', '10', *targets], env=child_environment(), timeout=120):
+                raise RuntimeError(f'could not {action} {", ".join(targets)} before import')
 
 
 def prepare_failure(text):
