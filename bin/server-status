@@ -613,6 +613,9 @@ def project(build_root, errors):
     # the UI offers and which project variables setup forwards to the deploy scripts (setup 6).
     entry['pipelines'] = pipelines_file(directory)
     common = {**parse_env(read_text(directory / 'env/common.env'))}
+    source = common.get('TEST_DB_DEFAULT', '')
+    if re.fullmatch(r'dataset:[a-z0-9][a-z0-9_-]{0,63}|backup:[a-z][a-z0-9]{1,15}', source):
+        entry['test_db_default'] = source
     entry['project_name'] = common.get('PROJECT_NAME') if NAME.fullmatch(common.get('PROJECT_NAME', '')) else name
     # The deploy target bin/add-project registered: target.env for both, target.<env>.env for one.
     environments = registered_environments(build_root, directory)

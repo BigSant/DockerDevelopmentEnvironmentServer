@@ -6,6 +6,7 @@ Reads OPS_URL and OPS_TOKEN from CLI flags (--url / --token), environment variab
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import http.client
 import json
 import math
@@ -13,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import subprocess
 import sys
 import time
 import urllib.error
@@ -629,6 +631,75 @@ def add_playwright_options(parser):
     parser.add_argument('--specs-ref', help='Environment repo ref for project specs (tests/playwright, config/playwright)')
 
 
+def ensure_db(options):
+    """Wait for a registry backup without transferring it or changing the server's backup policy."""
+    project, env = options.project, options.environment
+    if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}', project) or not re.fullmatch(r'[a-z][a-z0-9]{1,15}', env):
+        raise RuntimeError('Invalid project or environment')
+    try:
+        since = datetime.fromisoformat(options.since.removesuffix('Z') + ('+00:00' if options.since.endswith('Z') else ''))
+    except ValueError:
+        raise RuntimeError('Expected an ISO 8601 timestamp') from None
+    if since.tzinfo is None or since > datetime.now(timezone.utc):
+        raise RuntimeError('Expected a past timestamp with a time zone')
+    try:
+        lines = Path(options.backup_config).expanduser().read_text(encoding='utf-8').splitlines()
+    except (OSError, UnicodeError):
+        raise RuntimeError('Cannot read the backup connection settings') from None
+    settings = {}
+    for line in lines:
+        name, sep, value = line.partition('=')
+        if sep and name in ('BACKUP_SSH', 'BACKUP_SSH_KEY'):
+            settings[name] = value.strip().strip("'\"")
+    target = settings.get('BACKUP_SSH', '')
+    if not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]*@[a-zA-Z0-9_.-]+', target):
+        raise RuntimeError('Expected BACKUP_SSH=user@host')
+    ssh = ['ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=15']
+    if settings.get('BACKUP_SSH_KEY'):
+        ssh.extend(['-o', 'IdentitiesOnly=yes', '-i', str(Path(settings['BACKUP_SSH_KEY']).expanduser())])
+
+    def request(verb):
+        try:
+            answer = subprocess.run([*ssh, target, f'{verb} {project} {env}'], stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=1800 if verb == 'fresh' else 30)
+        except (OSError, subprocess.TimeoutExpired, UnicodeError):
+            raise RuntimeError(f'Backup {verb} failed or timed out') from None
+        if answer.returncode:
+            missing = f'setup-server-backup-pull: no {env} backup of {project} yet'
+            if verb == 'info' and answer.returncode == 65 and missing in answer.stderr.splitlines():
+                return None
+            raise RuntimeError(f'Backup {verb} refused or unavailable')
+        # A pre-deploy dump is visible to info but cannot be selected by a test session.
+        if verb == 'info' and re.fullmatch(rf'{project}-{env}-\d{{8}}T\d{{6,}}\.sql\.gz \d+', answer.stdout.strip()):
+            return None
+        match = re.fullmatch(rf'(?:worker|fresh)-{env}-(\d{{8}}T\d{{6}}Z)\.sql\.gz ([1-9]\d*)', answer.stdout.strip())
+        if not match:
+            raise RuntimeError('Unexpected backup metadata')
+        try:
+            started = datetime.strptime(match[1], '%Y%m%dT%H%M%SZ').replace(tzinfo=timezone.utc)
+        except ValueError:
+            raise RuntimeError('Invalid backup timestamp') from None
+        if started > datetime.now(timezone.utc):
+            raise RuntimeError('Backup timestamp is in the future')
+        return started
+
+    started = request('info')
+    refresh = started is None or started < since
+    if refresh:
+        if options.check:
+            raise RuntimeError('A newer backup is required')
+        started = request('fresh')
+        if started < since:
+            raise RuntimeError('The server reused a backup older than requested')
+    result = {'project': project, 'db': f'backup:{env}', 'created_at': started.strftime('%Y-%m-%dT%H:%M:%SZ'),
+              'refreshed': refresh}
+    if options.json:
+        dump_json(result)
+    else:
+        print(project, result['db'], result['created_at'])
+    return 0
+
+
 def cmd_backups(url, token, options):
     args = options.arguments or ['status']
     if args == ['overview']:
@@ -664,6 +735,13 @@ def build_parser():
                                         'send, queue, history, retry, cancel or verify. Add --check to preview.')
     backup.add_argument('arguments', nargs=argparse.REMAINDER)
     backup.set_defaults(func=cmd_backups)
+
+    ensure = sub.add_parser('ensure-db', help='Ensure a recent registry backup on the server over backup SSH')
+    ensure.add_argument('project')
+    ensure.add_argument('environment')
+    ensure.add_argument('--since', required=True, help='Minimum backup start time, ISO 8601 with offset')
+    ensure.add_argument('--backup-config', required=True, help='Path to the setup .env.backup connection settings')
+    ensure.add_argument('--check', action='store_true', help='Only inspect the current backup')
 
     s = sub.add_parser('sessions', help='List test sessions')
     s.add_argument('--project', help='Filter by project name')
@@ -760,6 +838,8 @@ def build_parser():
 def main(argv=None):
     options = build_parser().parse_args(argv)
     try:
+        if options.command == 'ensure-db':
+            return ensure_db(options)
         url, token = resolve_connection(options)
         return options.func(url, token, options)
     except ApiError as err:

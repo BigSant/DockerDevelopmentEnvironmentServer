@@ -1846,6 +1846,23 @@ anonymises it is the project's `TEST_ANONYMIZE` (`off` by default; `contacts`, `
 the BO/FO test accounts `@example.test` addresses. Without `db` the project's `TEST_DB_DEFAULT` (its
 `env/common.env`, e.g. `backup:stage`) is used. The session (`show`, the UI's session page, the API's `db_backup`)
 names the file and when it was made; no backup of that environment is `409 no_backup`.
+
+**Check the backup before creating a session.** The projects API exposes `test_db_default`
+(`backup:<env>`, `dataset:<name>` or null). For a backup, compare the start of the dump with the later of
+the delivery and the environment's `last_successful_deploy.at`. The filename records the start in UTC.
+`newest_at` is the file modification time and can be later than a deployment that started during the dump.
+For example, to prepare a project whose default is `backup:stage`, use the same local SSH settings as `make db-pull`.
+
+```bash
+bin/ops-cli --json ensure-db alpha stage --since 2026-09-10T12:30:00Z --backup-config /path/to/setup/docker/.env.backup
+```
+
+This command uses the backup key's `info` and, only if necessary, `fresh` permissions.
+It waits for a registry backup without downloading a dump, ordering a full backup or scheduling a remote copy.
+Add `--check` for a read-only check. A missing grant, a timeout or reuse of a recent backup older than
+the cutoff returns a nonzero exit. Wait for the reuse interval before trying again. Confirm the session's
+`db_backup.created_at` before running tests. A committed dataset needs no backup.
+
 **A project without that environment's target here** (its STAGE deploys elsewhere, so no nightly backup) gets one
 with `sudo bin/backup-import --project NAME --env stage FILE.sql.gz` (`--check` first; `--time YYYYMMDDTHHMMSS`
 when the file's time is not the dump's): a complete gzip whose start is SQL, stored as the build root's account as
