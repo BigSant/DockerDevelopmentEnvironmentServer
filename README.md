@@ -2010,7 +2010,10 @@ create is running too, so a destroy or the timer stops it.
   where it is) and a background worker, in the same `setup_server_tests.slice` scope as every test command, does what the
   create did to the database, in this order: waits while a setup update holds new work (`db_reset_step: setup-update`);
   on a remote test target copies setup there; builds the images first only when setup changed since the session was made
-  (`make build`, as the create does); `make test-prepare` with the source the create loaded (the session's own copy of
+  (`make build`, as the create does). It stops the session's PHP workers before restarting the database to release locks.
+  If either command fails, the reset stops before importing. PHP stays stopped until the loaded shop starts, so the import
+  cannot run policy or cache commands inside a worker from the previous copy. The worker runs `make test-prepare`
+  with the source the create loaded (the session's own copy of
   its DB backup, or the data set) and its media set, which reloads the database and runs setup's after-import SQL (common,
   the environment's, `after-import/test`, the project's own), the one-time scripts and the after-load scripts; `make
   autotest-prepare` for a session with the shared test framework (fresh accounts, the attestation and markers) and sets
