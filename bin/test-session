@@ -3676,22 +3676,36 @@ def observed_of(containers, started, until):
             seen = sorted({f"created on {when} from '{source}'" for when, source in SMARTY_HEADER.findall(output)})
             found[OBSERVED_TEMPLATES] = newest_bytes(seen)
     if mock:
-        output = docker_output(['exec', mock, 'curl', '-s', 'http://localhost:8080/__admin/requests'])
+        # A session can retain many earlier runs, including their response bodies.
+        since = utc(started).replace('Z', '.000Z')
+        output = docker_output(['exec', mock, 'curl', '-fsS', f'http://localhost:8080/__admin/requests?since={since}'])
         try:
             answer = json.loads(output) if output else None
         except ValueError:
             answer = None
-        if isinstance(answer, dict):
-            kept = []
-            for item in answer.get('requests') or []:
-                request = (item or {}).get('request') or {}
+        if isinstance(answer, dict) and isinstance(answer.get('requests'), list):
+            payload = bytearray(b'{"requests":[')
+            end = b'],"note":"No headers or bodies. Tests may reset the journal during a run.","truncated":'
+            for index, item in enumerate(answer['requests']):
+                if not isinstance(item, dict):
+                    return found
+                request = item.get('request')
                 stub = item.get('stubMapping') or {}
-                kept.append({'request': {key: request.get(key) for key in ('method', 'host', 'loggedDateString')} | {
-                                 'url': redact(str(request.get('url') or ''))},
-                             'wasMatched': item.get('wasMatched'),
-                             'stubMapping': {key: stub[key] for key in ('id', 'name') if stub.get(key)}})
-            found[OBSERVED_JOURNAL] = json.dumps({'requests': kept, 'note': 'reduced: no headers or bodies; the tests may '
-                                                  'have reset the journal while the run went on'}).encode()[:OBSERVED_BYTES]
+                if not isinstance(request, dict) or not isinstance(stub, dict):
+                    return found
+                entry = {'request': {key: request.get(key) for key in ('method', 'host', 'loggedDateString')} | {
+                             'url': redact(str(request.get('url') or ''))},
+                         'wasMatched': item.get('wasMatched'),
+                         'stubMapping': {key: stub[key] for key in ('id', 'name') if stub.get(key)}}
+                row = json.dumps(entry).encode()
+                separator = b',' if index else b''
+                if len(payload) + len(separator) + len(row) + len(end) + len(b'false}') > OBSERVED_BYTES:
+                    end += b'true}'
+                    break
+                payload.extend(separator + row)
+            else:
+                end += b'false}'
+            found[OBSERVED_JOURNAL] = bytes(payload + end)
     return found
 
 

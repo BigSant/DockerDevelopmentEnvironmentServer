@@ -5233,6 +5233,26 @@ class ShopLogsTest(Base):
         self.assertTrue(answer["files"][0]["truncated"])
         self.assertEqual(answer_of("--manage", "--level=nope")["status"], 400)
 
+    def test_mock_observation_requests_only_the_current_run(self):
+        containers = [{"name": "alpha-test-mock"}]
+        with patch.object(self.ts, "docker_output", return_value='{"requests": []}') as read:
+            found = self.ts.observed_of(containers, 3600, 3700)
+        self.assertTrue(read.call_args.args[0][-1].endswith("/requests?since=1970-01-01T01:00:00.000Z"))
+        self.assertEqual(json.loads(found[self.ts.OBSERVED_JOURNAL])["requests"], [])
+        for reply in (None, "invalid", "{}", '{"errors": []}', '{"requests": "failed"}'):
+            with self.subTest(reply=reply), patch.object(self.ts, "docker_output", return_value=reply):
+                self.assertEqual(self.ts.observed_of(containers, 3600, 3700), {})
+
+    def test_mock_observation_keeps_complete_entries_at_the_size_limit(self):
+        rows = [{"request": {"method": "GET", "url": path}} for path in ("/latest", "/" + "a" * 800)]
+        with patch.object(self.ts, "docker_output", return_value=json.dumps({"requests": rows})), \
+                patch.object(self.ts, "OBSERVED_BYTES", 512):
+            payload = self.ts.observed_of([{"name": "alpha-test-mock"}], 3600, 3700)[self.ts.OBSERVED_JOURNAL]
+        self.assertLessEqual(len(payload), 512)
+        journal = json.loads(payload)
+        self.assertTrue(journal["truncated"])
+        self.assertEqual([row["request"]["url"] for row in journal["requests"]], ["/latest"])
+
     def test_every_run_keeps_what_it_reached_as_observed_artifacts(self):
         shutil.rmtree(self.ts.SESSIONS / "alpha")
         session, _ = self.ready_session()

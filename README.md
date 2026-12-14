@@ -2115,9 +2115,12 @@ session's next runs **wait in its queue** (below); one at a time per project for
   runs' files first): `observed-access.log` – the shop proxy's access lines logged between the run's start and end, static
   files (CSS, JS, images, fonts) left out, each line redacted as a shop log line; `observed-templates.txt` – one line
   `created on <time> from '<source .tpl>'` per compiled Smarty template of the copy (the whole session so far: a template
-  is compiled once); `observed-mock-journal.json` – the mock's request journal as `{"requests": [{"request": {method,
+  is compiled once). For `observed-mock-journal.json`, the collector asks the mock for requests since two seconds before
+  the run started. This keeps earlier runs' response bodies out of the transfer. The file contains `{"requests": [{"request": {method,
   host, url, loggedDateString}, wasMatched, stubMapping: {id, name}}]}`, without headers or bodies and with secret query
-  values redacted (the tests may reset the journal while a run goes on, so it can be partial). Each is at most 32 MiB
+  values redacted. Tests may reset the journal while a run goes on. The collector keeps whole entries in the order
+  returned and sets `truncated` to true if the next entry would exceed the size limit. An unreadable journal or an error
+  response produces no journal artifact. A valid empty journal records zero requests. Each artifact is at most 32 MiB
   (the newest lines), best effort (a source that cannot be read is left out; it never changes the run's outcome), and
   read only with "manage", like `shop-logs.txt`.
 - **Everything of a run through the API** (what a runner reads; the pages show the same). `GET /runs/{id}` carries a
