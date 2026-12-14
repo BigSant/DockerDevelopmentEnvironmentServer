@@ -147,7 +147,7 @@ def retry_poll(error, identifier, failures, deadline, quiet):
 def cmd_session_change(url, token, options):
     creating = options.command == 'create'
     if creating:
-        body = {key: getattr(options, key) for key in ('project', 'db', 'env_ref', 'shop_ref', 'ttl_minutes')
+        body = {key: getattr(options, key) for key in ('project', 'db', 'env_ref', 'shop_ref', 'ttl_minutes', 'mock_memory_mb')
                 if getattr(options, key) is not None}
         body['client_run_id'] = options.client_run_id if options.client_run_id is not None else 'ops-' + secrets.token_hex(12)
         if options.wait_for_memory:
@@ -648,6 +648,7 @@ def build_parser():
     create.add_argument('--shop-ref', help='Shop branch, tag or commit')
     create.add_argument('--ttl-minutes', type=int, help='Session lifetime in minutes')
     create.add_argument('--client-run-id', help='Idempotency key (default: generate a fresh key)')
+    create.add_argument('--mock-memory-mb', type=int, help='Minimum mock memory for this session (64-2048 MB)')
     create.add_argument('--wait-for-memory', action='store_true', help='Queue the session if RAM is full')
     destroy = sub.add_parser('destroy', help='Destroy a session, cancelling its pending and active runs')
     destroy.add_argument('sid', help='Session id (ts-...)')

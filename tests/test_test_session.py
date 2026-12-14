@@ -707,6 +707,29 @@ class GateTest(Base):
         self.assertEqual(self.ts.session_memory_mb(limits), 3424 + 512 + 1024, "the doctrine runner (512 MB) counts")
         self.assertEqual(self.ts.session_budget(limits), (4960, 8.75))
 
+    def test_mock_floor_is_counted_before_placement_and_survives_queue_promotion(self):
+        for bad in (1, 2049, True, '1024'):
+            self.refused(400, self.ts.create, self.options(mock_memory_mb=bad))
+        self.config("TEST_MOCK_MEMORY_MB=512\n")
+        default = self.ts.host_settings('local')
+        self.assertEqual(self.ts.creation_limits('local', 128), default)
+        raised = self.ts.creation_limits('local', 1536)
+        self.assertEqual(self.ts.session_memory_mb(raised), self.ts.session_memory_mb(default) + 1024)
+        self.assertIn("MOCK_MEMORY=1536m\n", self.ts.session_env(raised, self.root / "content"))
+        memory = self.root / "proc/meminfo"
+        available = self.ts.session_memory_mb(default) + default['TEST_SESSION_RESERVE_MB'] + 100
+        memory.write_text(f"MemAvailable: {available * 1024} kB\n")
+        item, _ = self.ts.create(self.options(mock_memory_mb=1536, wait_for_memory=True))
+        self.assertEqual((item['status'], item['mock_memory_mb']), ('pending_memory', 1536))
+        self.ts.reconcile_pending_sessions(None)
+        self.assertEqual(self.ts.find_session(item['id'])['status'], 'pending_memory')
+        memory.write_text("MemAvailable: 30000000 kB\n")
+        self.ts.reconcile_pending_sessions(None)
+        promoted = self.ts.find_session(item['id'])
+        self.assertEqual((promoted['status'], promoted['memory_mb']), ('creating', self.ts.session_memory_mb(raised)))
+        self.assertEqual(self.ts.creation_limits('local', promoted['mock_memory_mb']), raised)
+        self.assertEqual(self.ts.host_settings('local'), default)
+
     def test_the_operator_sets_the_memory_of_every_session_service_and_the_gate_counts_it(self):
         text = self.ts.session_env(self.ts.settings(), self.root / "content")
         for line in ("MAILPIT_MEMORY=256m\n", "MOCK_MEMORY=1024m\n", "PHP_MEMORY=512m\n", "DATABASE_MEMORY=768m\n"):
