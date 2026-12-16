@@ -1261,10 +1261,27 @@ def ssh_command(script, tty=False):
     return ['ssh', *SSH_OPTIONS, *(['-tt'] if tty else []), HOST['ssh'], script]
 
 
+def dropped_handshake(code, diagnostic):
+    return code == 255 and diagnostic.startswith(
+        ('kex_exchange_identification: Connection closed by remote host',
+         'kex_exchange_identification: read: Connection reset by peer'))
+
+
+def ssh_capture(command, timeout):
+    """Retry a dropped handshake only. A lost session after login can have executed its command."""
+    for delay in (0, 1, 3):
+        if delay:
+            time.sleep(delay)
+        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, env=child_environment())
+        if not dropped_handshake(result.returncode, result.stderr):
+            break
+    return result
+
+
 def ssh_answer(script, timeout=60):
     """(exit code, output) of script on the remote test target; 255 when it cannot be reached."""
     try:
-        result = subprocess.run(ssh_command(script), capture_output=True, text=True, timeout=timeout, env=child_environment())
+        result = ssh_capture(ssh_command(script), timeout)
     except (OSError, subprocess.TimeoutExpired) as error:
         return 255, str(error)
     return result.returncode, result.stdout if result.returncode == 0 else (result.stderr or result.stdout)
@@ -1428,7 +1445,8 @@ def probe_host(remote):
     if not remote:
         host_separation()
         require_engine()
-        return available_mb(), free_disk_mb(), os.getloadavg()[0] / (os.cpu_count() or 1)
+        cores = os.cpu_count() or 1
+        return available_mb(), free_disk_mb(), os.getloadavg()[0] / cores, cores
     remote_separation(remote)
     host = remote['host']
     # One round trip per host. A missing measurement or tool disqualifies this host only.
@@ -1445,8 +1463,7 @@ awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo
 df -Pm "$dir" "$root" | awk 'NR > 1 {print $4}'
 cut -d' ' -f1 /proc/loadavg
 getconf _NPROCESSORS_ONLN""" % shlex.quote(remote['path'])
-    result = subprocess.run(['ssh', *SSH_OPTIONS, remote['ssh'], script], capture_output=True, text=True,
-                            timeout=12, env=child_environment())
+    result = ssh_capture(['ssh', *SSH_OPTIONS, remote['ssh'], script], timeout=12)
     lines = result.stdout.splitlines()
     if result.returncode or len(lines) != 6:
         raise Refusal(503, f'{host}: check SSH, Docker, rsync, make, python3, git and the writable test directory',
@@ -1456,7 +1473,7 @@ getconf _NPROCESSORS_ONLN""" % shlex.quote(remote['path'])
     if (not all(value.isdecimal() for value in (memory, disk, docker_disk, cores)) or not int(cores)
             or not re.fullmatch(r'[0-9]{1,10}(?:\.[0-9]+)?', load)):
         raise Refusal(503, f'{host}: invalid memory, disk or load reading', 'gate_unknown')
-    return int(memory), min(int(disk), int(docker_disk)), float(load) / int(cores)
+    return int(memory), min(int(disk), int(docker_disk)), float(load) / int(cores), int(cores)
 
 
 def probe_hosts(hosts):
@@ -1482,10 +1499,10 @@ def check_host(project=None):
         if isinstance(result, Refusal):
             checks = [{'name': 'host', 'ok': False, 'detail': result.answer['error']}]
         else:
-            memory, disk, load = result
+            memory, disk, load, cores = result
             checks = [{'name': key, 'ok': True, 'detail': detail} for key, detail in (
                 ('separation', 'permitted for test sessions'), ('docker', 'Docker 28.2+'),
-                ('memory', f'{memory} MB available'), ('disk', f'{disk} MB free'), ('load', f'{load:.2f} per CPU'))]
+                ('memory', f'{memory} MB available'), ('disk', f'{disk} MB free'), ('load', f'{load:.2f} per CPU ({cores} CPUs)'))]
             if name != 'local':
                 checks.insert(0, {'name': 'ssh', 'ok': True, 'detail': 'SSH, tools and writable directory'})
         results.append({'host': name, 'checks': checks, 'ok': not isinstance(result, Refusal)})
@@ -1524,8 +1541,22 @@ def make(log, directory, target, *arguments, timeout=3600, run=None, quota=None,
                           timeout=timeout, run=run, quota=quota, record=record, interrupt=interrupt)
     if not sync_up(log, directory, send):
         return 1
-    code = run_logged(log, ssh_command(remote_make_script(directory, target, values), tty=True), env=child_environment(),
-                      timeout=timeout, run=run, record=record, interrupt=interrupt)
+    command = ssh_command(remote_make_script(directory, target, values), tty=True)
+    for attempt in range(2):
+        # Only the local SSH client's own diagnostics can establish that make never started.
+        with tempfile.NamedTemporaryFile() as diagnostic:
+            code = run_logged(log, ['ssh', '-E', diagnostic.name, *command[1:]], env=child_environment(),
+                              timeout=timeout, run=run, record=record, interrupt=interrupt)
+            error = diagnostic.read(4096).decode(errors='replace').strip()
+        if error:
+            say(log, error)
+        if attempt or not dropped_handshake(code, error):
+            break
+        time.sleep(1)
+        identifier = run or RECORDER.get('run')
+        if identifier and (read_json(run_dir(identifier) / 'run.json') or {}).get('status') not in ('running', 'queued'):
+            code = 130
+            break
     fetched = sync_down(log, directory, fetch)  # also after a stop: what an interrupted run reported
     if code in (124, 130):
         return code
@@ -2235,11 +2266,12 @@ def session_gates(limits, creating, memory=None, disk=None):
     memory_gate(needed, reserved, available=memory)
 
 
-def run_gates(limits, memory=None, workers=1):
+def run_gates(limits, memory=None, workers=1, capacity=None):
     """Before every run and snapshot, check its container memory and disk quota on the session host."""
     memory_gate(memory or limits['TEST_RUN_MEMORY_MB'], what=f'a run of {workers} worker{"s" if workers > 1 else ""} '
-                                                              f'({memory or limits["TEST_RUN_MEMORY_MB"]} MB)')
-    disk_gate(limits['TEST_RUN_DISK_MB'] + limits['TEST_RUN_ARTIFACTS_MB'], 'a run')
+                                                              f'({memory or limits["TEST_RUN_MEMORY_MB"]} MB)',
+                available=capacity[0] if capacity else None)
+    disk_gate(limits['TEST_RUN_DISK_MB'] + limits['TEST_RUN_ARTIFACTS_MB'], 'a run', disk=capacity[1] if capacity else None)
 
 
 # --- Sessions --------------------------------------------------------------------------------------
@@ -2802,7 +2834,7 @@ def choose_host(free, probes, records, wait, mock_memory_mb=None):
             errors.append(result)
             continue
         limits = creation_limits(name, mock_memory_mb)
-        memory, disk, load = result
+        memory, disk, load, cores = result
         resident = [item for item in records if session_host(item) == name and live_session(item)]
         creating = [item for item in resident if item['status'] == 'creating']
         needed = session_memory_mb(limits)
@@ -2823,10 +2855,16 @@ def choose_host(free, probes, records, wait, mock_memory_mb=None):
                 continue
         headroom = (memory - reserved - limits['TEST_SESSION_RESERVE_MB']) / max(needed, 1)
         slots = min(headroom, disk / space - len(creating)) if space else headroom
-        busy = sum(bool(item.get('active_run') or item['status'] in ('creating', 'pending_memory')
-                        or slot_holder(item['id'])) for item in resident)
-        score = slots / (1 + load + busy + len(resident) / 2) if slots > 0 else slots - busy - load
-        choices.append(((pending is None, score), remote, limits, pending))
+        base = run_cpus(limits, 1)
+        busy = 0
+        for item in resident:
+            held = slot_holder(item['id'])
+            if held or item.get('active_run') or item['status'] in ('creating', 'pending_memory'):
+                busy += (held or {}).get('cpus') or base
+        cpu_slots = cores / base
+        pressure = load + busy / cores + len(resident) / (2 * cpu_slots)
+        score = min(slots, cpu_slots) / (1 + pressure) if slots > 0 else slots - pressure
+        choices.append(((pending is None, load < 1 and busy < cores, score), remote, limits, pending))
     if choices:
         return max(choices, key=lambda item: item[0])[1:]
     if free.keys() - probes.keys():
@@ -5230,6 +5268,23 @@ def release_scope(data):
 # POST /runs while the session's run is active: the run waits (status queued, waiting) and starts in order once the
 # slot is free (start_queued: when a run ends, after a refusal by the gates on the next reconcile). Its gates and its
 # workers ("auto") are decided when it starts. A cancel removes a waiting run at once; the session's end cancels them.
+def queued_sessions(host=None):
+    """Visit each session once, oldest waiting run first, including other projects sharing a freed CPU budget."""
+    heads = {}
+    for path in RUNS.glob('*/run.json'):
+        data = read_json(path) or {}
+        sid = data.get('session')
+        if not data.get('waiting') or data.get('status') != 'queued' or not SESSION_ID.fullmatch(str(sid)) \
+                or not RUN_ID.fullmatch(str(data.get('id'))):
+            continue
+        if host is not None and session_host(data) != host:
+            continue
+        key = (float(data.get('queued_at') or 0), data['id'])
+        if sid not in heads or key < heads[sid]:
+            heads[sid] = key
+    return sorted(heads, key=heads.get)
+
+
 def waiting_runs(session_id):
     """The runs waiting in a session's queue, first first."""
     found = []
@@ -5336,7 +5391,7 @@ def session_php_profile(session, limits):
     }
 
 
-def auto_workers(data, session, limits=None):
+def auto_workers(data, session, limits=None, available=None):
     """(workers, why) of workers "auto": AUTO_WORKERS, AUTO_WORKERS_WIDE for the shared suites (project candidate only)
     or front-office project specs only; one less when MemAvailable of the session's host is under AUTO_LOW_MB or the
     session's previous run was OOM-killed or left the host under AUTO_DROP_MB; capped by the session's PHP_CPUS and
@@ -5349,7 +5404,8 @@ def auto_workers(data, session, limits=None):
         wide = 'front-office project specs only'
     base = AUTO_WORKERS_WIDE if wide else AUTO_WORKERS
     less = []
-    available = available_mb()
+    if available is None:
+        available = available_mb()
     where = session.get('host') or 'local'
     if available < AUTO_LOW_MB:
         less.append(f'MemAvailable {available} MB on {where} is under {AUTO_LOW_MB} MB')
@@ -5390,19 +5446,19 @@ def analysis_memory_mb(session, kind, limits):
     return max(limits['TEST_RUN_MEMORY_MB'], default)
 
 
-def run_sizing(data, session, limits):
+def run_sizing(data, session, limits, capacity=None):
     """(workers, memory MB, cpus, how "auto" chose or None, php note or None) of a session's run about to start, its
     gates checked on the session's host: "auto" takes as many of its workers as the memory gate allows (at least 1)."""
     workers = data.get('workers')
     if data.get('test_kind') in ('phpstan', 'psalm-taint'):
         memory = analysis_memory_mb(session, data['test_kind'], limits)
-        run_gates(limits, memory, 1)
+        run_gates(limits, memory, 1, capacity)
         return 1, memory, run_cpus(limits, 1), None, None
     if workers == 'auto':
-        chosen, why = auto_workers(data, session, limits)
+        chosen, why = auto_workers(data, session, limits, capacity[0] if capacity else None)
         for count in range(chosen, 0, -1):
             try:
-                run_gates(limits, run_memory_mb(limits, count), count)
+                run_gates(limits, run_memory_mb(limits, count), count, capacity)
             except Refusal as refusal:
                 if refusal.answer.get('reason') == 'memory' and count > 1:
                     continue
@@ -5412,7 +5468,7 @@ def run_sizing(data, session, limits):
             why['workers'] = count
             return count, run_memory_mb(limits, count), run_cpus(limits, count), why, None
     workers = int(workers or 1)
-    run_gates(limits, run_memory_mb(limits, workers), workers)
+    run_gates(limits, run_memory_mb(limits, workers), workers, capacity)
     php_note = None
     if workers > 1:
         profile = session_php_profile(session, limits)
@@ -5468,6 +5524,16 @@ def held_run(identifier):
     return not noted or bool(update_run(identifier, ('queued',), queue_note=None))
 
 
+def reserved_run_cpus(host):
+    """Read the slots under the run lock. A detached worker may not have set active_run yet."""
+    total = 0
+    for slot in (RUNS / 'active').glob('ts-*'):
+        held = slot_holder(slot.name)
+        if held and session_host(held) == host:
+            total += int(held.get('cpus') or 1)
+    return total
+
+
 def start_queued(session_id, new=None):
     """Start the first run waiting in a session's queue when the session's slot is free and it is prepared: its gates
     (on the session's host) and workers now, the slot, its worker. A refusal of the gates leaves it waiting (queue_note
@@ -5520,8 +5586,13 @@ def start_queued(session_id, new=None):
             cancel_queue(session_id, why, end_reason='session_ending')
             return None
     try:
+        host = session_host(session)
         with on_host(session.get('remote')):
-            workers, memory, cpus, why, php_note = run_sizing(head, session, limits)
+            capacity = probe_hosts({host: session.get('remote')})[host]
+            if isinstance(capacity, Refusal):
+                raise capacity
+            _, _, load, cores = capacity
+            workers, memory, cpus, why, php_note = run_sizing(head, session, limits, capacity)
     except Refusal as refusal:
         if head['id'] == new:
             raise
@@ -5541,6 +5612,22 @@ def start_queued(session_id, new=None):
         if not ended:
             path = run_dir(head['id']) / 'run.json'
             data = read_json(path) or {}
+            reserved = reserved_run_cpus(host)
+            room = cores - reserved
+            if load >= 1:
+                room = 0 if reserved else max(1, cores // 2)
+            if why and cpus > room and workers > 1:
+                before = workers
+                while workers > 1 and run_cpus(limits, workers) > room:
+                    workers -= 1
+                memory, cpus = run_memory_mb(limits, workers), run_cpus(limits, workers)
+                why.update(workers=workers, cpu_cap=f'{workers} of {before} on {host} ({reserved}/{cores} CPUs reserved, '
+                                                  f'load {load:.2f} per CPU)')
+            if reserved and cpus > room:
+                note = f'waiting for CPU on {host} ({reserved}/{cores} CPUs reserved, load {load:.2f} per CPU)'
+                if data.get('queue_note') != note:
+                    write_json(path, {**data, 'queue_note': note})
+                return None
             for key in ('waiting', 'preparing', 'queue_note'):
                 data.pop(key, None)
             data.update(workers=workers, memory_mb=memory, cpus=cpus, workers_auto=why, step='queued', dequeued_at=now())
@@ -6556,8 +6643,11 @@ def size_mb(text):
 
 def sample_resources(run_name, prefix):
     """{container: (memory MB, CPU %)} of the run's container and the session's (names starting with prefix), now."""
-    result = subprocess.run(['docker', 'stats', '--no-stream', '--format', '{{json .}}'], capture_output=True, text=True,
-                            timeout=60, env=child_environment())
+    command = ['docker', 'stats', '--no-stream', '--format', '{{json .}}']
+    if HOST.get('ssh'):
+        # A local Docker client on DOCKER_HOST=ssh:// opens a separate connection for every container.
+        command = ssh_command(shlex.join(command))
+    result = subprocess.run(command, capture_output=True, text=True, timeout=60, env=child_environment())
     found = {}
     for line in result.stdout.splitlines():
         try:
@@ -6747,9 +6837,9 @@ def finish_run_here(identifier):
                 session = find_session(data['session'])
                 if session.get('active_run') == identifier:
                     update_session(session['project'], session['id'], active_run=None)
-            # The next run of the session's queue (its gates on the session's host).
-            with contextlib.suppress(Refusal, OSError, RuntimeError, subprocess.SubprocessError):
-                start_queued(data['session'])
+            for sid in queued_sessions(session_host(data)):
+                with contextlib.suppress(Refusal, OSError, RuntimeError, subprocess.SubprocessError):
+                    start_queued(sid)
             with contextlib.suppress(Refusal, OSError):
                 idle_again(data['session'], settings())  # the last one: its idle time from now
 
@@ -7711,16 +7801,14 @@ def reconcile():
                 done.append(f'removed container {container}')
     done += remove_half_made_runs()
     # The sessions' queues: a run whose gates refused it before, or whose predecessor's worker died, starts now.
-    queues = {(read_json(path) or {}).get('session') for path in RUNS.glob('*/run.json')} if RUNS.is_dir() else set()
-    for session_id in sorted(item for item in queues if SESSION_ID.fullmatch(str(item))):
-        if waiting_runs(session_id):
-            try:
-                started = start_queued(session_id)
-            except (Refusal, RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
-                done.append(f'queue of {session_id}: {error}')
-            else:
-                if started:
-                    done.append(f'started {started} (queue of {session_id})')
+    for session_id in queued_sessions():
+        try:
+            started = start_queued(session_id)
+        except (Refusal, RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
+            done.append(f'queue of {session_id}: {error}')
+        else:
+            if started:
+                done.append(f'started {started} (queue of {session_id})')
     done += prune_runs(limits['TEST_RUNS_TOTAL_MB'] * 1024 * 1024)
     with locked(RUNS / '.lock'):  # the indexes, tombstones and slots: read and removed under the writers' lock
         for kind in ('clients', 'tombstones'):
