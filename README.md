@@ -1948,9 +1948,10 @@ permission to run tests, and measurable memory and disk capacity. Remote hosts a
 and a writable directory. Under the lock OPS checks the project and host reservations again. It ranks the
 remaining capacity in session units, discounting busy hosts by their one-minute load per CPU, active work and
 resident sessions. Creating sessions reserve their configured memory and disk. Ties follow pool order.
-`wait_for_memory` queues a session on one host only if no eligible host can start it immediately. It keeps
-that reservation until started or cancelled, even if a different host frees up first. A full disk
-cannot be bypassed this way. An unreachable host is skipped. When all probes fail, check Test settings.
+`wait_for_memory` queues a session only if no eligible host can start it immediately. The host shown while
+waiting is provisional. The timer checks the current pool again and can start the session on another
+eligible host. Once creation begins, the host stays fixed. A full disk cannot be bypassed by queueing.
+An unreachable host is skipped. When all probes fail, check Test settings.
 Use one canonical address per physical machine. Aliases for the same machine would count it twice.
 
 - *On a remote test target* the trusted clone, the specs and the shop code are made here as for a local session (the
@@ -2147,11 +2148,13 @@ limit with the time left, the queue's estimate and a warning when it does not fi
 create is running too, so a destroy or the timer stops it.
 - **Queueing a session when memory is full (`pending_memory`):** passing `"wait_for_memory": true` on `POST /test-sessions`
   (or ticking the *wait for memory if full* box in the Web UI) creates the session in `status: "pending_memory"` instead
-  of failing with `409 memory`. `reconcile` automatically promotes the oldest `pending_memory` session (FIFO per host) to
-  `creating` once sufficient RAM frees up. New sessions use another available host or join the back
-  of the queue if waiting was requested. A deployment of the oldest waiting project pauses promotion
-  on that host until it finishes. Other hosts continue independently. Without waiting, a queue can
-  still cause `409 memory` after RAM frees up. In that case `waiting_sessions` gives the number
+  of failing with `409 memory`. Each `reconcile` pass probes the configured pool once for waiting sessions,
+  then considers them oldest first. An older waiter keeps priority on its reserved host, including during
+  a deployment. A later waiter can still start on a different host where its project has no live session.
+  At promotion OPS applies the selected host's resource profile, keeps the session ID and requested mock
+  memory minimum, and records the previous and selected hosts in the audit log. Removing a host excludes
+  it from future promotions. With `TEST_HOSTS=none`, sessions wait until re-enabled, cancelled or expired.
+  Without waiting, a queue can still cause `409 memory` after RAM frees up. In that case `waiting_sessions` gives the number
   ahead instead of a memory shortfall.
 - **Sentinel-poisoned sessions pause the queue:** if a test run stops with `ISOLATED RUN STOPPED` (isolation sentinel
   check failure), the session is marked `poisoned: true` (with `poisoned_at`, `poisoned_by`, `poisoned_reason`) and queue
@@ -2841,7 +2844,7 @@ setting the pool. If any `target.test.env` exists, set `TEST_HOSTS` to an approv
 even if the old default was disabled. Without legacy files or an explicit pool, `TEST_TARGET_DEFAULT=none`
 keeps sessions disabled and other installations default to `local`. With a pool configured, project test
 files are ignored. Remove each obsolete file with
-`sudo bin/add-project --remove-target test NAME`. Existing sessions keep their host. The old project target
+`sudo bin/add-project --remove-target test NAME`. Sessions that have begun creation keep their host. The old project target
 POST is retired. Clients create sessions without a host parameter.
 
 **Smoke check through the API** (from anywhere that reaches Server OPS, with a token of a group with *Test

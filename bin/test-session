@@ -2722,12 +2722,7 @@ def create(options):
                 'wait_for_memory': bool(getattr(options, 'wait_for_memory', False)) or None,
                 'pending_memory_reason': pending_memory['error'] if pending_memory else None,
                 'needed_mb': pending_memory.get('needed_mb') if pending_memory else None,
-                'mock_memory_mb': limits['TEST_MOCK_MEMORY_MB'],
-                'memory_mb': session_memory_mb(limits), 'playwright_memory_mb': limits['TEST_RUN_MEMORY_MB'],
-                'php_memory_mb': session_memory(limits)['PHP'], 'php_cpus': float(session_cpus(limits)['PHP']),
-                'cache_mode': cache_mode(limits), 'tmpfs': tmpfs_mode(limits),
-                # Where it runs, fixed at its creation (a later change of the test target moves the next session).
-                'host': remote.get('host') or 'local', 'remote': remote or None,
+                **session_placement(remote, limits),
                 # Its outbound allowlist, fixed at its creation from its trusted commit (empty: fully closed).
                 'egress': egress['entries'] or None, 'egress_deny': egress['deny'] or None,
                 'egress_source': {key: egress[key] for key in ('path', 'commit', 'listed', 'denied', 'enabled')},
@@ -2735,6 +2730,7 @@ def create(options):
                 'audit': [audit_entry('create', options.by, status=status)]}
         if pending_memory:
             data['queued_at_ns'] = time.time_ns()
+            data['requested_mock_memory_mb'] = requested_mock
         write_json(directory / 'session.json', data)
         if not pending_memory:
             data['worker'] = identity(detach('create-worker', f'--id={data["id"]}'))
@@ -2779,6 +2775,13 @@ def creation_limits(host, mock_memory_mb=None):
     if mock_memory_mb:
         limits['TEST_MOCK_MEMORY_MB'] = max(limits['TEST_MOCK_MEMORY_MB'], mock_memory_mb)
     return limits
+
+
+def session_placement(remote, limits):
+    return {'host': remote.get('host') or 'local', 'remote': remote or None,
+            'mock_memory_mb': limits['TEST_MOCK_MEMORY_MB'], 'memory_mb': session_memory_mb(limits),
+            'playwright_memory_mb': limits['TEST_RUN_MEMORY_MB'], 'php_memory_mb': session_memory(limits)['PHP'],
+            'php_cpus': float(session_cpus(limits)['PHP']), 'cache_mode': cache_mode(limits), 'tmpfs': tmpfs_mode(limits)}
 
 
 def choose_host(free, probes, records, wait, mock_memory_mb=None):
@@ -7829,66 +7832,70 @@ def reconcile_session_here(data, limits, floor):
     return []
 
 
+def pending_order(item):
+    return int(item.get('created_at') or 0), item.get('queued_at_ns', 0), item['id']
+
+
+def pending_placement(current, hosts, probes):
+    """Keep every other reservation for this project. Only older waiters have priority in a host's queue."""
+    others = [item for item in sessions() if item['id'] != current['id']]
+    _, free = free_hosts(current['project'], None, hosts, others)
+    ahead = [item for item in others if item['status'] != 'pending_memory' or pending_order(item) < pending_order(current)]
+    mock = current.get('requested_mock_memory_mb', current.get('mock_memory_mb'))
+    remote, limits, _ = choose_host(free, probes, ahead, False, mock)
+    return remote, limits
+
+
 def reconcile_pending_sessions(floor):
-    """Promote oldest pending_memory sessions (FIFO per host) once sufficient memory is available."""
-    done, blocked_hosts = [], set()
-    pending = sorted((item for item in sessions() if item.get('status') == 'pending_memory'),
-                     key=lambda item: (int(item.get('created_at') or 0), item.get('queued_at_ns', 0), item['id']))
-    probes = probe_hosts({session_host(item): item.get('remote') or {} for item in pending})
+    """Probe the current pool once. A waiting session can change hosts until its worker starts."""
+    pending = sorted((item for item in sessions() if item.get('status') == 'pending_memory'), key=pending_order)
+    if not pending:
+        return []
+    try:
+        hosts = test_hosts()
+    except Refusal as error:
+        return [f'pending sessions: {error}']
+    probes = probe_hosts(hosts)
+    minimum = settings()['TEST_DISK_FLOOR_MB']
+    for name, result in probes.items():
+        if not isinstance(result, Refusal) and (result[1] < minimum or (name == 'local' and floor)):
+            probes[name] = Refusal(409, f'{name}: below TEST_DISK_FLOOR_MB', 'disk')
+    done = []
     for data in pending:
-        host = session_host(data)
-        probe = probes[host]
-        if isinstance(probe, Refusal):
-            message = probe.answer['error']
-            if data.get('pending_memory_reason') != message:
-                try_update_session(data['project'], data['id'], ('pending_memory',), pending_memory_reason=message,
-                                   host_problem=message)
-            if host not in blocked_hosts:
-                done.append(f'pending on {host}: {message}')
-                blocked_hosts.add(host)
-            continue
-        if data.get('host_problem'):
-            try_update_session(data['project'], data['id'], ('pending_memory',), host_problem=None,
-                               pending_memory_reason='waiting for capacity')
-        if host in blocked_hosts:
-            continue
-        if floor and not data.get('remote'):
-            continue
         try:
-            root = build_root(data['project'])
-            if deploy_running(root):
-                message = 'waiting for deployment to finish'
-                if data.get('pending_memory_reason') != message:
-                    try_update_session(data['project'], data['id'], ('pending_memory',), pending_memory_reason=message)
-                blocked_hosts.add(host)
-                continue
-            host_limits = creation_limits(host, data.get('mock_memory_mb'))
-            memory, disk, _ = probe
-            with locked(SESSIONS / '.lock'):
+            with locked(SESSIONS / '.lock'), locked(RUNS / '.lock'):
+                if hosts != test_hosts():
+                    return done + ['test host pool changed during placement, retrying next time']
                 path = session_dir(data['project'], data['id']) / 'session.json'
                 current = read_json(path) or {}
                 if current.get('id') != data['id'] or current.get('status') != 'pending_memory':
                     continue
-                creating = [item for item in sessions() if item.get('status') == 'creating' and session_host(item) == host]
-                try:
-                    session_gates(host_limits, creating, memory, disk)
-                except Refusal as refusal:
-                    current.update(pending_memory_reason=refusal.answer['error'], needed_mb=refusal.answer.get('needed_mb'))
-                    write_json(path, current)
-                    blocked_hosts.add(host)
+                if now() >= current['expires_at']:
                     continue
-                moment = now()
-                ttl = int(current.get('ttl_minutes') or host_limits['TEST_SESSION_TTL_MINUTES'])
-                current.update(status='creating', step='queued', pending_memory_reason=None, needed_mb=None,
-                               memory_mb=session_memory_mb(host_limits), mock_memory_mb=host_limits['TEST_MOCK_MEMORY_MB'],
-                               expires_at=moment + ttl * 60,
-                               audit=append_audit(current.get('audit'), 'promote', 'reconcile'))
+                host = session_host(current)
+                try:
+                    refuse_tombstone(current['project'], current.get('client_run_id'))
+                    if deploy_running(build_root(current['project'])):
+                        raise Refusal(409, 'waiting for deployment to finish', 'deploy_locked')
+                    remote, limits = pending_placement(current, hosts, probes)
+                except Refusal as refusal:
+                    problem = probes.get(host)
+                    message = problem.answer['error'] if isinstance(problem, Refusal) else None
+                    current.update(pending_memory_reason=refusal.answer['error'], host_problem=message,
+                                   needed_mb=refusal.answer.get('needed_mb'))
+                    write_json(path, current)
+                    continue
+                ttl = int(current.get('ttl_minutes') or limits['TEST_SESSION_TTL_MINUTES'])
+                placement = session_placement(remote, limits)
+                current.update(**placement, status='creating', step='queued', pending_memory_reason=None,
+                               needed_mb=None, host_problem=None, expires_at=now() + ttl * 60,
+                               audit=append_audit(current.get('audit'), 'promote', 'reconcile',
+                                                  previous_host=host, host=placement['host']))
                 write_json(path, current)
                 current['worker'] = identity(detach('create-worker', f'--id={data["id"]}'))
                 write_json(path, current)
             done.append(f'started pending {data["id"]}')
         except (Refusal, RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
-            blocked_hosts.add(host)
             done.append(f'pending {data["id"]}: {error}')
     return done
 

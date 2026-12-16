@@ -9142,7 +9142,8 @@ TESTENV_SCHEMAS = {
         'created_at': {'type': 'string', 'format': 'date-time'}, 'expires_at': {'type': 'string', 'format': 'date-time'},
         'max_expires_at': {'type': 'string', 'format': 'date-time'}, 'active_run': {'type': ['string', 'null']},
         'client_run_id': {'type': ['string', 'null']},
-        'host': {'type': 'string', 'description': 'the host allocated to this session: local or a remote host name'},
+        'host': {'type': 'string', 'description': 'Local or remote host name. While pending_memory, the host can change '
+                                                   'when capacity becomes available. It is fixed from creating onward.'},
         'php_memory_mb': {'type': ['integer', 'null'], 'description': 'PHP container memory limit (MB) applied to this session'},
         'php_cpus': {'type': ['number', 'null'], 'description': 'PHP container CPU limit applied to this session'},
         'cache_mode': {'type': ['string', 'null'], 'enum': ['on', 'off', None], 'description': 'CACHE_MODE written to env/test.env'},
