@@ -138,6 +138,10 @@ class Base(unittest.TestCase):
                                               "SETUP_SERVER_DISK_FREE_MB": "100000"})
         environment.start()
         self.addCleanup(environment.stop)
+        for name, value in (("cpu_count", 12), ("getloadavg", (0, 0, 0))):
+            patcher = patch.object(os, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.ts = load(self.root)
         self.assertTrue(str(self.ts.ROOT).startswith(str(self.root)))
         self.detached = []
@@ -1388,10 +1392,17 @@ class WebCommandsTest(Base):
 FAKE_SSH = r"""#!/bin/sh
 here=$(dirname "$0")
 printf '%s\n' "$*" >> "$here/ssh.log"
-while [ $# -gt 0 ]; do case "$1" in -o|-l|-p) shift 2;; -*) shift;; *) break;; esac; done
+while [ $# -gt 0 ]; do case "$1" in -E) client_log=$2; shift 2;; -o|-l|-p) shift 2;; -*) shift;; *) break;; esac; done
 host=$1; shift
+unset DOCKER_HOST
 [ ! -f "$here/ssh.down" ] || { echo "ssh: connect to host $host port 22: Connection refused" >&2; exit 255; }
 case "$*" in
+  *"make --no-print-directory e2e-install"*)
+    if [ -f "$here/drop-handshake" ]; then
+        rm "$here/drop-handshake"
+        echo "kex_exchange_identification: Connection closed by remote host" >> "$client_log"
+        exit 255
+    fi;;
   "rsync --server --sender "*"env/"*)
     if [ -f "$here/drop-fetch" ]; then
         rm "$here/drop-fetch"
@@ -1465,6 +1476,40 @@ class RemoteTargetTest(Base):
         session = self.ts.find_session(made["id"])
         self.assertEqual(session["status"], "ready", (self.ts.SESSIONS / "alpha/log").read_text()[-3000:])
         return session
+
+    def test_remote_sampling_uses_one_ssh_command_instead_of_a_tunnel_per_container(self):
+        fake = self.root / "fakebin"
+        (fake / "stats.txt").write_text(
+            '{"Name":"run-0123456789ab","MemUsage":"2MiB / 2GiB","CPUPerc":"50%"}\n'
+            '{"Name":"beta-db","MemUsage":"8MiB / 1GiB","CPUPerc":"90%"}\n')
+        with self.ts.on_host(self.ts.test_hosts()["vm.example"]):
+            self.assertEqual(self.ts.sample_resources("run-0123456789ab", "alpha-"), {"run-0123456789ab": (2, 50)})
+        self.assertFalse(any(" stats " in line for line in self.hosts()))
+        self.assertEqual((fake / "ssh.log").read_text().count("docker stats --no-stream"), 1)
+
+    def test_pre_auth_disconnect_retries_but_an_uncertain_command_never_replays(self):
+        for error, attempts in (("kex_exchange_identification: Connection closed by remote host", 2),
+                                ("Connection to vm.example closed by remote host.", 1),
+                                ("Host key verification failed.", 1)):
+            failed = subprocess.CompletedProcess([], 255, stdout="", stderr=error)
+            ok = subprocess.CompletedProcess([], 0, stdout="ok", stderr="")
+            with self.ts.on_host(self.ts.test_hosts()["vm.example"]), patch.object(self.ts.time, "sleep"), \
+                    patch.object(self.ts.subprocess, "run", side_effect=[failed, ok]) as run:
+                self.assertEqual(self.ts.ssh_answer("true")[0], 0 if attempts == 2 else 255)
+                self.assertEqual(run.call_count, attempts)
+
+    def test_make_retries_only_a_handshake_failure_reported_by_the_client(self):
+        trigger = self.root / "fakebin/drop-handshake"
+        trigger.touch()
+        session = self.ready()
+        self.assertFalse(trigger.exists())
+        self.assertEqual(self.make_log.read_text().count("e2e-install"), 1)
+        make = self.root / "remotebin/make"
+        make.write_text(make.read_text().replace('case "$2" in', 'echo "kex_exchange_identification: Connection closed '
+                                                'by remote host" >&2\nexit 255\ncase "$2" in'))
+        with self.ts.on_host(session["remote"]):
+            self.assertEqual(self.ts.make(self.root / "log", self.ts.session_app(session), "uncertain"), 255)
+        self.assertEqual(self.make_log.read_text().count("uncertain"), 1)
 
     def test_an_interrupted_fetch_retries_the_copy_without_repeating_install(self):
         make = self.root / "remotebin/make"
@@ -1628,7 +1673,7 @@ class RemoteTargetTest(Base):
         barrier = Barrier(2)
         def simultaneous(hosts):
             barrier.wait(timeout=10)
-            return {name: (16000, 64000, 0) for name in hosts}
+            return {name: (16000, 64000, 0, 8) for name in hosts}
 
         def create(client):
             return self.ts.create(self.options(client_run_id=client))[0]
@@ -1682,21 +1727,40 @@ class RemoteTargetTest(Base):
         remote = self.ts.test_hosts()["vm.example"]
         response = subprocess.CompletedProcess([], 0, stdout="28.2.0\n9000\n40000\n16000\n4.0\n8\n")
         with patch.object(self.ts.subprocess, "run", return_value=response):
-            self.assertEqual(self.ts.probe_host(remote), (9000, 16000, 0.5))
+            self.assertEqual(self.ts.probe_host(remote), (9000, 16000, 0.5, 8))
         with patch.object(os, "getloadavg", return_value=(2, 0, 0)), patch.object(os, "cpu_count", return_value=4):
             self.assertEqual(self.ts.probe_host({})[2], 0.5)
+
+    def test_placement_prefers_cpu_room_over_extra_memory_on_a_saturated_host(self):
+        self.config(self.pool + " local\n")
+        free = self.ts.test_hosts()
+        (self.root / "proc/meminfo").write_text("MemAvailable: 30720000 kB\n")
+
+        def place(load, cores, memory):
+            reply = subprocess.CompletedProcess([], 0, stdout=f"28.2.0\n{memory}\n90000\n90000\n{load}\n{cores}\n")
+            with patch.object(self.ts.subprocess, "run", return_value=reply):
+                remote = self.ts.probe_host(free["vm.example"])
+            with patch.object(os, "getloadavg", return_value=(3, 0, 0)), patch.object(os, "cpu_count", return_value=12):
+                local = self.ts.probe_host({})
+            return self.ts.choose_host(free, {"local": local, "vm.example": remote}, [], False)[0]
+        self.assertEqual(place(1, 4, 30000), {})
+        self.assertEqual(place(14, 4, 200000), {})
+        self.assertEqual(place(0, 12, 30000)["host"], "vm.example")
 
     def test_placement_balances_load_and_admits_waiters_only_as_a_last_resort(self):
         self.config(self.pool + " local\n")
         free = self.ts.test_hosts()
         def place(cpu=0, disk=90000, memory=18000, records=(), other=18000, wait=False):
-            probes = {"vm.example": (memory, disk, cpu), "local": (other, 90000, 0.3)}
+            probes = {"vm.example": (memory, disk, cpu, 8), "local": (other, 90000, 0.3, 8)}
             remote, _, pending = self.ts.choose_host(free, probes, records, wait)
             return remote.get("host", "local"), bool(pending)
 
         self.refused(409, self.ts.choose_host, free, {}, [], False, reason="pool_changed")
         self.assertEqual(place(), ("vm.example", False))
         self.assertEqual(place(cpu=3), ("local", False))
+        with patch.object(self.ts, "slot_holder", return_value={"cpus": 8}):
+            self.assertEqual(place(memory=200000, other=9000, records=[
+                {"host": "vm.example", "id": "ts-0123456789ab", "status": "ready"}]), ("local", False))
         self.assertEqual(place(records=[{"host": "vm.example", "id": "ts-0123456789ab", "active_run": "busy",
                                          "status": "ready"}]), ("local", False))
         self.assertEqual(place(disk=1), ("local", False))
@@ -1743,13 +1807,13 @@ class RemoteTargetTest(Base):
     def test_waiter_moves_to_free_host_with_its_profile_and_starts_once(self):
         self.config(self.pool + " local\nTEST_HOST_RESOURCES=vm.example:php_memory_mb=1024,php_cpus=2,"
                     "playwright_memory_mb=1536,cache_mode=off,tmpfs=off\n")
-        probes = {"local": (4000, 90000, 0), "vm.example": (500, 90000, 0)}
+        probes = {"local": (4000, 90000, 0, 8), "vm.example": (500, 90000, 0, 8)}
         opts = self.options(wait_for_memory=True, client_run_id="request", mock_memory_mb=1536)
         with patch.object(self.ts, "probe_hosts", return_value=probes):
             queued = self.ts.create(opts)[0]
             self.assertEqual((queued["status"], queued["host"]), ("pending_memory", "local"))
             sid = queued["id"]
-            probes["vm.example"] = (16000, 90000, 0)
+            probes["vm.example"] = (16000, 90000, 0, 8)
             self.ts.reconcile_pending_sessions(None)
             self.ts.reconcile_pending_sessions(None)
         self.assertEqual(self.detached, [("create-worker", f"--id={sid}")])
@@ -1771,16 +1835,16 @@ class RemoteTargetTest(Base):
         self.config(self.pool + " local\n")
         for project in ("beta", "gamma"):
             shutil.copytree(self.project, self.ts.PROJECTS / project)
-        probes = {"local": (1000, 90000, 0), "vm.example": (16000, 90000, 0)}
+        probes = {"local": (1000, 90000, 0, 8), "vm.example": (16000, 90000, 0, 8)}
         with patch.object(self.ts, "probe_hosts", return_value=probes):
             existing = self.ts.create(self.options())[0]
             self.ts.update_session("alpha", existing["id"], status="destroying")
-            probes.update({"local": (5000, 90000, 0), "vm.example": (500, 90000, 0)})
+            probes.update({"local": (5000, 90000, 0, 8), "vm.example": (500, 90000, 0, 8)})
             first, second, third = [self.ts.create(self.options(project=name, wait_for_memory=True))[0]
                                     for name in ("alpha", "beta", "gamma")]
             self.assertTrue(all(s["host"] == "local" for s in (first, second, third)))
             self.detached.clear()
-            probes["vm.example"] = (8500, 90000, 0)
+            probes["vm.example"] = (8500, 90000, 0, 8)
             self.ts.reconcile_pending_sessions(None)
         self.assertEqual(self.detached, [("create-worker", "--id=" + second["id"])])
         self.assertEqual(self.ts.find_session(second["id"])["host"], "vm.example")
@@ -1805,13 +1869,13 @@ class RemoteTargetTest(Base):
 
     def test_concurrent_rechecks_can_only_start_a_waiter_once(self):
         self.config(self.pool + " local\n")
-        with patch.object(self.ts, "probe_host", return_value=(1000, 90000, 0)):
+        with patch.object(self.ts, "probe_host", return_value=(1000, 90000, 0, 8)):
             sid = self.ts.create(self.options(wait_for_memory=True))[0]["id"]
         barrier = Barrier(2)
 
         def simultaneous(hosts):
             barrier.wait(timeout=10)
-            return {"local": (16000, 90000, 0), "vm.example": (1000, 90000, 0)}
+            return {"local": (16000, 90000, 0, 8), "vm.example": (1000, 90000, 0, 8)}
 
         with patch.object(self.ts, "probe_hosts", simultaneous), ThreadPoolExecutor(max_workers=2) as workers:
             results = list(workers.map(self.ts.reconcile_pending_sessions, (None, None)))
@@ -1821,10 +1885,10 @@ class RemoteTargetTest(Base):
 
     def test_waiter_rechecks_the_pool_and_reservations_after_probing(self):
         self.config(self.pool + " local\n")
-        probes = {"local": (4000, 90000, 0), "vm.example": (500, 90000, 0)}
+        probes = {"local": (4000, 90000, 0, 8), "vm.example": (500, 90000, 0, 8)}
         with patch.object(self.ts, "probe_hosts", return_value=probes):
             sid = self.ts.create(self.options(wait_for_memory=True))[0]["id"]
-        probes["vm.example"] = (16000, 90000, 0)
+        probes["vm.example"] = (16000, 90000, 0, 8)
 
         def remove_target(hosts):
             self.config("TEST_HOSTS=local\n")
@@ -1848,15 +1912,15 @@ class RemoteTargetTest(Base):
 
     def test_unreachable_host_can_be_replaced_but_never_by_a_full_disk(self):
         self.config(self.pool + " local\nTEST_SESSION_DISK_MB=1024\nTEST_DISK_FLOOR_MB=4096\n")
-        probes = {"local": (4000, 90000, 0), "vm.example": (500, 90000, 0)}
+        probes = {"local": (4000, 90000, 0, 8), "vm.example": (500, 90000, 0, 8)}
         with patch.object(self.ts, "probe_hosts", return_value=probes):
             sid = self.ts.create(self.options(wait_for_memory=True))[0]["id"]
             probes["local"] = self.ts.Refusal(503, "host unavailable", "gate_unknown")
-            probes["vm.example"] = (16000, 3000, 0)
+            probes["vm.example"] = (16000, 3000, 0, 8)
             self.ts.reconcile_pending_sessions(None)
             self.assertEqual(self.detached, [])
             self.assertEqual(self.ts.find_session(sid)["host_problem"], "host unavailable")
-            probes["vm.example"] = (16000, 90000, 0)
+            probes["vm.example"] = (16000, 90000, 0, 8)
             self.ts.reconcile_pending_sessions(None)
         placed = self.ts.find_session(sid)
         self.assertEqual((placed["status"], placed["host"]), ("creating", "vm.example"))
@@ -3403,6 +3467,40 @@ class RoundFourTest(Base):
         self.assertEqual(session["status"], "ready", (self.ts.SESSIONS / name / "log").read_text())
         return session
 
+    def test_simultaneous_dispatch_reserves_cpu_before_the_workers_start(self):
+        self.build_root("beta")
+        sessions = self.ready(), self.ready("beta")
+        barrier = Barrier(2)
+
+        def simultaneous(hosts):
+            barrier.wait(timeout=10)
+            return {name: (16000, 64000, 0, 4) for name in hosts}
+
+        def submit(session):
+            return self.ts.start_run({"target": "test", "session": session["id"], "workers": 3}, "t", True, {})[0]
+
+        with patch.object(self.ts, "probe_hosts", simultaneous), ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(submit, sessions))
+        self.assertEqual(sum(bool(r.get("queued")) for r in results), 1)
+        self.assertEqual(self.ts.reserved_run_cpus("local"), 4)
+
+    def test_a_full_host_queues_another_project_then_wakes_it_on_release(self):
+        self.build_root("beta")
+        a, b = self.ready(), self.ready("beta")
+        def submit(s):
+            return self.ts.start_run({"target": "test", "session": s["id"], "workers": 3}, "t", True, {})[0]
+        with patch.object(os, "cpu_count", return_value=4), patch.object(os, "getloadavg", return_value=(0, 0, 0)):
+            first = submit(a)
+            other = submit(b)
+            self.assertTrue(other.get("queued"))
+            self.assertIn("CPU", other["queue_note"])
+            self.assertIsNone(self.ts.slot_holder(b["id"]))
+            later = submit(a)
+            self.ts.update_run(first["id"], status="passed", finished_at=int(time.time()))
+            self.ts.finish_run(first["id"])
+            self.assertEqual(self.ts.slot_holder(b["id"])["id"], other["id"])
+            self.assertTrue(self.ts.find_run(later["id"])["waiting"])
+
     # T1
     def test_a_tag_stored_under_a_remote_branch_name_trusts_nothing(self):
         evil = self.push_branch("evil", {"app/Makefile": "all:\n\ttouch /tmp/pwned\n"})
@@ -4133,7 +4231,7 @@ class AutotestRunsTest(Base):
                 patch.object(self.ts, "run_gates") as admit:
             for name, memory in (("phpstan", 4096), ("psalm-taint", 6144)):
                 self.assertEqual(self.ts.run_sizing({"test_kind": name}, {}, limits)[1], memory)
-                admit.assert_called_with(limits, memory, 1)
+                admit.assert_called_with(limits, memory, 1, None)
             (Path(work) / "env").mkdir()
             (Path(work) / "env/common.env").write_text("PHPSTAN_MEMORY=5g\n")
             self.assertEqual(self.ts.run_sizing({"test_kind": "phpstan"}, {}, limits)[1], 5120)
@@ -4510,6 +4608,20 @@ class AutotestRunsTest(Base):
         self.assertIn("is not a commit, tag or branch", missing["error"])
         self.run_one(session)
         self.assertFalse((content / "framework-ref").exists(), "a run without tests_ref has none")
+
+    def test_auto_workers_shrink_on_a_busy_host_and_explicit_workers_can_run_alone(self):
+        self.config("TEST_PHP_MEMORY_MB=2048\nTEST_PHP_CPUS=2\n")
+        session = self.ready()
+        with patch.object(os, "cpu_count", return_value=4), patch.object(os, "getloadavg", return_value=(8, 0, 0)):
+            first = self.post(session, workers="auto")
+            data = self.ts.find_run(first["id"])
+            self.assertEqual((data["workers"], data["cpus"]), (1, 2))
+            self.assertIn("cpu_cap", data["workers_auto"])
+            self.ts.update_run(first["id"], status="passed", finished_at=int(time.time()))
+            self.ts.finish_run(first["id"])
+            second = self.post(session, workers=4)
+            self.assertEqual(self.ts.slot_holder(session["id"])["id"], second["id"])
+            self.assertEqual(self.ts.find_run(second["id"])["workers"], 4)
 
     def test_workers_auto_follows_the_old_runners_rule(self):
         self.config("TEST_PHP_MEMORY_MB=2048\nTEST_PHP_CPUS=2\n")

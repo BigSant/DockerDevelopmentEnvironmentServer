@@ -1946,8 +1946,10 @@ resets and teardown. Changes to the pool affect future placements.
 OPS probes eligible hosts concurrently before taking the session lock. A host needs a compatible Docker engine,
 permission to run tests, and measurable memory and disk capacity. Remote hosts also need working SSH, tools
 and a writable directory. Under the lock OPS checks the project and host reservations again. It ranks the
-remaining capacity in session units, discounting busy hosts by their one-minute load per CPU, active work and
-resident sessions. Creating sessions reserve their configured memory and disk. Ties follow pool order.
+servers that can start now first. Among them OPS prefers a one-minute load below one per logical CPU and
+spare CPU capacity. It estimates how many sessions fit by memory, disk and CPU count, then discounts that
+estimate for load, CPU reservations and resident sessions. Creating sessions reserve their configured
+memory and disk. Ties follow pool order.
 `wait_for_memory` queues a session only if no eligible host can start it immediately. The host shown while
 waiting is provisional. The timer checks the current pool again and can start the session on another
 eligible host. Once creation begins, the host stays fixed. A full disk cannot be bypassed by queueing.
@@ -2301,7 +2303,11 @@ session's next runs **wait in its queue** (below); one at a time per project for
   page): a page of bytes (default 64 KiB, at most 1 MiB) cut to whole lines, terminal codes removed, credentials
   redacted, with `next_offset`, `size` and `eof` – follow a running run with `offset=next_offset`. `resources`: the run's
   Playwright container's and its session's containers' memory and CPU, sampled every 10 s (`docker stats`, on the
-  session's host): now while it runs, the peaks kept on the finished run – what sizes `TEST_RUN_WORKER_MEMORY_MB`.
+  session's host). Remote sampling runs the Docker CLI directly on the host over one SSH connection per sample.
+  Running tests show current values and finished runs keep the peaks for sizing `TEST_RUN_WORKER_MEMORY_MB`.
+  If SSH drops during key exchange, OPS retries host probes up to twice. Remote make gets one retry only
+  when the SSH client's own log confirms a dropped handshake. A lost connection after login never triggers
+  a repeat of make.
 - **Run evidence.** A check kind needs a fresh completed report pass. Its summary gives the report pass,
   the tool exit code and the make exit code separately. Earlier failures stay in the session report. A clean
   imported analysis can have zero findings. PHPStan and Psalm reserve their configured memory (defaults
@@ -2517,7 +2523,15 @@ with `503` "setup … is too old … bin/update-setup", and a run is as before).
   (`projects` only `candidate`) or front-office project specs only (every `files` entry under `FO/` or `specs/FO/`); one
   less when MemAvailable of the session's host is under 5632 MB or the session's previous run was OOM-killed or left that
   host under 3072 MB (`memory_available_min_mb`, its lowest MemAvailable while it ran); then as many as the memory gate
-  allows, at least 1. `workers_auto` says how it chose (`base`, `less`, `available_mb`, `gate`).
+  and remaining CPU capacity allow, at least 1. `workers_auto` records the decision, including `cpu_cap`
+  when CPU availability reduces the count.
+
+Session runs share a CPU budget per host. OPS reserves the run's CPU limit before launching its worker.
+When the one-minute load reaches one per logical CPU, OPS waits for active runs to finish and aims for
+half the host's CPUs for the next automatic run. Explicit worker counts stay fixed. A single run can
+start alone even if its minimum or requested limit exceeds the budget. A run waiting for CPU shows the
+reason in `queue_note`. When a slot opens, OPS checks the host's waiting sessions in order of their oldest
+queued runs. The timer also retries waiting runs. Each run stays with its session.
 
 **Moving setup** (`POST /setup/update {"tag": "vX.Y.Z"}`, the section *Update*: manage) runs `bin/update-setup` as the
 Update page does (one action at a time: `409 job_running`); `{"ref": "origin/master"}` (or a commit id) instead moves it
