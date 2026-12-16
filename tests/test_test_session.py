@@ -46,6 +46,7 @@ case "$1 $2" in
   "info --format") case "$*" in *"{{.ID}}"*) echo "FAKE:DAEMON:ID";; *) cat "$here/root.txt";; esac;;
   "version --format") cat "$here/version.txt" 2>/dev/null || echo 29.0.0;;
   "network ls") cat "$here/networks.txt" 2>/dev/null || echo net1;;
+  "volume ls") cat "$here/volumes.txt" 2>/dev/null || true;;
   "ps -aq")
     # A Compose project's containers (label filter): stack.ids.
     case "$*" in *label=com.docker.compose.project=*) cat "$here/stack.ids" 2>/dev/null; exit 0;; esac
@@ -62,6 +63,7 @@ case "$1 $2" in
     cat "$here/network.json" 2>/dev/null || echo '[{"Name": "net1", "Internal": true, "Options": {"com.docker.network.bridge.gateway_mode_ipv4": "isolated", "com.docker.network.bridge.gateway_mode_ipv6": "isolated"}, "IPAM": {"Config": [{"Subnet": "10.0.0.0/24"}]}}]';;
   "ps -a") cat "$here/ps.txt" 2>/dev/null;;
   "image ls") cat "$here/images.txt" 2>/dev/null; exit 0;;
+  "image inspect") cat "$here/image.tags" 2>/dev/null || true;;
   "image rm")
     [ -f "$here/image-rm.fail" ] && exit 1
     grep -vxF -- "$3" "$here/images.txt" > "$here/images.new" 2>/dev/null; mv "$here/images.new" "$here/images.txt" 2>/dev/null
@@ -81,6 +83,7 @@ case "$1 $2" in
     exit 0;;
   "events --filter") cat "$here/events.oom" 2>/dev/null; exit 0;;
   "compose -p")
+    case "$*" in *" images --quiet") cat "$here/compose.images" 2>/dev/null || true; exit 0;; esac
     case "$*" in *" down "*) exit "$(cat "$here/down.exit" 2>/dev/null || echo 0)";; esac;;
 esac
 exit 0
@@ -1388,6 +1391,14 @@ printf '%s\n' "$*" >> "$here/ssh.log"
 while [ $# -gt 0 ]; do case "$1" in -o|-l|-p) shift 2;; -*) shift;; *) break;; esac; done
 host=$1; shift
 [ ! -f "$here/ssh.down" ] || { echo "ssh: connect to host $host port 22: Connection refused" >&2; exit 255; }
+case "$*" in
+  "rsync --server --sender "*"env/"*)
+    if [ -f "$here/drop-fetch" ]; then
+        rm "$here/drop-fetch"
+        echo "kex_exchange_identification: Connection closed by remote host" >&2
+        exit 255
+    fi;;
+esac
 # The remote host's memory and disk are the test's, never this machine's.
 case "$*" in
   "set -e
@@ -1454,6 +1465,23 @@ class RemoteTargetTest(Base):
         session = self.ts.find_session(made["id"])
         self.assertEqual(session["status"], "ready", (self.ts.SESSIONS / "alpha/log").read_text()[-3000:])
         return session
+
+    def test_an_interrupted_fetch_retries_the_copy_without_repeating_install(self):
+        make = self.root / "remotebin/make"
+        trigger = self.root / "fakebin/drop-fetch"
+        make.write_text(make.read_text().replace('case "$2" in', f'case "$2" in\n  e2e-install) touch "{trigger}";;'))
+        self.ready()
+        self.assertFalse(trigger.exists())
+        self.assertEqual(self.make_log.read_text().count("e2e-install"), 1)
+        self.assertIn("Connection closed by remote host", (self.ts.SESSIONS / "alpha/log").read_text())
+
+    def test_rsync_retries_only_transport_failures_and_stops_after_three_attempts(self):
+        for codes in ([255, 255, 0], [255, 255, 255], [255, 23], [130], [124], [1]):
+            with self.subTest(codes=codes), patch.object(self.ts, "run_logged", side_effect=codes) as run, \
+                    patch.object(self.ts.time, "sleep") as sleep:
+                self.assertEqual(self.ts.rsync(self.root / "log", "a", "b"), codes[-1])
+                self.assertEqual(run.call_count, len(codes))
+                self.assertEqual(sleep.call_count, len(codes) - 1)
 
     def test_a_session_runs_on_its_remote_test_target_and_reads_like_a_local_one(self):
         session = self.ready()
@@ -1944,6 +1972,7 @@ class WorkersEgressTest(Base):
         name = f"alpha-{session['id'][3:]}-egress"
         self.assertTrue(any(call.startswith("network create --label setup.session=") and call.endswith(name) for call in calls))
         started = next(call for call in calls if call.startswith(f"run -d --name {name}"))
+        self.assertIn("--label com.docker.compose.project= ", started)
         for part in ("--read-only", "--cap-drop ALL", "no-new-privileges:true", "--user 65534:65534", "--memory 128m",
                      "EGRESS_ALLOW=fonts.googleapis.com:443,*.gstatic.com:443,cdn.example.com:80", "--entrypoint node"):
             self.assertIn(part, started)
@@ -3429,6 +3458,35 @@ class RoundFourTest(Base):
         self.addCleanup(self.ts.RECORDER.clear)
         self.ts.run_logged(self.root / "log", ["true"])
         self.assertEqual([item is not None for item in seen], [True, False], "recorded while it runs, cleared after")
+
+    def test_teardown_keeps_shared_images_needed_for_a_later_database_reset(self):
+        fake = self.root / "fakebin"
+        (fake / "compose.images").write_text("abcdef012345\n")
+        (fake / "image.tags").write_text("mock-local-1.0-s0123456789ab:latest\n")
+        self.assertTrue(self.ts.compose_down("alpha-0123456789ab-test", self.root / "log", "ts-0123456789ab",
+                                             self.ts.SESSIONS / "alpha"))
+        self.assertNotIn("image rm abcdef012345", self.docker_calls())
+
+    def test_teardown_leaves_foreign_proxies_with_inherited_image_labels_alone(self):
+        fake = self.root / "fakebin"
+        name = "alpha-0123456789ab-local"
+        proxy = "ts-ffffffffffff\t\tts-ffffffffffff\tbeta-ffffffffffff-egress\n"
+        (fake / "networks.txt").touch()
+
+        def down():
+            return self.ts.compose_down(name, self.root / "log", "ts-0123456789ab", self.ts.SESSIONS / "alpha")
+
+        (fake / "ps.txt").write_text(proxy)
+        self.assertTrue(down())
+        for resource in ("networks.txt", "volumes.txt"):
+            (fake / resource).write_text("remaining\n")
+            self.assertFalse(down())
+            (fake / resource).write_text("")
+        for other in ("ts-0123456789ab\t/x\t\talpha-db\n", proxy.replace("beta-", "beta-0"),
+                      proxy.replace("ts-ffffffffffff", "ts-aaaaaaaaaaaa", 1), "ts-ffffffffffff\t/x\n"):
+            (fake / "ps.txt").write_text(proxy + other)
+            self.assertFalse(down())
+        self.assertFalse(any(" down " in line for line in self.docker_calls()))
 
     # T4
     def test_a_teardown_removes_only_the_sessions_own_containers(self):

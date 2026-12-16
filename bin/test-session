@@ -1276,8 +1276,15 @@ def remote_of(local):
 
 
 def rsync(log, source, destination, *options):
-    return run_logged(log, ['rsync', '-a', '--no-links', '-e', 'ssh ' + ' '.join(SSH_OPTIONS), *options, source, destination],
-                      env=child_environment(), timeout=1800)
+    command = ['rsync', '-a', '--no-links', '-e', 'ssh ' + ' '.join(SSH_OPTIONS), *options, source, destination]
+    code = run_logged(log, command, env=child_environment(), timeout=1800)
+    for delay in (1, 3):
+        if code != 255:
+            break
+        say(log, f'rsync lost its SSH connection, retrying the copy in {delay}s')
+        time.sleep(delay)
+        code = run_logged(log, command, env=child_environment(), timeout=1800)
+    return code
 
 
 def sync_setup(log):
@@ -3783,31 +3790,47 @@ def owned_containers(label, value):
 def compose_down(name, log, identifier, directory):
     """docker compose down of one of a session's Compose projects, after checking each of its containers is this
     session's (the label setup.session, or for an older session no label and a working dir in its own directory).
-    True when it ran and nothing of the project is left."""
-    listing = subprocess.run(['docker', 'ps', '-a', '--filter', f'label=com.docker.compose.project={name}', '--format',
-                              '{{.Label "setup.session"}}\t{{.Label "com.docker.compose.project.working_dir"}}'],
+    A project with only foreign proxies and no networks or volumes needs no Compose command."""
+    project = f'label=com.docker.compose.project={name}'
+    listing = subprocess.run(['docker', 'ps', '-a', '--filter', project, '--format',
+                              '{{.Label "setup.session"}}\t{{.Label "com.docker.compose.project.working_dir"}}\t'
+                              '{{.Label "setup.egress"}}\t{{.Names}}'],
                              capture_output=True, text=True, timeout=60, env=child_environment())
     if listing.returncode:
         say(log, f'docker ps for {name} failed: the teardown waits for the daemon')
         return False
+    proxies = owned = False
     for line in listing.stdout.splitlines():
-        owner, _, working = line.partition('\t')
+        owner, _, rest = line.partition('\t')
+        working, _, rest = rest.partition('\t')
+        egress, _, container = rest.partition('\t')
+        if (owner != identifier and SESSION_ID.fullmatch(owner) and egress == owner
+                and container.endswith(f'-{owner[3:]}-egress')):
+            proxies = True
+            continue
         if owner != identifier and not (not owner and (working == str(directory) or working.startswith(str(directory) + '/'))):
             say(log, f'{name} has a container that is not this session\'s (setup.session={owner or "-"}): not removed')
             return False
-    images = subprocess.run(['docker', 'compose', '-p', name, 'images', '--quiet'], capture_output=True, text=True,
-                            env=child_environment(), timeout=120).stdout.split()
+        owned = True
+    if proxies:
+        # Older proxies inherited the shared image's build project. Compose down would remove them as orphans.
+        if owned:
+            say(log, f'{name} still has containers alongside another session\'s proxy')
+            return False
+        for kind in ('network', 'volume'):
+            left = subprocess.run(['docker', kind, 'ls', '-q', '--filter', project], capture_output=True, text=True,
+                                  timeout=60, env=child_environment())
+            if left.returncode or left.stdout.strip():
+                say(log, f'{name} has a foreign proxy and its {kind} cleanup is unconfirmed')
+                return False
+        say(log, f'{name} only labels other sessions\' proxies, skipping compose down')
+        return True
+    # remove_session_images owns image cleanup. A shared tag can be needed again between two database resets.
     code = run_logged(log, ['docker', 'compose', '-p', name, 'down', '--volumes', '--remove-orphans', '--timeout', '20'],
                       env=child_environment(), timeout=300)
     if code:
         say(log, f'compose down of {name} failed (exit {code}); it is tried again')
         return False
-    for image in sorted(set(images)):
-        # Docker refuses an image another container uses; the shared Playwright image stays for the next session.
-        tags = subprocess.run(['docker', 'image', 'inspect', '--format', '{{join .RepoTags " "}}', image],
-                              capture_output=True, text=True, env=child_environment()).stdout
-        if re.fullmatch(r'(?:sha256:)?[0-9a-f]{12,64}', image) and not any(item.startswith('playwright-') for item in tags.split()):
-            subprocess.run(['docker', 'image', 'rm', image], capture_output=True, timeout=120, env=child_environment())
     return True
 
 
@@ -7359,6 +7382,7 @@ def start_egress(data, log):
         raise RuntimeError(f'the egress network {name} could not be made')
     deny = ','.join(host_addresses())
     command = ['docker', 'run', '-d', '--name', name, *[part for item in label for part in ('--label', item)],
+               '--label', 'com.docker.compose.project=', '--label', 'com.docker.compose.service=',
                '--network', name, '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
                '--user', '65534:65534', '--memory', '128m', '--memory-swap', '128m', '--pids-limit', '64', '--cpus', '0.25',
                '--restart', 'unless-stopped', '--env', 'EGRESS_ALLOW=' + ','.join(data['egress']), '--env', f'EGRESS_DENY={deny}',

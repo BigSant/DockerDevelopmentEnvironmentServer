@@ -1961,6 +1961,8 @@ Use one canonical address per physical machine. Aliases for the same machine wou
   traces, screenshots, so the run pages and artifacts read as for a local one). This host's own Docker calls (the
   networks' check, `compose down`, the images, the OOM events, the build cache, a run's container) go to the remote's
   daemon (`DOCKER_HOST=ssh://USER@HOST`). The memory and disk gates and the disk floor are measured there.
+  If rsync exits with SSH status 255, the worker retries that copy after one second and again after three seconds.
+  A failed transfer after a remote command never causes the worker to repeat the command.
 - *Safety:* a remote test host that is also a deploy target of a project registered here (or this host itself) is
   refused (`503 host_unconfigured`) unless `TEST_SHARED_HOSTS` names it (the operator's acceptance, per host; Test
   settings). `TEST_HOST_ROLE` and `TEST_SESSIONS_SHARE_PRODUCTION_HOST` are about this host only.
@@ -2381,6 +2383,10 @@ session's next runs **wait in its queue** (below); one at a time per project for
   is a refusal. It logs each decision; a run shows how many it allowed and refused (`egress`). This host decides last:
   `TEST_EGRESS=off` (Test settings) gives no session an egress, `TEST_EGRESS_DENY` (host:port patterns) wins over every
   project's list (the proxy refuses them too). A teardown removes the proxy and its network.
+  Proxies clear the shared Playwright image's Compose project and service labels. If only older proxies from
+  other sessions carry a project's label, cleanup skips Compose after verifying that the project has no networks
+  or volumes left. A mix of owned and foreign containers still blocks teardown. Image cleanup removes only
+  session-specific tags so other sessions can reuse shared images during database resets.
 - **Out of memory.** Each run's Playwright container has `TEST_RUN_MEMORY_MB` (1024) of memory and no swap (for
   `test`, the value its session's create wrote into the session; a new session takes a changed setting). When the
   kernel kills Playwright or a browser in it for that limit, the run's `error` says `the test container ran out of
