@@ -1712,6 +1712,128 @@ class RemoteTargetTest(Base):
             self.assertEqual(self.ts.find_session(sid)["status"], "creating")
             self.assertIsNone(self.ts.find_session(sid).get("host_problem"))
 
+    def test_waiter_moves_to_free_host_with_its_profile_and_starts_once(self):
+        self.config(self.pool + " local\nTEST_HOST_RESOURCES=vm.example:php_memory_mb=1024,php_cpus=2,"
+                    "playwright_memory_mb=1536,cache_mode=off,tmpfs=off\n")
+        probes = {"local": (4000, 90000, 0), "vm.example": (500, 90000, 0)}
+        opts = self.options(wait_for_memory=True, client_run_id="request", mock_memory_mb=1536)
+        with patch.object(self.ts, "probe_hosts", return_value=probes):
+            queued = self.ts.create(opts)[0]
+            self.assertEqual((queued["status"], queued["host"]), ("pending_memory", "local"))
+            sid = queued["id"]
+            probes["vm.example"] = (16000, 90000, 0)
+            self.ts.reconcile_pending_sessions(None)
+            self.ts.reconcile_pending_sessions(None)
+        self.assertEqual(self.detached, [("create-worker", f"--id={sid}")])
+        placed = self.ts.find_session(sid)
+        self.assertEqual(placed["remote"], self.ts.test_hosts()["vm.example"])
+        self.assertEqual(placed["host"], "vm.example")
+        self.assertEqual(placed["status"], "creating")
+        self.assertEqual(placed["audit"][-1]["previous_host"], "local")
+        self.assertEqual(placed["audit"][-1]["host"], "vm.example")
+        self.assertEqual(placed["memory_mb"], self.ts.session_memory_mb(self.ts.creation_limits("vm.example", 1536)))
+        self.assertEqual((placed["php_cpus"], placed["php_memory_mb"], placed["playwright_memory_mb"],
+                          placed["mock_memory_mb"], placed["cache_mode"]), (2, 1024, 1536, 1536, "off"))
+        self.assertEqual(self.ts.create(opts)[0]["id"], sid)
+        self.ts.create_worker(sid)
+        self.assertEqual(self.ts.find_session(sid)["status"], "ready")
+        self.assertTrue((self.remote / "test-sessions" / f"alpha.{sid}" / "repo/app/Makefile").is_file())
+
+    def test_an_older_waiter_keeps_its_place_but_does_not_block_another_free_host(self):
+        self.config(self.pool + " local\n")
+        for project in ("beta", "gamma"):
+            shutil.copytree(self.project, self.ts.PROJECTS / project)
+        probes = {"local": (1000, 90000, 0), "vm.example": (16000, 90000, 0)}
+        with patch.object(self.ts, "probe_hosts", return_value=probes):
+            existing = self.ts.create(self.options())[0]
+            self.ts.update_session("alpha", existing["id"], status="destroying")
+            probes.update({"local": (5000, 90000, 0), "vm.example": (500, 90000, 0)})
+            first, second, third = [self.ts.create(self.options(project=name, wait_for_memory=True))[0]
+                                    for name in ("alpha", "beta", "gamma")]
+            self.assertTrue(all(s["host"] == "local" for s in (first, second, third)))
+            self.detached.clear()
+            probes["vm.example"] = (8500, 90000, 0)
+            self.ts.reconcile_pending_sessions(None)
+        self.assertEqual(self.detached, [("create-worker", "--id=" + second["id"])])
+        self.assertEqual(self.ts.find_session(second["id"])["host"], "vm.example")
+        self.assertEqual(self.ts.find_session(existing["id"])["status"], "destroying")
+        for item in (first, third):
+            self.assertEqual(self.ts.find_session(item["id"])["status"], "pending_memory")
+
+    def test_a_waiter_cannot_start_on_a_removed_host_or_below_the_disk_floor(self):
+        memory = self.root / "proc/meminfo"
+        memory.write_text("MemAvailable: 1000000 kB\n")
+        sid = self.ts.create(self.options(wait_for_memory=True))[0]["id"]
+        memory.write_text("MemAvailable: 30000000 kB\n")
+        self.config("TEST_HOSTS=none\n")
+        self.ts.reconcile_pending_sessions(None)
+        self.assertEqual(self.detached, [])
+        self.config("TEST_HOSTS=local\n")
+        self.ts.reconcile_pending_sessions("low disk")
+        self.assertEqual(self.detached, [])
+        self.ts.reconcile_pending_sessions(None)
+        placed = self.ts.find_session(sid)
+        self.assertEqual((placed["status"], placed["host"], placed["remote"]), ("creating", "local", None))
+
+    def test_concurrent_rechecks_can_only_start_a_waiter_once(self):
+        self.config(self.pool + " local\n")
+        with patch.object(self.ts, "probe_host", return_value=(1000, 90000, 0)):
+            sid = self.ts.create(self.options(wait_for_memory=True))[0]["id"]
+        barrier = Barrier(2)
+
+        def simultaneous(hosts):
+            barrier.wait(timeout=10)
+            return {"local": (16000, 90000, 0), "vm.example": (1000, 90000, 0)}
+
+        with patch.object(self.ts, "probe_hosts", simultaneous), ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(self.ts.reconcile_pending_sessions, (None, None)))
+        self.assertCountEqual(results, [[], [f"started pending {sid}"]])
+        self.assertEqual(self.detached, [("create-worker", "--id=" + sid)])
+        self.assertEqual(self.ts.find_session(sid)["host"], "local")
+
+    def test_waiter_rechecks_the_pool_and_reservations_after_probing(self):
+        self.config(self.pool + " local\n")
+        probes = {"local": (4000, 90000, 0), "vm.example": (500, 90000, 0)}
+        with patch.object(self.ts, "probe_hosts", return_value=probes):
+            sid = self.ts.create(self.options(wait_for_memory=True))[0]["id"]
+        probes["vm.example"] = (16000, 90000, 0)
+
+        def remove_target(hosts):
+            self.config("TEST_HOSTS=local\n")
+            return probes
+
+        with patch.object(self.ts, "probe_hosts", remove_target):
+            self.ts.reconcile_pending_sessions(None)
+        self.assertEqual(self.detached, [])
+        self.config(self.pool + " local\n")
+
+        def reserve_target(hosts):
+            with patch.object(self.ts, "probe_hosts", return_value=probes):
+                sibling = self.ts.create(self.options())[0]
+            self.assertEqual(sibling["host"], "vm.example")
+            return probes
+
+        with patch.object(self.ts, "probe_hosts", reserve_target):
+            self.ts.reconcile_pending_sessions(None)
+        self.assertEqual(len(self.detached), 1)
+        self.assertEqual(self.ts.find_session(sid)["status"], "pending_memory")
+
+    def test_unreachable_host_can_be_replaced_but_never_by_a_full_disk(self):
+        self.config(self.pool + " local\nTEST_SESSION_DISK_MB=1024\nTEST_DISK_FLOOR_MB=4096\n")
+        probes = {"local": (4000, 90000, 0), "vm.example": (500, 90000, 0)}
+        with patch.object(self.ts, "probe_hosts", return_value=probes):
+            sid = self.ts.create(self.options(wait_for_memory=True))[0]["id"]
+            probes["local"] = self.ts.Refusal(503, "host unavailable", "gate_unknown")
+            probes["vm.example"] = (16000, 3000, 0)
+            self.ts.reconcile_pending_sessions(None)
+            self.assertEqual(self.detached, [])
+            self.assertEqual(self.ts.find_session(sid)["host_problem"], "host unavailable")
+            probes["vm.example"] = (16000, 90000, 0)
+            self.ts.reconcile_pending_sessions(None)
+        placed = self.ts.find_session(sid)
+        self.assertEqual((placed["status"], placed["host"]), ("creating", "vm.example"))
+        self.assertIsNone(placed["host_problem"])
+
     def test_a_pool_change_preserves_the_original_session_directory(self):
         first = self.ts.create(self.options())[0]
         self.config("TEST_HOSTS=local\n")
