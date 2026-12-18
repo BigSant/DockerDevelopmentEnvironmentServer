@@ -2304,6 +2304,32 @@ class WebUiTest(Worker):
         self.assertIn('name="action" value="testenv-destroy"', body, "a live session: destroy and extend")
         self.assertEqual(self.request("POST", "/run", {"csrf": self.csrf(), "pending": pending})[0], 400, "single use")
 
+    def test_shop_comparison_only_accepts_two_pinned_commits_at_session_creation(self):
+        ui = load_web_ui()
+
+        def create(body):
+            return ui.testenv_request("POST", "/test-sessions", {}, {}, {"project": "alpha", **body}, "token:agent")
+
+        base, fix = "a" * 40, "b" * 40
+        form = {"project": "alpha", "shop_ref": base, "shop_revert": fix}
+        self.assertEqual(ui.plan_testenv_create(form, {}).body, form)
+        with self.assertRaises(ui.Invalid):
+            ui.plan_testenv_create(dict(form, shop_ref="master"), {})
+        self.assertNotIn("shop_revert", ui.plan_testenv_create(dict(form, shop_revert=""), {}).body)
+        with patch.object(ui, "test_session_helper", return_value=(200, {"session": {"id": "ts-0123456789ab"}})) as helper:
+            for body in ({"shop_revert": fix}, {"shop_ref": "master", "shop_revert": fix},
+                         {"shop_ref": base, "shop_revert": None}, {"shop_ref": base, "shop_revert": [fix]},
+                         {"shop_ref": base, "shop_revert": "--help"}):
+                self.assertEqual(create(body)[0], 400)
+            helper.assert_not_called()
+            self.assertEqual(create({"shop_ref": base, "shop_revert": fix})[0], 202)
+            arguments = helper.call_args.args[0]
+            self.assertIn(("--shop-ref", base), arguments)
+            self.assertIn(("--shop-revert", fix), arguments)
+        shown = ui.Page.shop_revision({"shop_ref": base, "shop_revert": fix, "shop_tree": "c" * 40})
+        for value in (base, fix, "c" * 40):
+            self.assertIn(value[:12], shown)
+
     def test_a_database_reset_has_its_form_its_route_and_the_errors_of_the_helper(self):
         self.prepare_testenv()
         self.write_session(status="creating")

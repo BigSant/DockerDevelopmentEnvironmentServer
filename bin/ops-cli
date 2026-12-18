@@ -149,7 +149,11 @@ def retry_poll(error, identifier, failures, deadline, quiet):
 def cmd_session_change(url, token, options):
     creating = options.command == 'create'
     if creating:
-        body = {key: getattr(options, key) for key in ('project', 'db', 'db_kind', 'env_ref', 'shop_ref', 'ttl_minutes', 'mock_memory_mb')
+        if options.shop_revert is not None and not all(re.fullmatch('[0-9a-f]{40}', rev or '')
+                                                       for rev in (options.shop_ref, options.shop_revert)):
+            raise RuntimeError('--shop-revert requires full commit ids for both --shop-ref and --shop-revert')
+        body = {key: getattr(options, key) for key in ('project', 'db', 'db_kind', 'env_ref', 'shop_ref', 'shop_revert',
+                                                       'ttl_minutes', 'mock_memory_mb')
                 if getattr(options, key) is not None}
         body['client_run_id'] = options.client_run_id if options.client_run_id is not None else 'ops-' + secrets.token_hex(12)
         if options.wait_for_memory:
@@ -187,6 +191,12 @@ def cmd_session_change(url, token, options):
         if session.get('status') in waiting:
             time.sleep(max(0, min(2, deadline - time.monotonic())))
     status = session.get('status')
+    if creating and options.shop_revert:
+        confirmed = session.get('shop_ref') == options.shop_ref and session.get('shop_revert') == options.shop_revert
+        if status == 'ready':
+            confirmed = confirmed and not session.get('shop_commit') and re.fullmatch('[0-9a-f]{40}', session.get('shop_tree') or '')
+        if not confirmed:
+            raise RuntimeError(f'{sid}: the server did not confirm the requested shop_revert. Inspect this session before use.')
     if options.json:
         dump_json({**data, 'session': session})
     else:
@@ -753,6 +763,7 @@ def build_parser():
     create.add_argument('--db-kind', choices=('db', 'db-short'), help='Newest full or registry backup of the selected source')
     create.add_argument('--env-ref', help='Environment branch, tag or commit')
     create.add_argument('--shop-ref', help='Shop branch, tag or commit')
+    create.add_argument('--shop-revert', help='Reverse this commit in the test copy only (pin --shop-ref to a commit)')
     create.add_argument('--ttl-minutes', type=int, help='Session lifetime in minutes')
     create.add_argument('--client-run-id', help='Idempotency key (default: generate a fresh key)')
     create.add_argument('--mock-memory-mb', type=int, help='Minimum mock memory for this session (64-2048 MB)')
