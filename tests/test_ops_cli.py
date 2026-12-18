@@ -311,6 +311,20 @@ class SessionWorkflowTest(unittest.TestCase):
         (method, path, body), = self.requests
         self.assertEqual((method, path, body["db"], body["db_kind"]), ("POST", "/test-sessions", "backup:stage", "db"))
 
+    def test_create_requires_server_confirmation_of_the_requested_reversal(self):
+        base, fix, tree = "a" * 40, "b" * 40, "c" * 40
+        args = ("--json", "create", "alpha", "--shop-ref", base, "--shop-revert", fix)
+
+        def accept(url, token, method, path, body=None, **kwargs):
+            self.assertEqual((body["shop_ref"], body["shop_revert"]), (base, fix))
+            return 202, {"session": dict(self.sessions[0], shop_ref=base, shop_revert=fix, shop_tree=tree, shop_commit=None)}
+
+        self.assertEqual(self.invoke(*args, api=accept)[0], 0)
+        for override in ({}, {"shop_revert": fix, "shop_ref": base}, {"shop_ref": base, "shop_revert": tree}):
+            code, _, error = self.invoke(*args, api=[(202, {"session": dict(self.sessions[0], **override)})])
+            self.assertNotEqual(code, 0)
+            self.assertIn("shop_revert", error)
+
     def test_create_wait_polls_pending_memory_and_preserves_create_result(self):
         session = self.sessions[0]
         responses = [(202, {"session": dict(session, status="pending_memory"), "created": True}),

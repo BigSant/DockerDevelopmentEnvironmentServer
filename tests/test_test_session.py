@@ -228,10 +228,10 @@ class Base(unittest.TestCase):
         self.ts.write_json(directory / "session.json", data)
         return data
 
-    def ready_session(self, env_ref=None):
+    def ready_session(self, env_ref=None, **options):
         """A session made by create and its worker for real (git), with make replaced: (session, make calls)."""
         calls = []
-        made = self.ts.create(self.options(env_ref=env_ref))[0]
+        made = self.ts.create(self.options(env_ref=env_ref, **options))[0]
 
         def fake_make(log, directory, target, *arguments, **keywords):
             budget(directory, target)
@@ -245,6 +245,108 @@ class Base(unittest.TestCase):
         with patch.object(self.ts, "make", fake_make):
             self.ts.create_worker(made["id"])
         return self.ts.find_session(made["id"]), calls
+
+
+class ShopRevertTest(Base):
+    def test_same_probe_fails_without_the_fix_and_passes_with_it(self):
+        fix = self.push_branch("fix", {"app/public/feature.txt": "enabled"})
+        clone = self.ts.SESSIONS / "alpha/repo"
+        dirs = self.ts.clone(self.project, clone, fix, self.root / "log")
+        content = self.ts.SESSIONS / "alpha/content"
+
+        def probe(change):
+            self.ts.shop_code(self.project, clone, fix, content, self.root / "log", dirs, None, change)
+            return (content / "public/feature.txt").is_file()
+
+        self.assertFalse(probe(fix))
+        self.assertTrue(probe(None))
+        self.assertEqual(git(clone, "rev-parse", "HEAD"), fix)
+        self.assertFalse(git(clone, "status", "--porcelain"))
+
+    def test_oversized_change_is_refused_before_export(self):
+        fix = self.push_branch("oversized", {"app/public/file": "x" * 2048})
+        with patch.object(self.ts, "PATCH_LIMIT", 1024):
+            self.refused(413, self.ts.reverted_shop_tree, self.project, fix, fix, "app/public")
+
+    def test_reverse_a_merge_only_in_the_session_and_keep_the_rest_of_the_pinned_version(self):
+        code = self.project / "app/public"
+        code.mkdir(parents=True, exist_ok=True)
+        git(code, "init", "-q", "-b", "master")
+        page = code / "page.php"
+        page.write_text("before\n" + "untouched\n" * 10)
+        (code / "deleted.php").write_text("restore me")
+        git(code, "add", "-A")
+        git(code, "commit", "-qm", "base")
+        git(code, "checkout", "-qb", "fix")
+        page.write_text("after\n" + "untouched\n" * 10)
+        (code / "added.php").write_text("fix")
+        (code / "deleted.php").unlink()
+        git(code, "add", "-A")
+        git(code, "commit", "-qm", "fix")
+        git(code, "checkout", "-q", "master")
+        git(code, "merge", "--no-ff", "-qm", "merge", "fix")
+        fix = git(code, "rev-parse", "HEAD")
+        page.write_text(page.read_text() + "later change\n")
+        git(code, "commit", "-qam", "later change")
+        base = git(code, "rev-parse", "HEAD")
+        content = self.ts.SESSIONS / "alpha/content"
+        tree, dropped, _ = self.ts.shop_code(self.project, self.project, base, content, self.root / "log", {}, None, fix)
+        self.assertFalse(dropped)
+        self.assertEqual((content / "public/page.php").read_text(), page.read_text().replace("after", "before"))
+        self.assertFalse((content / "public/added.php").exists())
+        self.assertEqual((content / "public/deleted.php").read_text(), "restore me")
+        self.assertEqual(git(content / ".code.git", "cat-file", "-t", tree), "tree")
+        self.assertEqual(git(code, "rev-parse", "HEAD"), base)
+        self.assertFalse(git(code, "status", "--porcelain"))
+        self.assertTrue(page.read_text().startswith("after"))
+        self.assertFalse(self.ts.git(code, "rev-parse", "-q", "--verify", tree + "^{tree}", check=False))
+
+    def test_mixed_commit_keeps_the_trusted_tree_and_reports_a_comparison_instead_of_a_shop_commit(self):
+        fix = self.push_branch("fix", {"app/public/fix.php": "fixed", "app/env/common.env": "IGNORED=1"})
+        session, _ = self.ready_session(shop_ref=fix, shop_revert=fix, client_run_id="comparison")
+        self.assertEqual(session["status"], "ready", session.get("error"))
+        shown = self.ts.public_session(session)
+        self.assertEqual((shown["shop_ref"], shown["shop_revert"], shown["shop_commit"]), (fix, fix, None))
+        self.assertRegex(shown["shop_tree"], "^[0-9a-f]{40}$")
+        root = self.ts.SESSIONS / "alpha"
+        self.assertFalse((root / "content/public/fix.php").exists())
+        self.assertIn("PROJECT_NAME=alpha", (root / "repo/app/env/common.env").read_text())
+        self.assertFalse(git(root / "repo", "diff", "--cached", "--name-only"))
+        same, created = self.ts.create(self.options(shop_ref=fix, shop_revert=fix, client_run_id="comparison"))
+        self.assertFalse(created)
+        self.assertEqual(same["id"], session["id"])
+        for overrides in ({}, {"shop_ref": "b" * 40, "shop_revert": fix}, {"shop_ref": fix, "shop_revert": "c" * 40}):
+            self.refused(409, self.ts.create, self.options(client_run_id="comparison", **overrides),
+                         reason="client_run_id_conflict")
+        run, _ = self.ts.start_run({"session": session["id"], "target": "test"}, "agent", True, {})
+        for key in ("shop_ref", "shop_revert", "shop_tree", "shop_commit"):
+            self.assertEqual(run.get(key), shown[key])
+        with patch.object(self.ts, "setup_has", return_value=True), patch.object(
+                self.ts, "setup_version", return_value={"commit": "f" * 40}):
+            self.assertEqual(self.ts.report_revisions(session, "a" * 40, "b" * 40), [])
+
+    def test_invalid_or_unrelated_changes_never_fall_back_to_the_unmodified_shop(self):
+        for ref, fix in ((None, "a" * 40), ("main", "b" * 40), ("a" * 40, "HEAD"), ("a" * 40, "b" * 39), ("a" * 40, "")):
+            self.refused(400, self.ts.create, self.options(shop_ref=ref, shop_revert=fix))
+        for target in ("stage", "live", "test"):
+            self.refused(400, self.ts.start_run, {"target": target, "project": "alpha", "shop_revert": "a" * 40},
+                         "agent", True, {})
+        plain = self.push_branch("no-shop", {"app/env/example": "x"})
+        link = self.push_branch("symlink", {"app/public/page": "page"}, [("app/public/link", "../../env")])
+        fix = self.push_branch("one", {"app/public/page.php": "one"})
+        other = self.push_branch("two", {"app/public/page.php": "two"})
+        git(self.work, "checkout", "-q", "one")
+        (self.work / "app/public/page.php").write_text("conflict")
+        git(self.work, "commit", "-qam", "same lines")
+        git(self.work, "push", "-q", "origin", "one")
+        git(self.project, "fetch", "-q", "origin")
+        conflict = git(self.project, "rev-parse", "origin/one")
+        root = git(self.project, "rev-parse", "origin/master")
+        for base, change in ((plain, plain), (link, link), (other, fix), (fix, root), (fix, "f" * 40), (conflict, fix)):
+            with self.subTest(base=base, change=change):
+                self.refused(400, self.ts.shop_code, self.project, self.project, base, self.ts.SESSIONS / "alpha/content",
+                             self.root / "log", {}, None, change)
+                self.assertFalse((self.ts.SESSIONS / "alpha/content/public").exists())
 
 
 class TrustTest(Base):

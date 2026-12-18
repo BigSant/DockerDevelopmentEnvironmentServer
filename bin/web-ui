@@ -1685,6 +1685,11 @@ def match_env_token(secret):
     return matched
 
 
+def pinned_shop_comparison(body):
+    return all(isinstance(body.get(key), str) and re.fullmatch('[0-9a-f]{40}', body[key])
+               for key in ('shop_ref', 'shop_revert'))
+
+
 def plan_testenv_create(form, status):
     if 'host' in form or 'target' in form:
         raise Invalid('The server selects a test host automatically.')
@@ -1703,6 +1708,11 @@ def plan_testenv_create(form, status):
         given = git_ref(form, key, label)
         if given:
             body[key] = given
+    reverse = value(form, 'shop_revert')
+    if reverse:
+        body['shop_revert'] = reverse
+        if not pinned_shop_comparison(body):
+            raise Invalid('To reverse a fix, enter full commit IDs for both the shop ref and the fix.')
     ttl = value(form, 'ttl', re.compile(r'[0-9]{1,4}'), 'TTL (minutes)')
     if ttl:
         body['ttl_minutes'] = int(ttl)
@@ -6349,6 +6359,14 @@ class Page:
                 '<th scope="col">Target</th><th scope="col">Suite / tags</th><th scope="col">Results</th><th scope="col">By</th>'
                 '<th scope="col">Times</th></tr></thead><tbody>' + ''.join(rows) + '</tbody></table></div>')
 
+    @staticmethod
+    def shop_revision(data):
+        if data.get('shop_revert'):
+            return (f' · shop <code>{e(str(data["shop_ref"])[:12])}</code> without '
+                    f'<code>{e(str(data["shop_revert"])[:12])}</code>'
+                    + (f' · tree <code>{e(str(data["shop_tree"])[:12])}</code>' if data.get('shop_tree') else ''))
+        return f' · shop <code>{e(str(data.get("shop_commit") or "?")[:12])}</code>'
+
     def testenv_session_facts(self, session):
         if not session:
             return '<div class="empty">No session.</div>'
@@ -6365,8 +6383,9 @@ class Page:
                 ('Commit', f'<code>{e(str(session.get("env_commit") or "?")[:12])}</code> '
                            f'<span class="muted">{e(session.get("env_branch") or session.get("env_ref") or "")}</span>'
                            f' · specs <code>{e(str(session.get("tests_commit") or "?")[:12])}</code>'
-                           f' · shop <code>{e(str(session.get("shop_commit") or "?")[:12])}</code> '
-                           f'<span class="muted">{e(session.get("shop_ref_used") or "")}</span>'),
+                           + self.shop_revision(session)
+                           + (f' <span class="muted">{e(session.get("shop_ref_used") or "")}</span>'
+                              if not session.get('shop_revert') else '')),
                 *([('Newer', f'<span class="warn">newer commit on origin/{e(self.origin["branch"])}: '
                                 f'<code>{e(str(self.origin["commit"])[:12])}</code> – a new session takes it</span>')]
                   if isinstance(self.origin, dict) and self.origin.get('commit') and self.testenv_live(session)
@@ -6656,6 +6675,8 @@ class Page:
                           '<option value="db">Full (all tables)</option></select></label>' +
                           self.text_field('env_ref', 'Environment ref (optional)', 'the deploy branch') +
                           self.text_field('shop_ref', 'Shop ref (optional)', 'the code repository\'s current branch') +
+                          self.text_field('shop_revert', 'Reverse a fix in this test copy (optional)',
+                                          'Use full commit IDs here and in Shop ref') +
                           self.text_field('ttl', 'TTL in minutes (optional)', '120') +
                           self.text_field('mock_memory_mb', 'Minimum mock memory in MB (optional)',
                                           '64–2048, leave blank for the host setting') +
@@ -6778,7 +6799,7 @@ class Page:
                                f'<code>{e(str(run.get("specs_commit") or "?")[:12])}</code>)</span>' if run.get('tests_ref') else
                                f' · project specs <code>{e(str(run["specs_commit"])[:12])}</code>'
                                if run.get('specs_commit') and run.get('specs_commit') != run.get('tests_commit') else '')
-                            + (f' · shop <code>{e(str(run["shop_commit"])[:12])}</code>' if run.get('shop_commit') else '')),
+                            + (self.shop_revision(run) if run.get('shop_commit') or run.get('shop_revert') else '')),
                 ('By', e(run.get('created_by') or '—') + (f' · cancelled by {e(run["cancelled_by"])}' if run.get('cancelled_by') else '')),
                 ('Times', f'{self.testenv_time(run.get("created_at"))}'
                           + (f' · started {self.testenv_time(run.get("started_at"))}' if run.get('started_at') else '')
@@ -8310,7 +8331,7 @@ TESTENV_ROUTES = (
     ('GET', BACKUP_JOB, 'manage', 'Status of a database or files refresh for this project.', (200, 404)),
     ('GET', '/test-sessions', 'view', 'Every test session and its assigned host. A project can have live sessions on different hosts.',
      (200, 503)),
-    ('POST', '/test-sessions', 'manage', 'Create a test session: {project, db?: "dataset:<name>" | "backup:<env>" (default: the project\'s TEST_DB_DEFAULT), env_ref?, shop_ref?, '
+    ('POST', '/test-sessions', 'manage', 'Create a test session: {project, db?: "dataset:<name>" | "backup:<env>" (default: the project\'s TEST_DB_DEFAULT), env_ref?, shop_ref?, shop_revert?, '
                                           'db_kind?: "db" (full) or "db-short" (registry), ttl_minutes?, client_run_id?, wait_for_memory?, mock_memory_mb?} → 202 {session}. The server chooses '
                                           'a host from TEST_HOSTS automatically. A project can run one live session per host. The host-side '
                                           'tree is always a trusted commit (env_ref when trusted, else the deploy branch); an '
@@ -8585,7 +8606,7 @@ def run_page_options(query):
 def testenv_intent(method, route, places, body):
     """The audit line of a change before it is made (what is asked; never a patch or a storage state)."""
     body = body if isinstance(body, dict) else {}
-    keys = ('project', 'db', 'db_kind', 'set', 'env_ref', 'shop_ref', 'target', 'environment', 'session', 'client_run_id', 'path',
+    keys = ('project', 'db', 'db_kind', 'set', 'env_ref', 'shop_ref', 'shop_revert', 'target', 'environment', 'session', 'client_run_id', 'path',
             'minutes', 'kind', 'shard', 'rerun_failed', 'rerun_not_run', 'tests_ref', 'specs_ref', 'report', 'tag', 'ref', 'branch')
     # A page path without its query string (it may carry a token); nothing else free-form is logged.
     shown = ' '.join(f'{key}={(str(body[key]).split("?")[0] if key == "path" else str(body[key]))[:100]}' for key in keys
@@ -8671,13 +8692,15 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
     if route == '/test-sessions':
         if any(key in body or key in query for key in ('host', 'test_host', 'target', 'test_target', 'target_test')):
             return 400, {'error': 'the server selects a test host automatically', 'status': 400}, None
+        if 'shop_revert' in body and not pinned_shop_comparison(body):
+            return 400, {'error': 'shop_ref and shop_revert must both be full commit ids', 'status': 400}, None
         arguments = ['create', ('--by', caller)]
         if 'db_kind' in body:
             if body['db_kind'] not in ('db', 'db-short'):
                 return 400, {'error': 'db_kind: db or db-short', 'status': 400}, None
             arguments.append(('--db-kind', body['db_kind']))
         for key, option in (('project', '--project'), ('db', '--db'), ('env_ref', '--env-ref'), ('shop_ref', '--shop-ref'),
-                            ('client_run_id', '--client-run-id')):
+                            ('shop_revert', '--shop-revert'), ('client_run_id', '--client-run-id')):
             if body.get(key) is not None:
                 if not isinstance(body[key], str) or not 0 < len(body[key]) <= 200 or '\0' in body[key]:
                     return 400, {'error': f'{key}: a string', 'status': 400}, None
@@ -9138,6 +9161,7 @@ TESTENV_SCHEMAS = {
         'env_branch': {'type': 'string', 'description': 'the trusted branch that contains env_commit'},
         'tests_commit': {'type': 'string', 'description': 'where tests/playwright and config/playwright come from'},
         'shop_ref': {'type': ['string', 'null']}, 'shop_commit': {'type': ['string', 'null']},
+        'shop_revert': {'type': ['string', 'null']}, 'shop_tree': {'type': ['string', 'null']},
         'step': {'type': ['string', 'null']}, 'error': {'type': ['string', 'null']}, 'url': {'type': ['string', 'null']},
         'created_at': {'type': 'string', 'format': 'date-time'}, 'expires_at': {'type': 'string', 'format': 'date-time'},
         'max_expires_at': {'type': 'string', 'format': 'date-time'}, 'active_run': {'type': ['string', 'null']},
@@ -9211,6 +9235,8 @@ TESTENV_SCHEMAS = {
         'artifacts': {'type': 'array', 'items': {'type': 'object'}},
         'client_run_id': {'type': 'string'}, 'env_commit': {'type': 'string', 'pattern': '^[0-9a-f]{40}$'},
         'tests_commit': {'type': 'string', 'pattern': '^[0-9a-f]{40}$'}, 'shop_commit': {'type': 'string', 'pattern': '^[0-9a-f]{40}$'},
+        'shop_ref': {'type': 'string'}, 'shop_revert': {'type': 'string', 'pattern': '^[0-9a-f]{40}$'},
+        'shop_tree': {'type': 'string', 'pattern': '^[0-9a-f]{40}$'},
         'roles': {'type': 'array', 'items': {'type': 'string'}}, 'snapshot': {'type': 'object'},
         'host': {'type': 'string', 'description': 'where it ran: local, or its session\'s remote test host'},
         'workers': {'type': ['integer', 'string'], 'description': 'Playwright workers (AUTOTEST_WORKERS); "auto" while it '
@@ -9308,12 +9334,16 @@ TESTENV_SCHEMAS = {
                                          'started (not_run), as rerun_failed runs the failed ones; not with rerun_failed'},
         'tests_ref': {'type': 'string', 'description': 'a test-framework branch, tag or commit'},
         'specs_ref': {'type': 'string', 'description': 'an environment repo branch, tag or commit (overlays tests/playwright and config/playwright)'}}},
-    'SessionRequest': {'type': 'object', 'required': ['project'], 'properties': {
+    'SessionRequest': {'type': 'object', 'required': ['project'], 'if': {'required': ['shop_revert']},
+                       'then': {'required': ['shop_ref'], 'properties': {'shop_ref': {'pattern': '^[0-9a-f]{40}$'}}},
+                       'properties': {
         'project': {'type': 'string'},
         'db': {'type': 'string', 'description': 'dataset:<name> or backup:<env>; default the project\'s TEST_DB_DEFAULT'},
         'db_kind': {'type': 'string', 'enum': ['db', 'db-short'], 'description': 'For backups only. Use the newest full or registry copy of that environment.'},
         'env_ref': {'type': 'string', 'description': 'a branch, tag or commit of the environment repository'},
         'shop_ref': {'type': 'string', 'description': 'a branch, tag or commit of the code'},
+        'shop_revert': {'type': 'string', 'pattern': '^[0-9a-f]{40}$',
+                        'description': 'Reverse one ancestor of a pinned shop_ref in the test copy only (first parent for merges).'},
         'ttl_minutes': {'type': 'integer', 'minimum': 1}, 'client_run_id': {'type': 'string', 'pattern': '^[A-Za-z0-9._:-]{1,100}$'},
         'mock_memory_mb': {'type': 'integer', 'minimum': 64, 'maximum': 2048,
                            'description': 'minimum mock container memory for this session'},

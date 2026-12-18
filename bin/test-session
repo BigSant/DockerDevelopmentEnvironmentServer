@@ -33,7 +33,7 @@ bin/update-setup moves setup it holds new work ($ROOT/test-runs/.setup-update-ho
 stage/live runs and new sessions wait before their first make, and what runs goes on (update_hold).
 
 Usage (as the UI calls it, --OPTION=VALUE; every value is checked again here):
-  test-session create --project=P [--db=dataset:NAME|backup:ENV] [--db-kind=db|db-short] [--env-ref=REF] [--shop-ref=REF] [--ttl=MINUTES]
+  test-session create --project=P [--db=dataset:NAME|backup:ENV] [--db-kind=db|db-short] [--env-ref=REF] [--shop-ref=REF] [--shop-revert=SHA] [--ttl=MINUTES]
                       [--client-run-id=K] --by=CALLER
   test-session list | show --id=ID | extend --id=ID --minutes=M | destroy --id=ID --by=CALLER
   test-session run --by=CALLER [--manage] < REQUEST.json     (README "Test environments")
@@ -2531,7 +2531,7 @@ def append_audit(existing, action, actor, **extra):
 def public_session(data):
     shown = {key: data.get(key) for key in ('id', 'project', 'status', 'db', 'db_kind', 'db_backup', 'env_ref', 'env_commit', 'env_branch',
                                             'tests_commit', 'tests_source', 'shop_ref', 'shop_ref_used', 'shop_commit',
-                                            'shop_source',
+                                            'shop_source', 'shop_revert', 'shop_tree',
                                             'shop_dropped', 'step', 'error', 'created_by', 'destroyed_by', 'active_run', 'domain',
                                             'client_run_id', 'memory_mb', 'mock_memory_mb', 'playwright_memory_mb', 'php_memory_mb', 'php_cpus',
                                             'cache_mode', 'tmpfs', 'host_problem',
@@ -2694,6 +2694,10 @@ def create(options):
     for key in ('env_ref', 'shop_ref'):
         if getattr(options, key) and not REF.fullmatch(getattr(options, key)):
             raise Refusal(400, f'{key}: a branch, tag or commit')
+    revert = getattr(options, 'shop_revert', None)
+    if revert is not None and (not isinstance(revert, str) or not COMMIT.fullmatch(revert)
+                               or not COMMIT.fullmatch(options.shop_ref or '')):
+        raise Refusal(400, 'shop_revert requires two full commit ids: shop_ref and shop_revert')
     client = getattr(options, 'client_run_id', None)
     if client is not None and not CLIENT_RUN_ID.fullmatch(client):
         raise Refusal(400, 'client_run_id: 1–100 letters, digits, . _ : -')
@@ -2703,7 +2707,7 @@ def create(options):
     hosts = test_hosts()
     known, free = free_hosts(options.project, client, hosts, sessions())
     if known:
-        return existing_session(known, options.db, requested_kind)
+        return existing_session(known, options.db, requested_kind, options.shop_ref, revert)
     docker_directory(root)
     require_setup()
     require_setup(MEDIA_CAPABILITY, '5.14.0')
@@ -2731,7 +2735,7 @@ def create(options):
         records = sessions()
         known, free = free_hosts(options.project, client, hosts, records)
         if known:
-            return existing_session(known, options.db, requested_kind)
+            return existing_session(known, options.db, requested_kind, options.shop_ref, revert)
         if deploy_running(root):
             raise Refusal(409, f'a deploy of {options.project} is running; try again when it has finished', 'deploy_locked')
         remote, limits, pending_memory = choose_host(
@@ -2754,7 +2758,8 @@ def create(options):
                 'env_ref': options.env_ref or branch, 'env_commit': commit, 'env_branch': branch,
                 # Known now when env_ref is trusted (the specs are that commit's); else once creating has fetched them.
                 'tests_commit': commit if (trusted_ref or not options.env_ref) else None,
-                'shop_ref': options.shop_ref, 'created_at': moment, 'expires_at': moment + ttl * 60, 'ttl_minutes': ttl,
+                'shop_ref': options.shop_ref, 'shop_revert': revert,
+                'created_at': moment, 'expires_at': moment + ttl * 60, 'ttl_minutes': ttl,
                 'created_by': options.by, 'actor': options.by,
                 'step': 'waiting for memory' if pending_memory else 'queued',
                 'client_run_id': client, 'format': SESSION_FORMAT,
@@ -2994,12 +2999,56 @@ def prepare_tree(root, tree, commit, log):
     return app, clone_dir, git_dirs
 
 
-def shop_code(root, clone_dir, shop_ref, content, log, git_dirs, trusted):
+def reverted_shop_tree(repository, base, fix, prefix):
+    """Reverse a shop commit against a pinned session copy. Only a temporary index sees the change."""
+    if (peel(repository, fix) != fix or peel(repository, base) != base or
+            git(repository, 'merge-base', '--is-ancestor', fix, base, check=False, raw=True) is None):
+        raise Refusal(400, 'shop_revert must be a commit in the history of shop_ref')
+    parent = git(repository, 'rev-parse', '--verify', '-q', fix + '^1', check=False)
+    if not COMMIT.fullmatch(parent):
+        raise Refusal(400, 'shop_revert needs a first parent in the session copy')
+    # One diff supplies both modes and patch. Neither a caller-supplied path nor arbitrary patch text is accepted.
+    command = ['git', *GIT_HARDENING, '-C', str(repository)]
+    diff = ['diff', '--raw', '-z', '-p', '--binary', '--no-renames', '--no-ext-diff', '--no-textconv',
+            '--no-color', '--src-prefix=a/', '--dst-prefix=b/', parent, fix, '--']
+    if prefix:
+        diff.append(prefix + '/')
+    with subprocess.Popen(command + diff, env=git_environment(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        delta = proc.stdout.read(PATCH_LIMIT + 1)
+        if len(delta) > PATCH_LIMIT:
+            proc.kill()
+            raise Refusal(413, f'shop_revert: diff exceeds {PATCH_LIMIT} bytes')
+        if proc.wait():
+            raise Refusal(400, 'shop_revert: cannot read the shop change')
+    entries, _, patch = delta.partition(b'\0\0')
+    if not patch:
+        raise Refusal(400, 'shop_revert: no shop files changed')
+    for entry in entries.split(b'\0')[::2]:
+        if not re.match(rb'^:(?:000000|100644|100755) (?:000000|100644|100755) ', entry):
+            raise Refusal(400, 'shop_revert: only regular shop files are supported')
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(git_environment(), GIT_INDEX_FILE=str(Path(tmp) / 'index'))
+
+        def index(*args, data=b''):
+            result = subprocess.run(command + list(args), env=env, input=data, capture_output=True, timeout=120)
+            if result.returncode:
+                raise Refusal(400, 'shop_revert: cannot reverse this change cleanly on shop_ref')
+            return result.stdout.strip().decode('ascii')
+
+        index('read-tree', base)
+        index('apply', '--cached', '--reverse', '--whitespace=nowarn', data=patch)
+        tree = index('write-tree')
+        if not COMMIT.fullmatch(tree) or tree == git(repository, 'rev-parse', base + '^{tree}'):
+            raise Refusal(400, 'shop_revert did not change the tree')
+        return tree
+
+
+def shop_code(root, clone_dir, shop_ref, content, log, git_dirs, trusted, revert=None):
     """content/public: the shop code (code that runs only in the session's containers), as regular files only.
     app/public as its own repository: from a bare copy of it in the session (content/.code.git; anything a shop_ref
     needs is fetched there, never into the build root), at shop_ref or the build root's code commit; its submodules
     are left out (and said so). In one repository: app/public of shop_ref, else of the trusted commit.
-    (commit or None, what was left out, where shop_ref came from)."""
+    (commit or comparison tree, what was left out, where shop_ref came from)."""
     code = root / 'app/public'
     target = content / 'public'
     if (code / '.git').exists():
@@ -3021,14 +3070,19 @@ def shop_code(root, clone_dir, shop_ref, content, log, git_dirs, trusted):
                 commit = peel(mirror, wanted)
         if not commit:
             raise Refusal(400, f'shop_ref {shop_ref} is not a commit, tag or branch of the code repository')
-        return commit, export_tree(mirror, {}, commit, '', target, log), source
-    commit, source = trusted, None
-    if shop_ref:
-        origin = git(env_repo(root), 'config', '--get', 'remote.origin.url', check=False)
-        commit, source = fetch_ref(clone_dir, shop_ref, origin, log)
-        if not commit:
-            raise Refusal(400, f'shop_ref {shop_ref} is not a commit, tag or branch of the repository')
-    return commit, export_tree(clone_dir, git_dirs, commit, in_repo(root, 'app/public'), target, log), source
+        repository, git_dirs, prefix = mirror, {}, ''
+    else:
+        repository, prefix = clone_dir, in_repo(root, 'app/public')
+        commit, source = trusted, None
+        if shop_ref:
+            origin = git(env_repo(root), 'config', '--get', 'remote.origin.url', check=False)
+            commit, source = fetch_ref(clone_dir, shop_ref, origin, log)
+            if not commit:
+                raise Refusal(400, f'shop_ref {shop_ref} is not a commit, tag or branch of the repository')
+    if revert is not None and commit != shop_ref:
+        raise Refusal(400, 'shop_ref must name the exact base commit for shop_revert')
+    revision = reverted_shop_tree(repository, commit, revert, prefix) if revert else commit
+    return revision, export_tree(repository, git_dirs, revision, prefix, target, log), source
 
 
 def framework_code(root, clone_dir, git_dirs, commit, content, log):
@@ -3198,8 +3252,12 @@ def create_worker(identifier):
         write_specs(content, spec_files(clone_dir, git_dirs, tests, data['env_commit'], log, in_repo(root, 'app')))
         step = 'shop'
         advance(step)
-        shop, dropped, shop_source = shop_code(root, clone_dir, data.get('shop_ref'), content, log, git_dirs, data['env_commit'])
-        advance('test-init', shop_commit=shop, shop_dropped=dropped or None, shop_source=shop_source,
+        revert = data.get('shop_revert')
+        shop, dropped, shop_source = shop_code(root, clone_dir, data.get('shop_ref'), content, log, git_dirs,
+                                              data['env_commit'], revert)
+        # A comparison cannot attest the original commit or supply its revision to a release report.
+        advance('test-init', shop_commit=None if revert else shop, shop_tree=shop if revert else None,
+                shop_dropped=dropped or None, shop_source=shop_source,
                 shop_ref_used=data.get('shop_ref') or default_shop_ref(root, data))
         if make(log, app, 'test-init', fetch=('env/', '.generated/test/session-budget.json')):
             raise RuntimeError('make test-init failed (see the session log)')
@@ -4645,7 +4703,8 @@ def public_run(data, full=True, positions=None):
     """A run as the API shows it; with full false (the caller has only "view") a run with storage states shows only
     VIEW_ONLY. A run waiting in its session's queue has its position (positions: the session's, when known)."""
     shown = {key: data.get(key) for key in ('id', 'kind', 'status', 'target', 'project', 'environment', 'session', 'url',
-                                            'env_ref', 'env_commit', 'tests_commit', 'shop_commit', 'grep', 'grep_invert',
+                                            'env_ref', 'env_commit', 'tests_commit', 'shop_commit', 'shop_ref', 'shop_revert', 'shop_tree',
+                                            'grep', 'grep_invert',
                                             'files', 'deploy_check', 'stage_write_safe', 'patch_sha256', 'patch_files', 'oom',
                                             'client_run_id', 'step', 'error', 'errors', 'summary', 'tests', 'artifacts',
                                             'created_by', 'roles', 'path', 'snapshot', 'workers', 'memory_mb', 'cpus', 'egress',
@@ -5673,6 +5732,8 @@ def start_run(request, by, manage, states, kind='run'):
     """Check a run request, record it and start its worker; the existing run for a client_run_id given again."""
     if not isinstance(request, dict):
         raise Refusal(400, 'the request body must be a JSON object')
+    if 'shop_revert' in request:
+        raise Refusal(400, 'shop_revert belongs on test session creation only')
     client = request.get('client_run_id')
     if client is not None and not CLIENT_RUN_ID.fullmatch(str(client)):
         raise Refusal(400, 'client_run_id: 1–100 letters, digits, . _ : -')
@@ -5746,6 +5807,7 @@ def start_run(request, by, manage, states, kind='run'):
                                 'started (session_ending), a running one is stopped with its report kept')
         data.update(env_ref=session.get('env_ref'), env_commit=session.get('env_commit'),
                     tests_commit=session.get('tests_commit'), shop_commit=session.get('shop_commit'),
+                    shop_ref=session.get('shop_ref'), shop_revert=session.get('shop_revert'), shop_tree=session.get('shop_tree'),
                     host=session.get('host') or 'local', remote=session.get('remote'))
         if session.get('remote') and states:
             raise Refusal(400, 'storage_states are not supported on a remote test target (Vault\'s handoff is on this '
@@ -8335,7 +8397,9 @@ def backup_arguments(data, place):
     return (*arguments, 'backup_kind=db')
 
 
-def existing_session(session, source, requested_kind):
+def existing_session(session, source, requested_kind, ref=None, revert=None):
+    if session.get('shop_revert') != revert or (revert and session.get('shop_ref') != ref):
+        raise Refusal(409, 'this client_run_id already has different shop code', 'client_run_id_conflict')
     if requested_kind and (session.get('db') != source or session.get('db_kind') != requested_kind):
         raise Refusal(409, 'this client_run_id already has a different database', 'client_run_id_conflict')
     return public_session(session), False
@@ -8437,7 +8501,7 @@ def parser(internal):
     found = Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False,
                    add_help=False)
     found.add_argument('command', choices=PUBLIC + (INTERNAL if internal else ()))
-    for option in ('--project', '--db', '--env-ref', '--shop-ref', '--id', '--session', '--name', '--client-run-id'):
+    for option in ('--project', '--db', '--env-ref', '--shop-ref', '--shop-revert', '--id', '--session', '--name', '--client-run-id'):
         found.add_argument(option)
     found.add_argument('--db-kind', choices=('db', 'db-short'))
     found.add_argument('--ttl', type=int)
@@ -8510,7 +8574,7 @@ def read_request(stream, limit=REQUEST_LIMIT):
 def normalized(options):
     """The options as --OPTION=VALUE arguments (a value such as --help stays a value)."""
     given = [options.command]
-    for key in ('project', 'db', 'env_ref', 'shop_ref', 'id', 'session', 'name', 'client_run_id', 'ttl', 'minutes', 'by',
+    for key in ('project', 'db', 'env_ref', 'shop_ref', 'shop_revert', 'id', 'session', 'name', 'client_run_id', 'ttl', 'minutes', 'by',
                 'offset', 'limit', 'at', 'status', 'test_id', 'artifacts_offset', 'artifacts_limit', 'wait', 'format',
                 'timing_sort', 'timing_offset', 'since', 'level', 'lines', 'mock_memory_mb'):
         value = getattr(options, key)

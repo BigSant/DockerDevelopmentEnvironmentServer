@@ -2023,6 +2023,16 @@ trusted:
   `bin/test-session fetch --project=NAME`, audited), and a live session older than that tip says so. The
   session's tree is a clone of that commit and nothing of the caller's is ever written into it; its images are built
   before anything of the caller's exists.
+- To check a single fix against a working version, create two isolated test sessions with the same full
+  `shop_ref`, tests and data. For the first session only, supply the fix's full commit ID as `shop_revert` on
+  `POST /api/v1/test-sessions` or use `ops-cli create alpha --shop-ref "$BASE" --shop-revert "$FIX" --wait`.
+  Use distinct client run IDs. Run the same check in both sessions and verify that it fails for the expected
+  reason only in the first one. A startup failure cannot demonstrate a regression.
+  The worker reverses the commit's change relative to its first parent in a temporary Git index inside
+  the test workflow. A single repository contributes only changes under the shop directory. The trusted
+  environment, framework, test selection and original checkout stay intact. The fix must be in the pinned
+  history and have a parent. Conflicts, missing commits, empty shop changes, symlinks, submodule changes
+  and diffs larger than 1 MiB fail the comparison. Supply both IDs as 40 lowercase hex digits.
 - *Content the caller chooses* – the specs and their configuration (`tests/playwright/`, `config/playwright/`) of an
   untrusted `env_ref` or of a `patch`, and the shop code of `shop_ref` – may come from any branch, but only as **data
   directories outside the tree** (`$WORK/test-sessions/<project>/content/{tests,config,public}`; regular files only, no
@@ -2641,6 +2651,10 @@ in separate sessions while a longer suite runs.
   `shop_ref` (as given, or null), `env_commit` and `tests_commit` (40 hex), `created_at`, `expires_at`,
   `max_expires_at`; once ready `url`. Statuses: `creating` → `ready`, then `destroying` → `destroyed` | `expired`, or
   `failed`. Final: `destroyed`, `expired`, `failed`.
+- For a comparison, verify that the server echoed both `shop_ref` and `shop_revert`. Once ready, the session
+  and its runs identify the resulting Git tree by `shop_tree`. The session has a null `shop_commit` and the run
+  omits it. This keeps comparison results out of commit attestations and parallel release checks. Reusing the
+  same session creation key for a different reversal or base returns `409 client_run_id_conflict`.
 - A Run always has `id`, `kind`, `status`, `target`, `project`, `created_at`; `env_commit` (40 hex). Statuses: `queued`
   (with `queued: true` and `position` while it waits in its session's queue),
   `running`, `cancelling` (not final); `passed`, `failed`, `error`, `cancelled`, `done` (a snapshot) (final). **Every
