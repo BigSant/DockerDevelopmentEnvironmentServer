@@ -95,8 +95,8 @@ class ApiError(RuntimeError):
         self.payload = payload
 
 
-def api_request(base_url, token, method, path, body=None, query=None, timeout=120):
-    """Perform one JSON HTTP request to the Server OPS API."""
+def api_request(base_url, token, method, path, body=None, query=None, timeout=120, upload=None):
+    """Perform one JSON HTTP request to the Server OPS API; upload: a gzip file streamed as the body instead."""
     full = base_url + API_PREFIX + path
     if query:
         params = [(k, str(v)) for k, v in query.items() if v is not None]
@@ -107,6 +107,9 @@ def api_request(base_url, token, method, path, body=None, query=None, timeout=12
     if body is not None:
         data = json.dumps(body).encode('utf-8')
         headers['Content-Type'] = 'application/json'
+    if upload is not None:
+        data = upload
+        headers.update({'Content-Type': 'application/gzip', 'Content-Length': str(os.fstat(upload.fileno()).st_size)})
     req = urllib.request.Request(full, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -775,6 +778,14 @@ def cmd_remove_target(url, token, options):
     return follow_job(url, token, answer, options.json)
 
 
+def cmd_backup_import(url, token, options):
+    query = {'environment': options.env, 'time': options.time, 'check': '1' if options.check else None}
+    with open(options.file, 'rb') as upload:
+        _, answer = api_request(url, token, 'POST', f'/projects/{urllib.parse.quote(options.project)}/backups/import',
+                                query=query, upload=upload, timeout=3600)
+    return follow_job(url, token, answer, options.json)
+
+
 def cmd_job(url, token, options):
     _, answer = api_request(url, token, 'GET', f'/jobs/{urllib.parse.quote(options.id)}')
     return follow_job(url, token, answer, options.json)
@@ -914,7 +925,13 @@ def build_parser():
     rt.add_argument('project')
     rt.add_argument('environment')
     rt.set_defaults(func=cmd_remove_target)
-    for action in (ap, st_, rt):
+    bi = sub.add_parser('backup-import', help="Upload a DB dump (mysqldump ... | gzip) as an environment's backup for tests")
+    bi.add_argument('project')
+    bi.add_argument('file', help='The dump, FILE.sql.gz')
+    bi.add_argument('--env', required=True, help='The environment it is a backup of, e.g. stage or prod')
+    bi.add_argument('--time', help='When it was dumped, YYYYMMDDTHHMMSS UTC (default: now)')
+    bi.set_defaults(func=cmd_backup_import)
+    for action in (ap, st_, rt, bi):
         action.add_argument('--check', action='store_true', help='Only run the check; change nothing')
     jb = sub.add_parser('job', help='Show a server action job, waiting while it runs')
     jb.add_argument('id', help='Job id')
