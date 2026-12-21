@@ -118,10 +118,10 @@ GIT_URL = re.compile(r'(?:git@[A-Za-z0-9.-]+:|ssh://git@[A-Za-z0-9.-]+(?::[0-9]{
                      r'[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*')
 # bin/add-project's own pattern of a target: where it deploys, and that with the optional ENV= of one environment.
 # files: in front – a files-only target (DEPLOY_MODE=files): no Docker there, a deploy copies only the code.
-TARGET_PLACE = re.compile(r'(?:files:)?(?:local:/[A-Za-z0-9._/-]+|ssh://(?:[a-z_][a-z0-9_.-]*@)?[A-Za-z0-9.-]+/[A-Za-z0-9._/-]+)'
+TARGET_PLACE = re.compile(r'(?:files:)?(?:local:/[A-Za-z0-9._/-]+|ssh://(?:[a-z_][a-z0-9_.-]*@)?[A-Za-z0-9.-]+(?::[1-9][0-9]{0,4})?/[A-Za-z0-9._/-]+)'
                           r'|local')
 TARGET = re.compile(r'(?:(?!local=|test=)[a-z][a-z0-9]{1,15}=)?(?:' + TARGET_PLACE.pattern + ')')
-TARGET_HINT = 'local, local:/PATH or ssh://USER@SERVER/PATH; files: in front for files only'
+TARGET_HINT = 'local, local:/PATH or ssh://USER@SERVER[:PORT]/PATH; files: in front for files only'
 # The target types a form offers: a Docker stack (the project's containers run there) or files only (only the code goes there).
 TARGET_MODES = (('docker', 'Docker stack'), ('files', 'Files only'))
 REF = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,99}')
@@ -2291,6 +2291,7 @@ GUIDE_FIELDS = (
     Field('worker', 'Worker IP', ADDRESS_PATTERN, "for the firewall: over VPN – the worker's VPN address; over the internet – "
           'curl -4 -s https://ifconfig.me on the worker', address=True),
     Field('user', 'SSH user', ACCOUNT_PATTERN, 'default deploy', when=({'panel': ('none',)},), more=True),
+    Field('ssh_port', 'SSH port', re.compile(r'[1-9][0-9]{0,4}'), 'default 22', more=True),
     Field('path', 'Project directory', re.compile(r'/[A-Za-z0-9._/-]{1,200}'),
           'default /home/USER/docker/ENV', more=True),
     Field('port', 'Project port', re.compile(r'[0-9]{2,5}'), 'default 8081; stage and prod on one server – different ones',
@@ -2407,14 +2408,14 @@ GUIDE = (
                          'chown {user}: ~{user}/.ssh/authorized_keys', 'chmod 0600 ~{user}/.ssh/authorized_keys')),),
          source='bin/add-project:171-177; README "Steps"'),
     Step('SSH from the worker', 'target',
-         'Let the worker in on port 22 (another SSH port in the target address is not supported). If ufw is off (`ufw status`), '
+         'Let the worker in on the SSH port ({ssh_port}). If ufw is off (`ufw status`), '
          'this step is not needed.',
-         blocks=((None, ('ufw allow proto tcp from {worker} to any port 22',)),),
+         blocks=((None, ('ufw allow proto tcp from {worker} to any port {ssh_port}',)),),
          when={'os': APT}, source='bin/add-project:159; Server OPS spec "Connection"'),
     Step('SSH from the worker', 'target',
-         'Let the worker in on port 22 (another SSH port in the target address is not supported).',
+         'Let the worker in on the SSH port ({ssh_port}).',
          blocks=((None, ('firewall-cmd --permanent --add-rich-rule=\'rule family="ipv4" source address="{worker}" '
-                         'port port="22" protocol="tcp" accept\'', 'firewall-cmd --reload')),),
+                         'port port="{ssh_port}" protocol="tcp" accept\'', 'firewall-cmd --reload')),),
          when={'os': DNF}, source='bin/add-project:159'),
     Step('CSF firewall (DirectAdmin)', 'target',
          'On DirectAdmin servers the firewall is often run by CSF/LFD (`systemctl is-active csf`; then the ufw and firewalld steps '
@@ -2559,16 +2560,16 @@ GUIDE = (
     Step('Register the target', 'worker',
          'The worker logs in as `{user}`, writes its UID/GID to `target.{env}.env` and creates the Docker context '
          '`setup-<name>-{env}`. A separate code repo (PrestaShop) – a second URL, cloned to `app/public`. For an existing project – '
-         'the same command; or the form "Add a project". An IPv4 address works instead of a name; SSH not on port 22 – only '
-         'through `{root}/.ssh/config` (`Host`, `Port`).',
-         blocks=((None, ('sudo bin/add-project --check --target {env}=ssh://{user}@{host}{path} ENV_REPO_URL [CODE_REPO_URL]',
-                         'sudo bin/add-project --target {env}=ssh://{user}@{host}{path} ENV_REPO_URL [CODE_REPO_URL]')),),
+         'the same command; or the form "Add a project". An IPv4 address works instead of a name; SSH on another port than 22 '
+         '– `:PORT` after the server (bin/add-project adds the host alias SERVER-portPORT to `{root}/.ssh/config`).',
+         blocks=((None, ('sudo bin/add-project --check --target {env}=ssh://{user}@{host_port}{path} ENV_REPO_URL [CODE_REPO_URL]',
+                         'sudo bin/add-project --target {env}=ssh://{user}@{host_port}{path} ENV_REPO_URL [CODE_REPO_URL]')),),
          source='bin/add-project:159-210; README "Steps"', link=True),
     Step('Compare the host key', 'worker',
          'The first time, the worker accepts the server\'s key without a check (accept-new), and bin/add-project shows only its '
          'type. Compare the fingerprints – they must match:',
          blocks=(('on the target', ('ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub',)),
-                 ('on the worker', ('sudo -u setup ssh-keygen -lF {host} -f {root}/.ssh/known_hosts',))),
+                 ('on the worker', ('sudo -u setup ssh-keygen -lF {known_host} -f {root}/.ssh/known_hosts',))),
          source='bin/add-project:170-171,188'),
     Step('Runner', 'repo',
          'One workspace runner serves all the workspace\'s repos; each runner runs one step at a time, so a further runner '
@@ -2654,8 +2655,8 @@ EXAMPLE = (
          source='README "Steps", step 2'),
     Step('Host key and connection', 'worker',
          '`Host key verification failed` means that the `setup` account has not seen this server yet and `BatchMode` does not '
-         'ask. Compare the fingerprints and only then accept. An IPv4 address works instead of a name; SSH not on port 22 – only '
-         'through `{root}/.ssh/config` (`Host` and `Port`).',
+         'ask. Compare the fingerprints and only then accept. An IPv4 address works instead of a name; SSH on another port: '
+         '`ssh://USER@SERVER:PORT/PATH` (and `ssh -p PORT` for the check).',
          blocks=(('on the target', ('ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub',)),
                  ('on the worker', ('ssh-keyscan -t ed25519 server.example.lt 2>/dev/null | ssh-keygen -lf -',
                                     'sudo -u setup -H ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new '
@@ -2746,7 +2747,7 @@ def guide_values(query, status_data):
     for field in GUIDE_FIELDS:
         text = query.get(field.key, [''])[0].strip()
         if text and field.applies(choice):
-            valid = field.pattern.fullmatch(text) and '..' not in text and (field.key != 'port' or 1 <= int(text) <= 65535)
+            valid = field.pattern.fullmatch(text) and '..' not in text and (field.key not in ('port', 'ssh_port') or 1 <= int(text) <= 65535)
             if valid and field.address:
                 try:
                     ipaddress.ip_address(text)
@@ -2765,6 +2766,7 @@ def guide_values(query, status_data):
     path = (pick('path') or f'/home/{user}/docker/{choice["env"]}').rstrip('/')
     if path.endswith('/app'):
         errors.append('The project directory cannot end in /app: app/ and data/ go into it.')
+    server, ssh_port = pick('host') or 'SERVER', pick('ssh_port') or '22'
     port = '80' if public else pick('port') or '8081'
     port_ssl = '443' if public else str(int(port) + 1) if int(port) < 65535 else '8082'
     address = '127.0.0.1' if directadmin else (pick('vpn_address') or 'TARGET_VPN_IP') if private else \
@@ -2774,7 +2776,9 @@ def guide_values(query, status_data):
              'PMA_ALLOWED_IPS="OFFICE_IP"\nCRON_ALLOWED_IPS="OFFICE_IP"\nBACKUP_ALLOWED_IPS="OFFICE_IP"')
     # The form link needs real values: what the step's target is made of must be typed or derived from typed ones.
     complete = bool(pick('host') and pick('domain') and (pick('da_user') if directadmin else True))
-    values = {'host': pick('host') or 'SERVER', 'user': user, 'path': path, 'domain': domain,
+    values = {'host': server, 'ssh_port': ssh_port, 'host_port': server if ssh_port == '22' else f'{server}:{ssh_port}',
+              'known_host': server if ssh_port == '22' else f'[{server}]:{ssh_port}',
+              'user': user, 'path': path, 'domain': domain,
               'port': port, 'port_ssl': port_ssl, 'worker': pick('worker') or 'WORKER_IP', 'address': address,
               'env': choice['env'], 'key': key or 'SETUP_KEY', 'root': str(ROOT), 'distribution': choice['os'],
               'deployment': 'Production' if choice['env'] == 'prod' else 'Staging',
@@ -4665,7 +4669,7 @@ class Page:
         body = steps + '<div class="deck">' + self.form(
             'add-project', 'Add a project', fields,
             note='Deploy targets use local for the build root on this server, local:/PATH for another '
-                 'directory and ssh://USER@HOST/PATH for another server. Files only: no Docker there, PATH is the shop\'s code root '
+                 'directory and ssh://USER@HOST[:PORT]/PATH for another server. Files only: no Docker there, PATH is the shop\'s code root '
                  '(the code goes straight into it), it must exist or be creatable and writable for USER, and rsync installed '
                  '(files:ssh://… or files:local:/PATH in the other lines). An '
                  'environment\'s own target wins over the shared one. For an existing project the fields left empty keep its targets.',
@@ -5194,7 +5198,7 @@ class Page:
         optional = ''.join(field(item) for item in GUIDE_FIELDS if item.more)
         opened = ' open' if any(given[item.key] for item in GUIDE_FIELDS if item.more) else ''
         body = ('<p class="note">What to do on a server so that it becomes a project\'s target (bin/add-project --target '
-                'ENV=ssh://USER@SERVER/PATH). Only the fields this choice needs are shown; filled ones go into the '
+                'ENV=ssh://USER@SERVER[:PORT]/PATH). Only the fields this choice needs are shown; filled ones go into the '
                 'commands, empty ones stay in CAPITALS. Adding a whole project with real names – '
                 '<a href="/instructions/example">the example</a>.</p>'
                 f'<form class="action guide-form" method="get" action="/instructions"><div class="guide">{selects}{required}</div>'
@@ -5214,7 +5218,7 @@ class Page:
         for step in steps:
             link = ''
             if step.link and complete:
-                target = f'{choice["env"]}=ssh://{values["user"]}@{values["host"]}{values["path"]}'
+                target = f'{choice["env"]}=ssh://{values["user"]}@{values["host_port"]}{values["path"]}'
                 if TARGET.fullmatch(target):
                     link = (f'<p><a class="btn" href="/projects/new?target={e(quote(target, safe=""))}#form-add-project">'
                             'Open the form with this target</a></p>')

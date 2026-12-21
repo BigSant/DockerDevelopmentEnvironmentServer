@@ -836,7 +836,7 @@ class AddProjectTargetTest(ScriptTest):
         self.assertIn("local is not a deploy environment", reserved.stderr)
         bad = self.run_script("add-project", "--target", "local", "--check", "--target", "ftp://x/y", "git@bitbucket.org:example-team/alpha_shop.git")
         self.assertEqual(bad.returncode, 64)
-        self.assertIn("expected local, local:/PATH or ssh://USER@HOST/ABSOLUTE/PATH", bad.stderr)
+        self.assertIn("expected local, local:/PATH or ssh://USER@HOST[:PORT]/ABSOLUTE/PATH", bad.stderr)
         self.assertFalse((self.root / "srv").exists(), "--check changes nothing")
 
     def test_the_local_target_is_written_once_and_kept_on_a_rerun(self):
@@ -1001,6 +1001,40 @@ class AddProjectTargetTest(ScriptTest):
                      "DEPLOY_PATH=/home/deploy/shop", "APP_UID=1012", "APP_GID=1013"):
             self.assertIn(line + "\n", text)
 
+    def test_another_ssh_port_goes_through_a_host_alias(self):
+        config = self.root / "srv/.ssh/config"
+        repository = "git@bitbucket.org:example-team/beta_docker.git"
+        check = self.run_script("add-project", "--check", "--target", "prod=ssh://deploy@192.0.2.10:2022/home/deploy/shop", repository)
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertIn(f"would add the host alias 192.0.2.10-port2022 (192.0.2.10, port 2022) to {config}", check.stderr)
+        self.assertIn("    DEPLOY_SSH=deploy@192.0.2.10-port2022\n", check.stdout)
+        self.assertFalse(config.exists(), "--check changes nothing")
+        for spec in ("prod=ssh://deploy@192.0.2.10:2022/home/deploy/shop", "stage=files:ssh://deploy@192.0.2.10:2022/home/deploy/www"):
+            with self.subTest(spec=spec):
+                answer = {"FAKE_SSH_ANSWER": "rsync\\nwritable\\n"} if "files:" in spec else {}
+                result = self.run_add("--target", spec, repository, **answer)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("deploy@192.0.2.10-port2022 echo @@setup-probe;", self.ssh_log.read_text().splitlines()[-1])
+        self.assertIn("DEPLOY_SSH=deploy@192.0.2.10-port2022\n", (self.root / "srv/projects/beta_docker/target.prod.env").read_text())
+        self.assertIn("context create setup-beta_docker-prod --docker host=ssh://deploy@192.0.2.10-port2022",
+                      self.docker_log.read_text())
+        self.assertEqual(config.read_text().count("Host 192.0.2.10-port2022\n"), 1, "the alias is added once")
+        # Real ssh (and so Docker, rsync and the deploy, which run it as the account) reaches the port through the alias.
+        resolved = subprocess.run(["ssh", "-G", "-F", str(config), "192.0.2.10-port2022"],
+                                  capture_output=True, text=True, check=True).stdout.splitlines()
+        for line in ("hostname 192.0.2.10", "port 2022"):
+            self.assertIn(line, resolved)
+        plain = self.run_add("--target", "prod=ssh://deploy@shop.example:22/home/deploy/shop", repository)
+        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+        self.assertIn("DEPLOY_SSH=deploy@shop.example\n", (self.root / "srv/projects/beta_docker/target.prod.env").read_text())
+        self.assertNotIn("shop.example", config.read_text(), "port 22 needs no alias")
+        for spec in ("ssh://deploy@192.0.2.10:70000/home/deploy/shop", "ssh://deploy@192.0.2.10:0/home/deploy/shop",
+                     "files:ssh://deploy@192.0.2.10:/home/deploy/www"):
+            with self.subTest(spec=spec):
+                refused = self.run_script("add-project", "--check", "--target", spec, repository)
+                self.assertEqual(refused.returncode, 64, refused.stdout + refused.stderr)
+                self.assertIn("USER@HOST[:PORT]/ABSOLUTE/PATH", refused.stderr)
+
     def test_check_plans_a_files_only_target_without_docker(self):
         build_root = self.root / "srv/projects/alpha_shop"
         self.stub("rsync", "exit 0\n")
@@ -1018,7 +1052,7 @@ class AddProjectTargetTest(ScriptTest):
         self.assertIn(f"would create {place}", check.stderr)
         self.assertIn("DEPLOY_CONTEXT=default", check.stdout, "stage stays a Docker target")
         self.assertFalse((self.root / "srv").exists() or place.exists(), "--check changes nothing")
-        for spec, message in (("files:local", "expected files:local:/PATH or files:ssh://USER@HOST/ABSOLUTE/PATH"),
+        for spec, message in (("files:local", "expected files:local:/PATH or files:ssh://USER@HOST[:PORT]/ABSOLUTE/PATH"),
                               ("files:ftp://x/y", "expected files:local:/PATH or files:ssh://"),
                               ("files:ssh://deploy@client.example/var/www/shop/app", "/var/www/shop/app ends in /app"),
                               (f"files:local:{self.root}/srv/projects/other", "belongs to setup-server"),
