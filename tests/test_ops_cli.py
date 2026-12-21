@@ -102,6 +102,9 @@ class OpsCliTest(unittest.TestCase):
                     return self.send_json(202, {"job": {**job, "running": True, "retry_after": 1, "output": ""}})
                 if parsed.path == "/api/v1/projects/alpha/backups/import":
                     return self.send_json(200, {"job": job, "backup": {"environment": "stage", "size_bytes": len(body)}})
+                if parsed.path in ("/api/v1/runners", "/api/v1/runners/second", "/api/v1/projects/alpha",
+                                   "/api/v1/projects/alpha/backup-policy", "/api/v1/test-hosts/check"):
+                    return self.send_json(200, {"job": job, "github": [], "bitbucket": [], "hosts": []})
                 if parsed.path == "/api/v1/jobs/20261221T000000Z-abcdef" or (
                         parsed.path.startswith("/api/v1/projects/alpha/targets") and self.command in ("POST", "DELETE")):
                     return self.send_json(200, {"job": job, "project": "alpha"})
@@ -154,6 +157,24 @@ class OpsCliTest(unittest.TestCase):
                           b"\x1f\x8bdump"))
         code, out, _ = self.run_cli("--json", "job", "20261221T000000Z-abcdef")
         self.assertEqual((code, json.loads(out)["project"]), (0, "alpha"))
+
+    def test_management_commands_send_the_api_bodies(self):
+        with patch("sys.stdin", io.StringIO("the dialog text")):
+            self.assertEqual(self.run_cli("add-runner", "--name", "second", "--check")[0], 0)
+        self.assertEqual(self.requests[-1][:2] + (self.requests[-1][3],), ("POST", "/api/v1/runners", {
+            "provider": "bitbucket", "dialog": "the dialog text", "name": "second", "check": True}))
+        self.assertEqual(self.run_cli("remove-runner", "second")[0], 0)
+        self.assertEqual(self.requests[-1][:2] + (self.requests[-1][3],), ("DELETE", "/api/v1/runners/second", {"check": False}))
+        self.assertEqual(self.run_cli("backup-policy", "alpha", "prod", "--db-short", "daily", "--db-full", "weekly",
+                                      "--files", "off")[0], 0)
+        self.assertEqual(self.requests[-1][3], {"environment": "prod", "db-short": "daily", "db-full": "weekly",
+                                                "files": "off", "check": False})
+        self.assertEqual(self.run_cli("remove-project", "alpha", "--confirm", "alpha", "--with-backups")[0], 0)
+        self.assertEqual(self.requests[-1][:2] + (self.requests[-1][3],),
+                         ("DELETE", "/api/v1/projects/alpha", {"confirm": "alpha", "with_backups": True, "check": False}))
+        self.assertEqual(self.run_cli("check-hosts", "--project", "alpha")[0], 0)
+        self.assertEqual(self.requests[-1][:3], ("GET", "/api/v1/test-hosts/check", {"project": ["alpha"]}))
+        self.assertEqual(self.run_cli("runners")[0], 0)
 
     def test_repeated_file_selectors_keep_the_earlier_locations(self):
         code, _, err = self.run_cli("run", "ts-aaaaaaaaaaaa", "--files", "specs/x.spec.ts:1",

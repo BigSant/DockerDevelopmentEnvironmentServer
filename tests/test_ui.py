@@ -964,6 +964,8 @@ API_ONLY_REQUEST_FIELDS = {
     ('/projects/{project}/branch', 'check'): 'the web previews every action with its --check before Run',
     ('/projects', 'check'): 'the web previews every action with its --check before Run',
     ('/projects/{project}/targets', 'check'): 'the web previews every action with its --check before Run',
+    ('/projects/{project}/backup-policy', 'check'): 'the web previews every action with its --check before Run',
+    ('/runners', 'check'): 'the web previews every action with its --check before Run',
 }
 for _key in [key for key, why in API_ONLY_REQUEST_FIELDS.items() if why is None]:
     del API_ONLY_REQUEST_FIELDS[_key]  # target, project and session are fields of the run form: not API-only
@@ -1008,12 +1010,18 @@ WEB_COUNTERPARTS = {
     ('POST', '/projects/{project}/targets'): ('action', '/project/{project}', 'project-target'),
     ('DELETE', '/projects/{project}/targets/{environment}'): ('action', '/project/{project}', 'project-target'),
     ('GET', '/jobs/{job}'): ('job', '/job/{job}'),
+    ('POST', '/projects/{project}/backup-policy'): ('action', '/project/{project}', 'backup-policy'),
+    ('DELETE', '/projects/{project}'): ('action', '/project/{project}', 'remove-project'),
+    ('GET', '/runners'): ('page', '/runners'),
+    ('POST', '/runners'): ('action', '/runners/new', 'install-runner'),
+    ('DELETE', '/runners/{runner}'): ('action', '/runners/github/bigsant', 'remove-runner'),
+    ('GET', '/test-hosts/check'): ('link', '/testenv/settings', '/testenv/settings/check'),
 }
 # A request field whose form field has another name, or is in another action's form of the page: (route, field) -> the
 # form's name, or (action, name).
 WEB_FIELD_NAMES = {('/test-sessions', 'ttl_minutes'): 'ttl', ('/setup/update', 'tag'): 'setup_tag',
                    ('/setup/update', 'ref'): ('update', 'setup_ref'), ('/server/update', 'ref'): 'server_ref',
-                   ('/snapshots', 'environment'): 'target'}
+                   ('/snapshots', 'environment'): 'target', ('/runners', 'name'): 'runner_name'}
 
 
 class WebUiTest(Worker):
@@ -3937,6 +3945,59 @@ class WebUiTest(Worker):
         self.assertIn(f"project POST /projects/{{project}}/backups/import project=alpha_shop environment=stage "
                       f"time=20261220T030000 size_bytes={len(dump)} (asked)", log)
         self.assertRegex(log, r"project backup-import project=alpha_shop environment=stage job=\S+ status=200\n")
+
+    def test_an_agent_manages_backup_policy_runners_and_removal_through_the_api(self):
+        library = f"-n {self.library}/bin"
+        manager = self.admin_token("managers", projects="manage", runners="manage")
+        # Backup policy: all three series, as the project page's form.
+        policy = {"environment": "prod", "db-short": "daily", "db-full": "weekly", "files": "off"}
+        for wrong in ({**policy, "db-full": "hourly"}, {"environment": "prod"}, {**policy, "nosuch": "x"}):
+            with self.subTest(body=wrong):
+                self.assertEqual(self.json_call("POST", "/api/v1/projects/alpha_shop/backup-policy", manager, wrong)[0], 400)
+        status, _, answer = self.json_call("POST", "/api/v1/projects/alpha_shop/backup-policy", manager, policy)
+        self.assertEqual((status, answer["job"]["exit"]), (200, 0), answer)
+        self.assertEqual(self.sudo_calls("backup-projects")[-2:], [
+            f"{library}/backup-projects --set alpha_shop prod db-short=daily db-full=weekly files=off --check",
+            f"{library}/backup-projects --set alpha_shop prod db-short=daily db-full=weekly files=off"])
+        # Runners: listed without secrets; the dialog goes on stdin only.
+        status, _, runners = self.api_call("/api/v1/runners", manager)
+        self.assertEqual(status, 200, runners)
+        self.assertEqual([runner["scope"] for runner in runners["github"]], ["bigsant"])
+        dialog = DIALOG
+        status, _, answer = self.json_call("POST", "/api/v1/runners", manager, {"dialog": dialog, "name": "second"})
+        self.assertIn(status, (200, 202), answer)
+        self.wait_job(answer["job"]["poll"], manager)
+        self.assertEqual(self.sudo_calls("install-runner")[-1], f"{library}/install-runner --provider bitbucket --name second")
+        self.assertNotIn(SECRET, self.everything_written(), "the dialog is never written")
+        self.assertNotIn(SECRET, json.dumps(answer))
+        status, _, answer = self.json_call("DELETE", "/api/v1/runners/bigsant", manager, {"check": True})
+        self.assertEqual((status, answer["changed"]), (200, False), answer)
+        self.assertEqual(self.sudo_calls("install-runner")[-1],
+                         f"{library}/install-runner --check --provider github --remove --scope bigsant")
+        # A project: removed only when the request names it.
+        for wrong in ({}, {"confirm": "beta_docker"}):
+            with self.subTest(body=wrong):
+                self.assertEqual(self.json_call("DELETE", "/api/v1/projects/alpha_shop", manager, wrong)[0], 400)
+        self.assertEqual(self.sudo_calls("remove-project"), [], "nothing runs without the name")
+        status, _, answer = self.json_call("DELETE", "/api/v1/projects/alpha_shop", manager,
+                                           {"confirm": "alpha_shop", "with_backups": True})
+        self.assertEqual((status, answer["job"]["exit"]), (200, 0), answer)
+        self.assertEqual(self.sudo_calls("remove-project")[-2:], [f"{library}/remove-project --check --with-backups alpha_shop",
+                                                                  f"{library}/remove-project --with-backups alpha_shop"])
+        self.assertEqual(self.api_call("/api/v1/projects/alpha_shop", manager)[0], 200,
+                         "GET /projects/NAME stays the read (the stub removed nothing)")
+        # Host-wide actions are not a project token's; the test hosts are an administrator's.
+        group = self.agents_group(projects="manage", runners="manage", testenv="manage")
+        page = self.request("POST", "/tokens/save", {"csrf": self.csrf(), "new": "1", "name": "alpha-agent",
+                                                     f"group:{group}": "1", "projects": "alpha_shop"})[2]
+        scoped = re.search(r"ops_[A-Za-z0-9_-]{43}", page)[0]
+        status, _, refused = self.json_call("POST", "/api/v1/runners", scoped, {"dialog": dialog})
+        self.assertEqual((status, refused.get("reason")), (403, "project_scope"))
+        self.assertEqual(self.api_call("/api/v1/test-hosts/check", scoped)[0], 403)
+        self.assertEqual(self.api_call("/api/v1/test-hosts/check", manager)[0], 403, "testenv: manage is not enough")
+        log = self.log.read_text()
+        self.assertIn("project DELETE /projects/{project} project=alpha_shop (asked)", log)
+        self.assertRegex(log, r"runners install-runner provider=bitbucket name=second job=\S+ status=20[02]\n")
 
     def test_setup_server_updates_to_the_newest_master_with_one_button(self):
         self.library.mkdir(exist_ok=True)
