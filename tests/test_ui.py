@@ -1968,7 +1968,7 @@ class WebUiTest(Worker):
                      target_prod="local:/srv/runtime/gamma/prod", target_stage="local:/srv/runtime/gamma/stage",
                      targets="demo=ssh://deploy@demo.example/home/deploy/demo")
         self.assertEqual(self.sudo_calls("add-project"), [
-            f"-n {self.library}/bin/add-project --check --monorepo --target prod=local:/srv/runtime/gamma/prod "
+            f"-n {self.library}/bin/add-project --check --access --monorepo --target prod=local:/srv/runtime/gamma/prod "
             "--target stage=local:/srv/runtime/gamma/stage --target demo=ssh://deploy@demo.example/home/deploy/demo "
             "gamma git@github.com:BigSant/gamma.example.git"])
         # A viewer sees the list and a project's settings, without a single form; the add page is not theirs.
@@ -2115,7 +2115,7 @@ class WebUiTest(Worker):
         self.preview("project-target", project="alpha_shop", operation="set", environment="prod", mode="docker",
                      target="ssh://deploy@client.example/home/deploy/alpha")
         self.assertEqual(self.sudo_calls("add-project"), [
-            f"{add} --target prod=files:ssh://deploy@client.example/var/www/shop --target stage=local:/srv/runtime/shop/stage "
+            f"{add} --access --target prod=files:ssh://deploy@client.example/var/www/shop --target stage=local:/srv/runtime/shop/stage "
             "--target demo=files:local:/srv/www/demo git@bitbucket.org:ws/shop.git",
             f"{add} --target stage=files:local:/srv/www/alpha-stage alpha_shop git@bitbucket.org:example-team/alpha_shop.git",
             f"{add} --target prod=ssh://deploy@client.example/home/deploy/alpha alpha_shop git@bitbucket.org:example-team/alpha_shop.git"])
@@ -3490,7 +3490,7 @@ class WebUiTest(Worker):
         for operation in ("set", "remove"):
             self.assertEqual(self.preview("project-target", project="alpha_shop", environment="test", operation=operation,
                                           target="local")[0], 400)
-        self.assertEqual(self.sudo_calls("add-project"), [f"-n {self.library}/bin/add-project --check --tests-only {repo}"])
+        self.assertEqual(self.sudo_calls("add-project"), [f"-n {self.library}/bin/add-project --check --access --tests-only {repo}"])
 
     def test_a_refreshing_page_keeps_the_readers_place_with_one_static_script(self):
         self.prepare_testenv()
@@ -3585,7 +3585,7 @@ class WebUiTest(Worker):
                                        code_repo="git@bitbucket.org:example-team/beta.git", target_all="local",
                                        target_prod="ssh://deploy@shop.example/home/deploy/shop")
         self.assertEqual(status, 200, body)
-        arguments = ("--target local --target prod=ssh://deploy@shop.example/home/deploy/shop "
+        arguments = ("--access --target local --target prod=ssh://deploy@shop.example/home/deploy/shop "
                      "git@bitbucket.org:example-team/beta_docker.git git@bitbucket.org:example-team/beta.git")
         self.assertEqual(self.sudo_calls("add-project"), [f"{command} --check {arguments}"])
         self.assertIn(">Run</button>", body)
@@ -3596,7 +3596,7 @@ class WebUiTest(Worker):
         self.assertEqual(self.sudo_calls("add-project"), [f"{command} --check {arguments}", f"{command} {arguments}"])
         log = self.log.read_text()
         self.assertRegex(log, rf"user=admin client=127\.0\.0\.1 check add-project: sudo {re.escape(command)} --check .* -> exit 0\n")
-        self.assertRegex(log, rf"user=admin client=127\.0\.0\.1 run job=\S+ add-project: sudo {re.escape(command)} --target")
+        self.assertRegex(log, rf"user=admin client=127\.0\.0\.1 run job=\S+ add-project: sudo {re.escape(command)} --access --target")
         self.assertRegex(log, r"finished job=\S+ add-project -> exit 0\n")
         # The preview is used once.
         pending = re.search(r'name="pending" value="([^"]+)"', body)[1]
@@ -3838,7 +3838,7 @@ class WebUiTest(Worker):
         self.assertEqual(self.json_call("POST", "/api/v1/projects", viewer, {"env_repo": url})[0], 403)
         self.assertEqual(self.sudo_calls("add-project"), [], "nothing runs for a refused request")
         body = {"env_repo": url, "name": "gamma", "targets": {"all": "local", "stage": "ssh://deploy@stage.example/srv/gamma"}}
-        arguments = f"--target local --target stage=ssh://deploy@stage.example/srv/gamma gamma {url}"
+        arguments = f"--access --target local --target stage=ssh://deploy@stage.example/srv/gamma gamma {url}"
         status, _, checked = self.json_call("POST", "/api/v1/projects", manager, {**body, "check": True})
         self.assertEqual((status, checked["changed"]), (200, False), checked)
         self.assertEqual(self.sudo_calls("add-project"), [f"{add} --check {arguments}"])

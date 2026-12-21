@@ -305,6 +305,13 @@ and change nothing. Run them with `--check` first.
    "Allow write access" **not enabled**) and run the same command again. If there is a "machine user" account whose
    key (the account's `id_ed25519`) reads all repos – `--shared-key`: the clone uses it, through the given URL.
 
+   `--access` (the web UI and the API always give it) first makes sure the account's key reads every repository
+   (`git ls-remote`) and every submodule the environment repo's `.gitmodules` names (a relative URL such as
+   `../test-framework.git` against the environment repo's), before anything is cloned: a shallow copy without a
+   checkout reads `.gitmodules` when there is no clone yet. One it cannot read stops it with code 1 and the key to let
+   in (Bitbucket: an access key of the repository or the workspace). A GitHub repository with a deploy key of its own
+   is checked by that key's step instead.
+
    The build directory is the repo name in lowercase, so the workflow finds it by itself:
    `BUILD_ROOT=${BUILD_ROOT:-$SETUP_SERVER_ROOT/projects/<repo name in lowercase>}` (in bash:
    `repository=${GITHUB_REPOSITORY#*/}` and `${repository,,}`; `SETUP_SERVER_ROOT` is passed by the runner service).
@@ -1542,7 +1549,7 @@ with an error, there is no "Run"). One action runs at a time; its page refreshes
 
 | Action | What it runs (`L` = `/usr/local/lib/setup-server/bin`) |
 | --- | --- |
-| Add a project (*Projects*; API: `POST /api/v1/projects`) | `sudo -n L/add-project [--shared-key] [--monorepo] --target … [NAME] URL [CODE_URL]` (the target is required for a new project) |
+| Add a project (*Projects*; API: `POST /api/v1/projects`) | `sudo -n L/add-project --access [--shared-key] [--monorepo] --target … [NAME] URL [CODE_URL]` (the target is required for a new project) |
 | Change the target, add an environment (project page; API: `POST /api/v1/projects/NAME/targets`) | `sudo -n L/add-project [--monorepo] --target ENV=TARGET NAME URL [CODE_URL]` – the project's own URLs, as the status reads them from its clones; the clones are kept |
 | Remove an environment's own target (project page; API: `DELETE /api/v1/projects/NAME/targets/ENV`) | `sudo -n L/add-project --remove-target ENV --name NAME` |
 | DB dump for test sessions (API only: `POST /api/v1/projects/NAME/backups/import`) | `sudo -n L/backup-import --project NAME --env ENV [--time T] UPLOAD.sql.gz` |
@@ -2754,9 +2761,10 @@ print no secret, and the answers carry only the end of their output.
   `env_repo`, `code_repo` (none for a `monorepo`), `name` (default: the environment repo's slug), `tests_only` (test
   sessions only; no `targets`), `shared_key`, and `targets` – environment → target (`local`, `local:/PATH`,
   `ssh://USER@SERVER/PATH`, `files:` in front for files only; `"all"`: the shared `target.env`; never `test`, whose hosts
-  are *Test settings*). The form's rules apply (`400` for a wrong or unknown field), then `bin/add-project`'s `--check`,
-  which refuses (`409 refused`, its words in `error` and `check.output`) a repository the key cannot read – a GitHub
-  repository's first run prints the deploy key to add there. Run again with the same repositories: the clones are kept.
+  are *Test settings*). The form's rules apply (`400` for a wrong or unknown field), then `bin/add-project --access`'s
+  `--check`, which refuses (`409 refused`, its words in `error` and `check.output`) a repository or a submodule of the
+  environment repo (e.g. a test framework) the key cannot read – so `{"check": true}` is the access check before a
+  registration; a GitHub repository's first run prints the deploy key to add there. Run again with the same repositories: the clones are kept.
   A project-scoped token must give `name`, one of its projects (else `403 project_scope`). Poll `GET /jobs/{job}`.
 - **A project environment's target** – `POST /projects/{name}/targets {"environment": "stage", "target": "ssh://…"}` →
   `bin/add-project --target stage=… NAME URL [CODE_URL]` with the project's own repositories, as the project page;

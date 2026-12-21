@@ -864,7 +864,8 @@ def plan_add_project(form, status):
     for scope in scopes:
         if scopes.count(scope) > 1:
             raise Invalid(f'Two targets for {scope or "every environment"}: give one.')
-    arguments = (['--shared-key'] if flag(form, 'shared_key') else []) + (['--monorepo'] if monorepo else [])
+    # --access: the preview already refuses a repository or submodule the key cannot read (README: Steps)
+    arguments = ['--access'] + (['--shared-key'] if flag(form, 'shared_key') else []) + (['--monorepo'] if monorepo else [])
     if tests_only:
         arguments.append('--tests-only')
     arguments += [part for target in targets for part in ('--target', target)]
