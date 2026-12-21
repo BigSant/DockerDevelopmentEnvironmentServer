@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Server OPS test environments and remote backups.
+"""Server OPS test environments, project onboarding and remote backups.
 
 Reads OPS_URL and OPS_TOKEN from CLI flags (--url / --token), environment variables
 (OPS_URL, OPS_TOKEN), or ~/.config/setup-server/ops.env (or config.json).
@@ -718,18 +718,66 @@ def cmd_backups(url, token, options):
         return 0
     body = {'arguments': [arg for arg in args if arg != '--check'], 'check': '--check' in args}
     _, answer = api_request(url, token, 'POST', '/backup-remotes', body=body)
+    if 'result' in answer and not options.json:
+        print(json.dumps(answer['result'], indent=2, ensure_ascii=False))
+        return 0
+    return follow_job(url, token, answer, options.json)
+
+
+def follow_job(url, token, answer, as_json):
+    """Wait for the job a server action answered with (its poll path, retry_after), then print its output or the check's."""
     job = answer.get('job') or {}
     while job.get('running'):
-        time.sleep(min(5, max(1, job.get('retry_after', 1))))
-        _, answer = api_request(url, token, 'GET', '/backup-remotes/' + job['id'])
+        time.sleep(min(15, max(1, job.get('retry_after', 1))))
+        _, answer = api_request(url, token, 'GET', job['poll'][len(API_PREFIX):])
         job = answer.get('job') or {}
-    if options.json:
+    if as_json:
         dump_json(answer)
-    elif 'result' in answer:
-        print(json.dumps(answer['result'], indent=2, ensure_ascii=False))
     else:
         print((job or answer.get('check', {})).get('output', '').strip())
     return int(bool(job) and job.get('exit') != 0)
+
+
+def cmd_ssh_key(url, token, options):
+    _, answer = api_request(url, token, 'GET', '/server/ssh-key')
+    if options.json:
+        dump_json(answer)
+    else:
+        print(answer['public_key'])
+        print(answer['fingerprint'], file=sys.stderr)
+    return 0
+
+
+def cmd_add_project(url, token, options):
+    targets = {}
+    for given in options.target:
+        scope, _, place = given.partition('=')
+        if not place or not re.fullmatch(r'[a-z][a-z0-9]{1,15}', scope):
+            scope, place = 'all', given  # no ENV=: the target every environment shares
+        targets[scope] = place
+    body = {'env_repo': options.env_repo, 'check': options.check,
+            **({'code_repo': options.code_repo} if options.code_repo else {}), **({'name': options.name} if options.name else {}),
+            **{key: True for key in ('tests_only', 'monorepo', 'shared_key') if getattr(options, key)},
+            **({'targets': targets} if targets else {})}
+    _, answer = api_request(url, token, 'POST', '/projects', body=body)
+    return follow_job(url, token, answer, options.json)
+
+
+def cmd_set_target(url, token, options):
+    body = {'environment': options.environment, 'target': options.target, 'check': options.check}
+    _, answer = api_request(url, token, 'POST', f'/projects/{urllib.parse.quote(options.project)}/targets', body=body)
+    return follow_job(url, token, answer, options.json)
+
+
+def cmd_remove_target(url, token, options):
+    path = f'/projects/{urllib.parse.quote(options.project)}/targets/{urllib.parse.quote(options.environment)}'
+    _, answer = api_request(url, token, 'DELETE', path, body={'check': options.check})
+    return follow_job(url, token, answer, options.json)
+
+
+def cmd_job(url, token, options):
+    _, answer = api_request(url, token, 'GET', f'/jobs/{urllib.parse.quote(options.id)}')
+    return follow_job(url, token, answer, options.json)
 
 
 def build_parser():
@@ -844,6 +892,33 @@ def build_parser():
     rs = sub.add_parser('resume', help='Clear poisoned pause and resume queue without DB reset')
     rs.add_argument('sid', help='Session id (ts-...)')
     rs.set_defaults(func=cmd_resume)
+
+    key = sub.add_parser('ssh-key', help="The server's public SSH key that repositories and deploy targets must allow")
+    key.set_defaults(func=cmd_ssh_key)
+    ap = sub.add_parser('add-project', help='Register a project (bin/add-project) and wait for its job')
+    ap.add_argument('env_repo', help='Environment repository URL')
+    ap.add_argument('code_repo', nargs='?', help='Shop code repository URL (not for a monorepo)')
+    ap.add_argument('--name', help="Project name (default: the environment repository's slug)")
+    ap.add_argument('--target', action='append', default=[], metavar='[ENV=]TARGET',
+                    help='A deploy target; without ENV= the one every environment shares (repeatable)')
+    ap.add_argument('--tests-only', action='store_true', help='Test sessions only, no deploy target')
+    ap.add_argument('--monorepo', action='store_true')
+    ap.add_argument('--shared-key', action='store_true')
+    ap.set_defaults(func=cmd_add_project)
+    st_ = sub.add_parser('set-target', help="Set one environment's own deploy target")
+    st_.add_argument('project')
+    st_.add_argument('environment')
+    st_.add_argument('target', help='local, local:/PATH or ssh://USER@SERVER/PATH; files: in front for files only')
+    st_.set_defaults(func=cmd_set_target)
+    rt = sub.add_parser('remove-target', help="Remove one environment's own deploy target")
+    rt.add_argument('project')
+    rt.add_argument('environment')
+    rt.set_defaults(func=cmd_remove_target)
+    for action in (ap, st_, rt):
+        action.add_argument('--check', action='store_true', help='Only run the check; change nothing')
+    jb = sub.add_parser('job', help='Show a server action job, waiting while it runs')
+    jb.add_argument('id', help='Job id')
+    jb.set_defaults(func=cmd_job)
     return p
 
 
