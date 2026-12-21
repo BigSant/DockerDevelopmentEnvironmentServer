@@ -708,6 +708,30 @@ class AddProjectTest(ScriptTest):
         self.assertEqual(mono.returncode, 0, mono.stderr)
         self.assertNotIn("target.", mono.stdout)
 
+    def test_access_reads_every_repository_and_submodule_before_a_clone(self):
+        self.stub("git", 'echo "$*" >> "$GIT_LOG"\n'
+                         'case "$*" in\n'
+                         '  *ls-remote*) case "$*" in *"${FAKE_GIT_DENY:-@none@}"*) exit 128;; esac;;\n'
+                         '  *"clone -q --depth 1"*) for last; do :; done; mkdir -p "$last/.git";;\n'
+                         '  *"config --blob"*) printf "submodule.tf.url ../test-framework.git\\n'
+                         'submodule.lib.url git@bitbucket.org:other/lib.git\\n";;\n'
+                         'esac\n')
+        (self.root / "srv/.ssh").mkdir(parents=True, exist_ok=True)
+        (self.root / "srv/.ssh/id_ed25519.pub").write_text("ssh-ed25519 AAAAsetupkey setup@worker\n")
+        url, log = "git@bitbucket.org:example-team/alpha-docker.git", str(self.root / "git.calls")
+        passed = self.run_script("add-project", "--check", "--access", "--tests-only", url, GIT_LOG=log)
+        self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
+        for readable in ("example-team/alpha-docker.git", "example-team/test-framework.git", "other/lib.git"):
+            self.assertIn(f"==> git@ssh.bitbucket.org:{readable}: readable", passed.stdout)
+        denied = self.run_script("add-project", "--check", "--access", "--tests-only", url, GIT_LOG=log,
+                                 FAKE_GIT_DENY="test-framework")
+        self.assertEqual(denied.returncode, 1, denied.stdout + denied.stderr)
+        self.assertIn("cannot read git@ssh.bitbucket.org:example-team/test-framework.git", denied.stdout)
+        self.assertIn("    ssh-ed25519 AAAAsetupkey setup@worker", denied.stdout, "the key to let in")
+        self.assertNotIn("would clone", denied.stdout, "refused before any clone")
+        plain = self.run_script("add-project", "--check", "--tests-only", url, GIT_LOG=log, FAKE_GIT_DENY="alpha")
+        self.assertEqual(plain.returncode, 0, "without --access nothing is read")
+
     def test_check_plans_the_build_root(self):
         result = self.run_script("add-project", "--target", "local", "--check", "alpha", "git@bitbucket.org:ws/alpha_shop.git")
         self.assertEqual(result.returncode, 0, result.stderr)

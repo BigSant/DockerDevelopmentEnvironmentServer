@@ -13,6 +13,7 @@ import io
 from pathlib import Path
 from urllib.parse import quote
 import getpass
+import gzip
 import hashlib
 import html
 import http.client
@@ -42,7 +43,7 @@ PROJECT_TOKEN = "project-token-ABCdef0123456789"
 GENERAL_TOKEN = "general-token-XYZxyz9876543210"
 SECRET = "ATOAfake_secret-VALUE_9"  # the OAuthClientSecret of test_scripts.DIALOG
 ROOT_COMMANDS = ("add-project", "remove-project", "install-backups", "install-metrics", "install-runner", "install-ssh",
-                 "add-backup-key", "backup-projects", "backup-remote", "move-bitbucket-ssh", "prepare-host", "server-status", "server-unit",
+                 "add-backup-key", "backup-import", "backup-projects", "backup-remote", "move-bitbucket-ssh", "prepare-host", "server-status", "server-unit",
                  "test-session", "tool-access", "update-setup")
 
 
@@ -943,6 +944,8 @@ class FakeBitbucket(ThreadingHTTPServer):
 API_ONLY_ROUTES = {
     ('POST', '/projects/{project}/backups/refresh'): 'Agents use one local-only request across four kinds. The web has '
                                                       'separate backup and media forms with different retention policies.',
+    ('POST', '/projects/{project}/backups/import'): 'an upload of a dump of many GB is an agent\'s; on the host it is '
+                                                     'sudo bin/backup-import FILE',
     ('POST', '/runs/cancel'): 'cancels by an agent\'s client_run_id, also before its run exists (a tombstone); a person '
                               'cancels the run itself: Cancel on its page (POST /runs/{run}/cancel)',
 }
@@ -1965,7 +1968,7 @@ class WebUiTest(Worker):
                      target_prod="local:/srv/runtime/gamma/prod", target_stage="local:/srv/runtime/gamma/stage",
                      targets="demo=ssh://deploy@demo.example/home/deploy/demo")
         self.assertEqual(self.sudo_calls("add-project"), [
-            f"-n {self.library}/bin/add-project --check --monorepo --target prod=local:/srv/runtime/gamma/prod "
+            f"-n {self.library}/bin/add-project --check --access --monorepo --target prod=local:/srv/runtime/gamma/prod "
             "--target stage=local:/srv/runtime/gamma/stage --target demo=ssh://deploy@demo.example/home/deploy/demo "
             "gamma git@github.com:BigSant/gamma.example.git"])
         # A viewer sees the list and a project's settings, without a single form; the add page is not theirs.
@@ -2112,7 +2115,7 @@ class WebUiTest(Worker):
         self.preview("project-target", project="alpha_shop", operation="set", environment="prod", mode="docker",
                      target="ssh://deploy@client.example/home/deploy/alpha")
         self.assertEqual(self.sudo_calls("add-project"), [
-            f"{add} --target prod=files:ssh://deploy@client.example/var/www/shop --target stage=local:/srv/runtime/shop/stage "
+            f"{add} --access --target prod=files:ssh://deploy@client.example/var/www/shop --target stage=local:/srv/runtime/shop/stage "
             "--target demo=files:local:/srv/www/demo git@bitbucket.org:ws/shop.git",
             f"{add} --target stage=files:local:/srv/www/alpha-stage alpha_shop git@bitbucket.org:example-team/alpha_shop.git",
             f"{add} --target prod=ssh://deploy@client.example/home/deploy/alpha alpha_shop git@bitbucket.org:example-team/alpha_shop.git"])
@@ -2812,7 +2815,8 @@ class WebUiTest(Worker):
         # Every field of a request body has its form field (or the reason it has none).
         requests = {route: web_ui.TESTENV_SCHEMAS[name] for route, name in web_ui.TESTENV_REQUESTS.items()}
         requests.update(web_ui.ADMIN_BODIES)
-        posted = {route for method, route in routes if method == "POST" and route not in ("/runs/{run}/cancel",)}
+        posted = {route for method, route in routes if method == "POST" and route not in ("/runs/{run}/cancel",
+                                                                                        web_ui.BACKUP_IMPORT)}  # a gzip body
         self.assertEqual(posted - set(requests), set(), "a POST route without a request schema (TESTENV_REQUESTS)")
         self.assertFalse({route for route, _ in API_ONLY_REQUEST_FIELDS} - set(requests), "a stale API_ONLY_REQUEST_FIELDS entry")
         for route, schema in sorted(requests.items()):
@@ -3486,7 +3490,7 @@ class WebUiTest(Worker):
         for operation in ("set", "remove"):
             self.assertEqual(self.preview("project-target", project="alpha_shop", environment="test", operation=operation,
                                           target="local")[0], 400)
-        self.assertEqual(self.sudo_calls("add-project"), [f"-n {self.library}/bin/add-project --check --tests-only {repo}"])
+        self.assertEqual(self.sudo_calls("add-project"), [f"-n {self.library}/bin/add-project --check --access --tests-only {repo}"])
 
     def test_a_refreshing_page_keeps_the_readers_place_with_one_static_script(self):
         self.prepare_testenv()
@@ -3581,7 +3585,7 @@ class WebUiTest(Worker):
                                        code_repo="git@bitbucket.org:example-team/beta.git", target_all="local",
                                        target_prod="ssh://deploy@shop.example/home/deploy/shop")
         self.assertEqual(status, 200, body)
-        arguments = ("--target local --target prod=ssh://deploy@shop.example/home/deploy/shop "
+        arguments = ("--access --target local --target prod=ssh://deploy@shop.example/home/deploy/shop "
                      "git@bitbucket.org:example-team/beta_docker.git git@bitbucket.org:example-team/beta.git")
         self.assertEqual(self.sudo_calls("add-project"), [f"{command} --check {arguments}"])
         self.assertIn(">Run</button>", body)
@@ -3592,7 +3596,7 @@ class WebUiTest(Worker):
         self.assertEqual(self.sudo_calls("add-project"), [f"{command} --check {arguments}", f"{command} {arguments}"])
         log = self.log.read_text()
         self.assertRegex(log, rf"user=admin client=127\.0\.0\.1 check add-project: sudo {re.escape(command)} --check .* -> exit 0\n")
-        self.assertRegex(log, rf"user=admin client=127\.0\.0\.1 run job=\S+ add-project: sudo {re.escape(command)} --target")
+        self.assertRegex(log, rf"user=admin client=127\.0\.0\.1 run job=\S+ add-project: sudo {re.escape(command)} --access --target")
         self.assertRegex(log, r"finished job=\S+ add-project -> exit 0\n")
         # The preview is used once.
         pending = re.search(r'name="pending" value="([^"]+)"', body)[1]
@@ -3834,7 +3838,7 @@ class WebUiTest(Worker):
         self.assertEqual(self.json_call("POST", "/api/v1/projects", viewer, {"env_repo": url})[0], 403)
         self.assertEqual(self.sudo_calls("add-project"), [], "nothing runs for a refused request")
         body = {"env_repo": url, "name": "gamma", "targets": {"all": "local", "stage": "ssh://deploy@stage.example/srv/gamma"}}
-        arguments = f"--target local --target stage=ssh://deploy@stage.example/srv/gamma gamma {url}"
+        arguments = f"--access --target local --target stage=ssh://deploy@stage.example/srv/gamma gamma {url}"
         status, _, checked = self.json_call("POST", "/api/v1/projects", manager, {**body, "check": True})
         self.assertEqual((status, checked["changed"]), (200, False), checked)
         self.assertEqual(self.sudo_calls("add-project"), [f"{add} --check {arguments}"])
@@ -3893,6 +3897,46 @@ class WebUiTest(Worker):
         self.assertIn(f"project POST /projects name=gamma env_repo={url} (asked)", log)
         self.assertRegex(log, rf"project add-project project=gamma job={job} status=200\n")
         self.assertRegex(log, r"project project-target project=alpha_shop environment=stage remove job=\S+ status=200\n")
+
+    def test_an_agent_uploads_a_dump_for_test_sessions_through_the_api(self):
+        backup_import = f"-n {self.library}/bin/backup-import"
+        manager = self.admin_token("managers", projects="manage")
+        path = "/api/v1/projects/alpha_shop/backups/import"
+        dump = gzip.compress(b"-- MySQL dump 10.13\nCREATE TABLE `ps_shop` (`id` int);\n")
+        for query, raw, code in (("", dump, 400), ("?environment=test", dump, 400), ("?environment=stage&time=today", dump, 400),
+                                 ("?environment=stage", b"CREATE TABLE x (a int);", 415), ("?environment=stage", b"", 400)):
+            with self.subTest(query=query, code=code):
+                self.assertEqual(self.json_call("POST", path + query, manager, None, raw=raw)[0], code)
+        self.assertEqual(self.json_call("POST", path + "?environment=stage", manager, None, raw=dump, length=21 * 2 ** 30)[0],
+                         413, "refused before the body is read")
+        self.assertEqual(self.json_call("POST", "/api/v1/projects/nosuch/backups/import?environment=stage", manager, None,
+                                        raw=dump)[0], 404)
+        self.assertEqual(self.sudo_calls("backup-import"), [], "nothing runs for a refused upload")
+        status, _, checked = self.json_call("POST", path + "?environment=stage&check=1", manager, None, raw=dump)
+        self.assertEqual((status, checked["changed"]), (200, False), checked)
+        uploaded = self.sudo_calls("backup-import")[-1].rsplit(" ", 1)[1]
+        self.assertTrue(uploaded.startswith(f"{self.state}/uploads/import-"), uploaded)
+        self.assertEqual(self.sudo_calls("backup-import"), [f"{backup_import} --check --project alpha_shop --env stage {uploaded}"])
+        self.assertFalse(Path(uploaded).exists(), "a check keeps nothing")
+        status, _, answer = self.json_call("POST", path + "?environment=stage&time=20261220T030000", manager, None, raw=dump)
+        self.assertEqual((status, answer["job"]["exit"], answer["backup"]),
+                         (200, 0, {"environment": "stage", "size_bytes": len(dump)}), answer)
+        self.assertEqual(answer["job"]["poll"], f"/api/v1/jobs/{answer['job']['id']}")
+        uploaded = self.sudo_calls("backup-import")[-1].rsplit(" ", 1)[1]
+        self.assertEqual(self.sudo_calls("backup-import")[-2:],
+                         [f"{backup_import} --check --project alpha_shop --env stage --time 20261220T030000 {uploaded}",
+                          f"{backup_import} --project alpha_shop --env stage --time 20261220T030000 {uploaded}"])
+        self.assertFalse(Path(uploaded).exists(), "the job removes the upload once it ends")
+        group = self.agents_group(projects="manage")
+        page = self.request("POST", "/tokens/save", {"csrf": self.csrf(), "new": "1", "name": "beta-agent",
+                                                     f"group:{group}": "1", "projects": "beta_docker"})[2]
+        status, _, refused = self.json_call("POST", path + "?environment=stage", re.search(r"ops_[A-Za-z0-9_-]{43}", page)[0],
+                                            None, raw=dump)
+        self.assertEqual((status, refused.get("reason")), (403, "project_scope"))
+        log = self.log.read_text()
+        self.assertIn(f"project POST /projects/{{project}}/backups/import project=alpha_shop environment=stage "
+                      f"time=20261220T030000 size_bytes={len(dump)} (asked)", log)
+        self.assertRegex(log, r"project backup-import project=alpha_shop environment=stage job=\S+ status=200\n")
 
     def test_setup_server_updates_to_the_newest_master_with_one_button(self):
         self.library.mkdir(exist_ok=True)

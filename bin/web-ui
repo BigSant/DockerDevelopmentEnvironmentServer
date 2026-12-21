@@ -864,7 +864,8 @@ def plan_add_project(form, status):
     for scope in scopes:
         if scopes.count(scope) > 1:
             raise Invalid(f'Two targets for {scope or "every environment"}: give one.')
-    arguments = (['--shared-key'] if flag(form, 'shared_key') else []) + (['--monorepo'] if monorepo else [])
+    # --access: the preview already refuses a repository or submodule the key cannot read (README: Steps)
+    arguments = ['--access'] + (['--shared-key'] if flag(form, 'shared_key') else []) + (['--monorepo'] if monorepo else [])
     if tests_only:
         arguments.append('--tests-only')
     arguments += [part for target in targets for part in ('--target', target)]
@@ -2026,6 +2027,9 @@ def job_main(directory):
                 code = 124
     (directory / 'result.json').write_text(json.dumps({'exit': code, 'finished': int(time.time()),
                                                        'seconds': int(time.time() - started)}))
+    for path in map(Path, meta.get('cleanup') or []):
+        if path.parent == UPLOADS:  # an uploaded dump the command has stored by now (or refused)
+            path.unlink(missing_ok=True)
     try:
         record(meta['user'], meta['client'], 'finished', f'job={directory.name} {meta["action"]} -> exit {code}')
     except OSError as error:
@@ -2084,7 +2088,8 @@ def start_job(plan, identifier, user, client):
     (directory / 'job.json').write_text(json.dumps({'argv': plan.run, 'action': plan.action, 'title': plan.title,
                                                     'user': user, 'client': client, 'timeout': plan.timeout,
                                                     'started': int(time.time()), 'back': plan.back,
-                                                    'project': getattr(plan, 'project', None)}))
+                                                    'project': getattr(plan, 'project', None),
+                                                    'cleanup': getattr(plan, 'cleanup', [])}))
     process = subprocess.Popen([sys.executable, PROGRAM, '--job', str(directory)], stdin=subprocess.PIPE,
                                stdout=subprocess.DEVNULL, start_new_session=True, env=child_environment())
     try:
@@ -8342,6 +8347,13 @@ TESTENV_ANSWER_LIMIT = 128 * 1024 * 1024
 BACKUP_REFRESH = '/projects/{project}/backups/refresh'
 BACKUP_JOB = BACKUP_REFRESH + '/{job}'
 BACKUP_CONTENT = ('db', 'db-short', 'media', 'files')
+BACKUP_IMPORT = '/projects/{project}/backups/import'
+# A dump uploaded for bin/backup-import: streamed to a 0600 file here (never into memory), removed when its job ends.
+UPLOADS = STATE / 'uploads'
+IMPORT_SETTING = os.environ.get('API_BACKUP_IMPORT_MAX_BYTES', '').strip()  # ui.env; default 20 GiB
+IMPORT_LIMIT = int(IMPORT_SETTING) if IMPORT_SETTING.isdigit() and int(IMPORT_SETTING) else 20 * 2 ** 30
+IMPORT_RESERVE = 2 ** 30  # free disk an upload leaves beside itself
+IMPORT_STALE = 2 * 86400  # an upload older than this (its job long ended or killed) is removed by the next one
 JOB_ROUTE = '/jobs/{job}'  # the section it needs is its job's action's (ACTION_SECTIONS), checked in api_testenv
 TESTENV_ROUTES = (
     ('POST', BACKUP_REFRESH, 'manage', 'Fetch one backup into server storage. Choose an environment and kind '
@@ -8555,6 +8567,16 @@ TESTENV_ROUTES = (
                                                                       'shared target.env, which must exist. Body optional: '
                                                                       '{check?: true}. → 200 {job, targets}.',
      (200, 202, 400, 403, 404, 409, 500, 503)),
+    ('POST', BACKUP_IMPORT, 'manage', 'Store an uploaded DB dump as one environment\'s backup of the project, for test '
+                                      'sessions with db=backup:<environment> (a project whose environment has no target here '
+                                      'to back up): the body is the dump itself, mysqldump … | gzip (Content-Type '
+                                      'application/gzip, with Content-Length; at most API_BACKUP_IMPORT_MAX_BYTES, default '
+                                      '20 GiB), ?environment=stage (required) &time=YYYYMMDDTHHMMSS (when it was dumped, '
+                                      'UTC; default now) &check=1 (only the check). Streamed to disk, then bin/backup-import: '
+                                      'its --check reads the whole dump (a complete gzip whose start is SQL) before the '
+                                      'answer, then the job stores it as fresh-<env>-<time>Z.sql.gz and removes the upload. '
+                                      '413 too large, 415 not gzip, 507 no room. → 200 {job, backup} (202 {job} after 45 s).',
+     (200, 202, 400, 403, 404, 409, 413, 415, 500, 503, 507)),
     ('GET', '/jobs/{job}', 'view', 'Any action\'s job, whichever route or page started it: {job, project}. Needs "view" of one '
                                    'of the sections of its action (as its page /job/{job}); a project token sees only its '
                                    'projects\' jobs.', (200, 400, 403, 404)),
@@ -8567,7 +8589,8 @@ ROUTE_SECTIONS = {'/backup-remotes': 'projects', '/backup-remotes/{job}': 'proje
                   '/server/update/{job}': 'update', '/projects/{project}/targets': 'projects',
                   '/projects/{project}/targets/{job}': 'projects', '/projects/{project}/branch': 'projects',
                   '/projects/{project}/branch/{job}': 'projects', '/projects': 'projects',
-                  '/projects/{project}/targets/{environment}': 'projects', JOB_ROUTE: 'projects'}
+                  '/projects/{project}/targets/{environment}': 'projects', JOB_ROUTE: 'projects',
+                  BACKUP_IMPORT: 'projects'}
 TESTENV_JOB = r'\d{8}T\d{6}Z-[0-9a-f]{6}'
 TESTENV_PLACES = {'{session}': TESTENV_SESSION, '{run}': TESTENV_RUN, '{name}': TESTENV_ARTIFACT, '{job}': TESTENV_JOB,
                   '{project}': API_PROJECT, '{environment}': ENVIRONMENT.pattern}
@@ -8650,7 +8673,7 @@ def testenv_intent(method, route, places, body):
     body = body if isinstance(body, dict) else {}
     keys = ('project', 'db', 'db_kind', 'set', 'env_ref', 'shop_ref', 'shop_revert', 'target', 'environment', 'session', 'client_run_id', 'path',
             'minutes', 'kind', 'shard', 'rerun_failed', 'rerun_not_run', 'tests_ref', 'specs_ref', 'report', 'tag', 'ref', 'branch',
-            'name', 'env_repo', 'code_repo')
+            'name', 'env_repo', 'code_repo', 'time', 'size_bytes')
     # A page path without its query string (it may carry a token); nothing else free-form is logged.
     shown = ' '.join(f'{key}={(str(body[key]).split("?")[0] if key == "path" else str(body[key]))[:100]}' for key in keys
                      if isinstance(body.get(key), (str, int)) and not isinstance(body.get(key), bool))
@@ -9096,6 +9119,15 @@ def admin_request(method, route, places, query, body, caller, client):
                 raise Invalid('ref: a branch of origin (origin/master), a tag or a commit id')
             plan = admin_update_plan('server_ref', ref, 'Server OPS ref')
             what, poll = f'server-update ref={ref}', '/server/update/{job}'
+        elif route == BACKUP_IMPORT:  # api_testenv streamed the body to body['file'] and checked the rest
+            # shortcut: the --check reads the whole dump before the answer (minutes for many GB), upgrade to a header-only
+            # check in bin/backup-import when agents upload dumps a proxy's timeout cannot wait for.
+            plan = Plan('backup-import', f'Import a {body["environment"]} backup of {project}',
+                        *command('backup-import', ['--project', project, '--env', body['environment'],
+                                                   *(['--time', body['time']] if body.get('time') else []), body['file']]),
+                        timeout=3 * 3600)
+            plan.cleanup, plan.back = [body['file']], (f'/project/{quote(project)}', 'projects')
+            what, poll = f'backup-import project={project} environment={body["environment"]}', JOB_ROUTE
         elif route == '/projects':
             plan, project = api_add_project_plan(body)
             what, poll = f'add-project project={project or "-"}', JOB_ROUTE
@@ -9138,6 +9170,8 @@ def admin_request(method, route, places, query, body, caller, client):
     else:
         code, failure = refused((result or {}).get('exit'), answer['job']['output'], plan.action)
         answer.update(failure)
+    if route == BACKUP_IMPORT:
+        answer['backup'] = {'environment': body['environment'], 'size_bytes': body['size_bytes']}
     if route == '/setup/update':
         answer['setup'] = setup_state()
     elif route == '/server/update':
@@ -9535,6 +9569,12 @@ def testenv_openapi():
             parameters.append({'name': 'wait', 'in': 'query', 'required': False,
                                'description': 'a long poll: answer when the run is final or after this many seconds',
                                'schema': {'type': 'integer', 'minimum': 0, 'maximum': TESTENV_WAIT_MAX}})
+        if route == BACKUP_IMPORT:
+            parameters += [{'name': 'environment', 'in': 'query', 'required': True,
+                            'schema': {'type': 'string', 'pattern': f'^{ENVIRONMENT.pattern}$'}},
+                           {'name': 'time', 'in': 'query', 'required': False, 'description': 'when it was dumped, UTC',
+                            'schema': {'type': 'string', 'pattern': r'^\d{8}T\d{6}$'}},
+                           {'name': 'check', 'in': 'query', 'required': False, 'schema': {'type': 'string', 'enum': ['1']}}]
         if route == '/runs/{run}/log':
             parameters += [{'name': name, 'in': 'query', 'required': False, 'schema': {'type': 'integer', 'minimum': 0}}
                            for name in ('offset', 'limit')]
@@ -9610,7 +9650,10 @@ def testenv_openapi():
             'description': f'Needs the permission "{level}" of the section {SECTION_TITLES[ROUTE_SECTIONS.get(route, "testenv")]}.',
             'parameters': parameters,
             'responses': dict(sorted(responses.items()))}
-        if method == 'POST' and route != '/runs/{run}/cancel':
+        if route == BACKUP_IMPORT:
+            operation['requestBody'] = {'required': True, 'content': {'application/gzip': {
+                'schema': {'type': 'string', 'format': 'binary', 'description': 'mysqldump … | gzip'}}}}
+        elif method == 'POST' and route != '/runs/{run}/cancel':
             schema = {'$ref': f'#/components/schemas/{TESTENV_REQUESTS[route]}'} if route in TESTENV_REQUESTS else {'type': 'object'}
             schema = ADMIN_BODIES.get(route, schema)
             operation['requestBody'] = {'required': route not in ('/test-sessions/{session}/extend',
@@ -9894,7 +9937,11 @@ def handler(accounts):
                 return self.json_reply(403, {'error': f'the section "{SECTION_TITLES[section]}" needs the permission "{level}"; '
                                                       'groups give it (Users)', 'status': 403})
             body = None
-            if method in ('POST', 'DELETE'):
+            if route == BACKUP_IMPORT:
+                body = self.upload_dump(kind, name, places['{project}'], query)
+                if body is None:
+                    return
+            elif method in ('POST', 'DELETE'):
                 length = self.headers.get('Content-Length', '0') or '0'
                 if not length.isdigit():
                     self.api_logged(kind, name, 400)
@@ -9954,6 +10001,8 @@ def handler(accounts):
                 return self.json_reply(403, {'error': 'media needs test environment management', 'status': 403})
             if route in ROUTE_SECTIONS:
                 code, data, audit = admin_request(method, route, places, query, body, caller, self.caller())
+                if route == BACKUP_IMPORT and not isinstance(data.get('job'), dict):
+                    Path(body['file']).unlink(missing_ok=True)  # refused, or only checked: no job removes it
             else:
                 code, data, audit = testenv_request(method, route, places, query, body, caller, manage)
             if audit:
@@ -9966,6 +10015,63 @@ def handler(accounts):
             retry = ((data.get('job') or {}).get('retry_after') if isinstance(data, dict) and isinstance(data.get('job'), dict)
                      else None)
             self.json_reply(code, data, [('Retry-After', str(retry))] if retry else ())
+
+        def upload_dump(self, kind, name, project, query):
+            """POST /projects/{project}/backups/import: its query checked, then its body (a gzip) streamed to a new 0600 file
+            of UPLOADS, never into memory → the body admin_request takes, or None once refused (the answer sent)."""
+            def refuse(code, text, **extra):
+                self.close_connection = True  # the rest of the body is not read
+                self.api_logged(kind, name, code)
+                self.json_reply(code, {'error': text, 'status': code, **extra})
+            scope = self.caller_project_scope(kind, name)
+            if scope is not None and project not in scope:
+                return refuse(403, f'token {name} is scoped to {", ".join(sorted(scope))}, not {project}', reason='project_scope')
+            environment, stamp = query.get('environment', [''])[0], query.get('time', [''])[0]
+            if not ENVIRONMENT.fullmatch(environment):
+                return refuse(400, '?environment=: stage, prod or another environment name (not test)')
+            if stamp and not re.fullmatch(r'\d{8}T\d{6}', stamp):
+                return refuse(400, '?time=: YYYYMMDDTHHMMSS (UTC)')
+            check_only = query.get('check', [''])[0] in ('1', 'true')
+            length = self.headers.get('Content-Length', '')
+            if not length.isdigit() or not int(length):
+                return refuse(400, 'the body is the dump (mysqldump … | gzip), with Content-Length')
+            size = int(length)
+            if size > IMPORT_LIMIT:
+                return refuse(413, f'the dump may be at most {IMPORT_LIMIT} bytes (API_BACKUP_IMPORT_MAX_BYTES)')
+            entry, failed = admin_project(project)
+            if failed:
+                return refuse(failed[0], failed[1]['error'])
+            try:
+                UPLOADS.mkdir(mode=0o700, exist_ok=True)
+                for old in UPLOADS.iterdir():
+                    if time.time() - old.stat().st_mtime > IMPORT_STALE:
+                        old.unlink(missing_ok=True)
+                free = shutil.disk_usage(UPLOADS).free
+            except OSError as error:
+                return refuse(500, f'{UPLOADS}: {error.strerror}')
+            if free < size + IMPORT_RESERVE:
+                return refuse(507, f'{UPLOADS} has {free} bytes free: not room for {size} and {IMPORT_RESERVE} beside it')
+            head = self.rfile.read(min(2, size))
+            if head != b'\x1f\x8b':
+                return refuse(415, 'the body is not a gzip (mysqldump … | gzip, Content-Type application/gzip)')
+            path = UPLOADS / f'import-{secrets.token_hex(8)}.sql.gz'
+            try:
+                with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as handle:
+                    handle.write(head)
+                    left = size - len(head)
+                    while left:
+                        chunk = self.rfile.read(min(left, 1 << 20))
+                        if not chunk:
+                            raise EOFError
+                        handle.write(chunk)
+                        left -= len(chunk)
+            except (OSError, EOFError) as error:
+                path.unlink(missing_ok=True)
+                return refuse(400 if isinstance(error, EOFError) else 500,
+                              'the body ended before Content-Length' if isinstance(error, EOFError) else
+                              f'the upload could not be written ({error.strerror})')
+            return {'environment': environment, **({'time': stamp} if stamp else {}), 'check': check_only, 'file': str(path),
+                    'size_bytes': size}
 
         def api_artifact(self, kind, name, run, artifact, manage):
             """One artifact's bytes, streamed from bin/test-session: its first line says the size it opened (or the error),

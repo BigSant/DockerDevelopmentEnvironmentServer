@@ -308,6 +308,13 @@ and change nothing. Run them with `--check` first.
    "Allow write access" **not enabled**) and run the same command again. If there is a "machine user" account whose
    key (the account's `id_ed25519`) reads all repos – `--shared-key`: the clone uses it, through the given URL.
 
+   `--access` (the web UI and the API always give it) first makes sure the account's key reads every repository
+   (`git ls-remote`) and every submodule the environment repo's `.gitmodules` names (a relative URL such as
+   `../test-framework.git` against the environment repo's), before anything is cloned: a shallow copy without a
+   checkout reads `.gitmodules` when there is no clone yet. One it cannot read stops it with code 1 and the key to let
+   in (Bitbucket: an access key of the repository or the workspace). A GitHub repository with a deploy key of its own
+   is checked by that key's step instead.
+
    The build directory is the repo name in lowercase, so the workflow finds it by itself:
    `BUILD_ROOT=${BUILD_ROOT:-$SETUP_SERVER_ROOT/projects/<repo name in lowercase>}` (in bash:
    `repository=${GITHUB_REPOSITORY#*/}` and `${repository,,}`; `SETUP_SERVER_ROOT` is passed by the runner service).
@@ -1545,9 +1552,10 @@ with an error, there is no "Run"). One action runs at a time; its page refreshes
 
 | Action | What it runs (`L` = `/usr/local/lib/setup-server/bin`) |
 | --- | --- |
-| Add a project (*Projects*; API: `POST /api/v1/projects`) | `sudo -n L/add-project [--shared-key] [--monorepo] --target … [NAME] URL [CODE_URL]` (the target is required for a new project) |
+| Add a project (*Projects*; API: `POST /api/v1/projects`) | `sudo -n L/add-project --access [--shared-key] [--monorepo] --target … [NAME] URL [CODE_URL]` (the target is required for a new project) |
 | Change the target, add an environment (project page; API: `POST /api/v1/projects/NAME/targets`) | `sudo -n L/add-project [--monorepo] --target ENV=TARGET NAME URL [CODE_URL]` – the project's own URLs, as the status reads them from its clones; the clones are kept |
 | Remove an environment's own target (project page; API: `DELETE /api/v1/projects/NAME/targets/ENV`) | `sudo -n L/add-project --remove-target ENV --name NAME` |
+| DB dump for test sessions (API only: `POST /api/v1/projects/NAME/backups/import`) | `sudo -n L/backup-import --project NAME --env ENV [--time T] UPLOAD.sql.gz` |
 | Deploy branch (API: `POST /api/v1/projects/NAME/branch`) | `sudo -n L/add-project --deploy-branch BRANCH --name NAME` |
 | Remove project (on the project page) | `sudo -n L/remove-project [--with-backups] NAME` |
 | Remote backups (*Projects → Backups*) | `sudo -n L/backup-remote --manage …` ([destinations, assignments, transfers and settings](#remote-backup-copies)) |
@@ -1903,6 +1911,8 @@ the cutoff returns a nonzero exit. Wait for the reuse interval before trying aga
 with `sudo bin/backup-import --project NAME --env stage FILE.sql.gz` (`--check` first; `--time YYYYMMDDTHHMMSS`
 when the file's time is not the dump's): a complete gzip whose start is SQL, stored as the build root's account as
 `fresh-<env>-<time>Z.sql.gz` (0600), never over an existing file; rotated with the other fresh backups (2 kept).
+Without SSH: `POST /api/v1/projects/NAME/backups/import?environment=stage` with the dump as the body, or
+`bin/ops-cli backup-import NAME FILE.sql.gz --env stage` (see "The server's own actions").
 A backup session's media set is the one named after its environment (`stage`, `prod`), when there is one (see
 "Media sets" below: it is made from that environment); its log and `media` (`set`, `present`) say which set it used or
 that there is none.
@@ -2609,6 +2619,7 @@ schemas):
 | `POST /projects` | projects: manage | `{"env_repo", "code_repo"?, "name"?, "tests_only"?, "monorepo"?, "shared_key"?, "targets"?: {ENV: TARGET}, "check"?}` → `bin/add-project` after its `--check`: `200 {"job", "check", "project", "targets"}` (`project` and `targets` when `name` is given), `202 {"job"}` past 45 s |
 | `POST /projects/{name}/targets` | projects: manage | `{"environment", "target", "check"?}` → `bin/add-project --target ENV=TARGET NAME URL [CODE_URL]`: `200 {"job", "check", "targets"}` |
 | `DELETE /projects/{name}/targets/{env}` | projects: manage | body optional `{"check"?}` → `bin/add-project --remove-target ENV --name NAME`: `200 {"job", "check", "targets"}` |
+| `POST /projects/{name}/backups/import?environment=ENV[&time=T][&check=1]` | projects: manage | the body is the dump (`mysqldump … \| gzip`, `Content-Type: application/gzip`, with `Content-Length`) → `bin/backup-import` after its `--check`: `200 {"job", "check", "backup": {environment, size_bytes}}`, `202 {"job"}` past 45 s; `413`, `415`, `507` |
 | `GET /jobs/{job}` | the view of the job action's section | `{"job": Job, "project"}`: any action's job, whichever route or page started it |
 
 **Thin CLI (`bin/ops-cli`):** a zero-dependency Python 3.10 CLI reading `OPS_URL` and `OPS_TOKEN` from flags (`--url`,
@@ -2634,6 +2645,7 @@ bin/ops-cli add-project git@bitbucket.org:example-team/alpha-docker.git git@bitb
     --name alpha --tests-only --check               # then again without --check; waits for the job
 bin/ops-cli set-target alpha stage ssh://deploy@stage.example/home/deploy/alpha
 bin/ops-cli remove-target alpha stage --check
+bin/ops-cli backup-import alpha stage.sql.gz --env stage --time 20261220T030000   # streamed; waits for the job
 bin/ops-cli job 20261221T101500Z-a1b2c3             # any action's job, waiting while it runs
 ```
 
@@ -2752,14 +2764,28 @@ print no secret, and the answers carry only the end of their output.
   `env_repo`, `code_repo` (none for a `monorepo`), `name` (default: the environment repo's slug), `tests_only` (test
   sessions only; no `targets`), `shared_key`, and `targets` – environment → target (`local`, `local:/PATH`,
   `ssh://USER@SERVER/PATH`, `files:` in front for files only; `"all"`: the shared `target.env`; never `test`, whose hosts
-  are *Test settings*). The form's rules apply (`400` for a wrong or unknown field), then `bin/add-project`'s `--check`,
-  which refuses (`409 refused`, its words in `error` and `check.output`) a repository the key cannot read – a GitHub
-  repository's first run prints the deploy key to add there. Run again with the same repositories: the clones are kept.
+  are *Test settings*). The form's rules apply (`400` for a wrong or unknown field), then `bin/add-project --access`'s
+  `--check`, which refuses (`409 refused`, its words in `error` and `check.output`) a repository or a submodule of the
+  environment repo (e.g. a test framework) the key cannot read – so `{"check": true}` is the access check before a
+  registration; a GitHub repository's first run prints the deploy key to add there. Run again with the same repositories: the clones are kept.
   A project-scoped token must give `name`, one of its projects (else `403 project_scope`). Poll `GET /jobs/{job}`.
 - **A project environment's target** – `POST /projects/{name}/targets {"environment": "stage", "target": "ssh://…"}` →
   `bin/add-project --target stage=… NAME URL [CODE_URL]` with the project's own repositories, as the project page;
   `DELETE /projects/{name}/targets/stage` → `--remove-target stage` (`400` when stage has no target of its own or there is
   no shared `target.env` to fall back to).
+- **A DB dump for test sessions** – `POST /projects/{name}/backups/import?environment=stage` with the dump itself as the
+  body (`mysqldump … | gzip`, `Content-Type: application/gzip` and `Content-Length`; no chunked upload) stores it as
+  `bin/backup-import` does (see "Test environments"), for a project whose environment has no target here to back up;
+  `?time=YYYYMMDDTHHMMSS` is when it was dumped (UTC; default now), `?check=1` only checks it. The body is streamed to a
+  0600 file of `/var/lib/setup-server-ui/uploads/`, never held in memory: refused before it is read when larger than
+  `API_BACKUP_IMPORT_MAX_BYTES` (ui.env; default 20 GiB; `413`), when it does not start as a gzip (`415`) or when that
+  disk would keep less than 1 GiB free beside it (`507`). `bin/backup-import --check` then reads the whole dump (a
+  complete gzip whose start is SQL) before the answer – minutes for a dump of many GB: give the client a timeout to
+  match, and a reverse proxy in front of the UI a `client_max_body_size` above the dump and a `proxy_read_timeout`
+  above the check. The job stores it and removes the upload, as does a refused or check-only request; an upload left
+  by a killed job goes with the next one after two days. A project token imports only for its projects. The UI runs
+  `backup-import` through its sudo rule, which `bin/update` does not change: after the update that brings this
+  endpoint, run `sudo bin/install-ui` once on the host.
 - **Any job** – `GET /jobs/{job}` reads a job of any action (`{"job", "project"}`) for whoever may open its page
   `/job/{job}` ("view" of one of its action's sections); a project token sees only its projects' jobs, the remote-backup
   and test-settings jobs need an unscoped administrator.

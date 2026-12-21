@@ -45,7 +45,8 @@ class OpsCliTest(unittest.TestCase):
 
             def handle_any(self):
                 length = int(self.headers.get("Content-Length") or "0")
-                body = json.loads(self.rfile.read(length)) if length else None
+                raw = self.rfile.read(length) if length else b""
+                body = (raw if self.headers.get("Content-Type") == "application/gzip" else json.loads(raw)) if raw else None
                 parsed = urlsplit(self.path)
                 query = parse_qs(parsed.query)
                 test.requests.append((self.command, parsed.path, query, body, self.headers.get("Authorization")))
@@ -99,6 +100,8 @@ class OpsCliTest(unittest.TestCase):
                     return self.send_json(200, {"public_key": "ssh-ed25519 AAAAKey setup@worker", "fingerprint": "SHA256:x"})
                 if self.command == "POST" and parsed.path == "/api/v1/projects":
                     return self.send_json(202, {"job": {**job, "running": True, "retry_after": 1, "output": ""}})
+                if parsed.path == "/api/v1/projects/alpha/backups/import":
+                    return self.send_json(200, {"job": job, "backup": {"environment": "stage", "size_bytes": len(body)}})
                 if parsed.path == "/api/v1/jobs/20261221T000000Z-abcdef" or (
                         parsed.path.startswith("/api/v1/projects/alpha/targets") and self.command in ("POST", "DELETE")):
                     return self.send_json(200, {"job": job, "project": "alpha"})
@@ -141,6 +144,14 @@ class OpsCliTest(unittest.TestCase):
         self.assertEqual(self.run_cli("remove-target", "alpha", "stage", "--check")[0], 0)
         self.assertEqual(self.requests[-1][:2] + (self.requests[-1][3],),
                          ("DELETE", "/api/v1/projects/alpha/targets/stage", {"check": True}))
+        with tempfile.TemporaryDirectory() as work:
+            dump = Path(work) / "stage.sql.gz"
+            dump.write_bytes(b"\x1f\x8bdump")
+            self.assertEqual(self.run_cli("backup-import", "alpha", str(dump), "--env", "stage", "--check")[0], 0)
+        method, path, query, body, _ = self.requests[-1]
+        self.assertEqual((method, path, query, body),
+                         ("POST", "/api/v1/projects/alpha/backups/import", {"environment": ["stage"], "check": ["1"]},
+                          b"\x1f\x8bdump"))
         code, out, _ = self.run_cli("--json", "job", "20261221T000000Z-abcdef")
         self.assertEqual((code, json.loads(out)["project"]), (0, "alpha"))
 

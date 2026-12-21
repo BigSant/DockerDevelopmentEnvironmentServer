@@ -32,6 +32,7 @@ ACCOUNT=${SETUP_SERVER_USER:-setup}
 CONFIG=${SETUP_SERVER_CONFIG:-/etc/setup-server}
 
 check=0
+access=0
 shared_key=0
 monorepo=0
 tests_only=0
@@ -39,7 +40,7 @@ given_name=
 targets=()
 usage() {
     cat <<EOF
-Usage: sudo $0 [--check] [--shared-key] [--monorepo] [--target [ENV=][files:]local|ssh://USER@HOST[:PORT]/PATH | --tests-only] [--name NAME|NAME] ENV_REPO_URL [CODE_REPO_URL]
+Usage: sudo $0 [--check] [--access] [--shared-key] [--monorepo] [--target [ENV=][files:]local|ssh://USER@HOST[:PORT]/PATH | --tests-only] [--name NAME|NAME] ENV_REPO_URL [CODE_REPO_URL]
        sudo $0 [--check] --remove-target ENV --name NAME|NAME
        sudo $0 [--check] --deploy-branch BRANCH --name NAME|NAME
   NAME          directory under $ROOT/projects; defaults to the repository slug of ENV_REPO_URL,
@@ -53,6 +54,9 @@ Usage: sudo $0 [--check] [--shared-key] [--monorepo] [--target [ENV=][files:]loc
                  build root itself (no CODE_REPO_URL; app/Makefile required). Each environment needs a target
                  of its own outside the checkout (stage=local:/PATH, prod=local:/PATH or ssh://), not local
   --tests-only   register the repositories without a deploy target. Test sessions use the server's TEST_HOSTS pool.
+  --access       before any clone, the account's key must read every repository (git ls-remote) and every submodule
+                 its .gitmodules names (relative URLs too), else exit 1 with the key to let in. A GitHub repository with
+                 a deploy key of its own is checked when its key exists (on the run). The web UI always gives it
   --shared-key   GitHub: clone with the account's own key (a machine user that reads every repository)
                  instead of a deploy key per repository
   --target       where stage/prod deploy (target.env), required for a new deploy. local = this host, the build root, the
@@ -83,6 +87,7 @@ deploy_branch=
 while [ $# -gt 0 ]; do
     case "$1" in
         --check) check=1 ;;
+        --access) access=1 ;;
         --remove-target) remove_target=${2:?--remove-target needs ENV}; shift ;;
         --deploy-branch) deploy_branch=${2:?--deploy-branch needs BRANCH}; shift ;;
         --shared-key) shared_key=1 ;;
@@ -360,6 +365,53 @@ deploy_key() {  # deploy_key URL — the per-repository key and host alias of a 
         sed 's/^/    /' "$key.pub"
         exit 1
     fi
+}
+readable() {  # readable URL — the account's key reads it, else exit 1 with what to do
+    if as_account git ls-remote -q "$(clone_url "$1")" >/dev/null 2>&1; then
+        echo "==> $1: readable"
+        return
+    fi
+    echo "==> Needs attention: $ACCOUNT cannot read $1. Let its key in (Bitbucket: an access key of the repository or"
+    echo "    of the workspace; GET /api/v1/server/ssh-key shows it), then run this again:"
+    sed 's/^/    /' "$ROOT/.ssh/id_ed25519.pub" 2>/dev/null || echo "    (no $ROOT/.ssh/id_ed25519.pub: run bin/prepare-host)"
+    exit 1
+}
+own_key() { [ "$shared_key" = 0 ] && github_repository "$1" >/dev/null; }  # a GitHub deploy key: deploy_key checks it
+relative_url() {  # relative_url BASE ../PATH — a .gitmodules URL relative to the environment repository's
+    local base=$1 rest=$2
+    while [[ "$rest" == ../* ]]; do base=${base%/*}; rest=${rest#../}; done
+    echo "$base/${rest#./}"
+}
+access_check() {  # --access: the repositories and the environment repository's submodules, before any clone
+    [ "$access" = 1 ] || return 0
+    local url modules scratch= directory="$build_root/app"
+    [ "$monorepo" = 0 ] || directory=$build_root
+    for url in "$env_repo" ${code_repo:+"$code_repo"}; do
+        own_key "$url" || readable "$url"
+    done
+    if [ ! -d "$directory/.git" ]; then
+        own_key "$env_repo" && return 0  # its key may not exist yet: its submodules are checked on a rerun
+        scratch=$(as_account mktemp -d)
+        if ! as_account git clone -q --depth 1 --no-checkout "$(clone_url "$env_repo")" "$scratch/env" 2>/dev/null; then
+            as_account rm -rf "$scratch"
+            echo "==> Needs attention: $env_repo can be listed but not cloned: its .gitmodules is unknown" >&2
+            exit 1
+        fi
+        directory=$scratch/env
+    fi
+    modules=$(as_account git -C "$directory" config --blob HEAD:.gitmodules --get-regexp '^submodule\..*\.url$' 2>/dev/null \
+        | cut -d' ' -f2- || true)
+    [ -z "$scratch" ] || as_account rm -rf "$scratch"
+    while read -r url; do
+        [ -n "$url" ] || continue
+        case "$url" in ../*|./*) url=$(relative_url "$env_repo" "$url") ;; esac
+        url=$(bitbucket_ssh "$url")
+        if own_key "$url"; then
+            echo "==> submodule $url: not checked (a GitHub repository with a deploy key of its own)"
+        else
+            readable "$url"
+        fi
+    done <<<"$modules"
 }
 clone() {  # clone URL DIRECTORY — an existing checkout of the same remote is kept as it is
     local clone_url remote
@@ -733,6 +785,7 @@ fi
 # Every target is checked (and a remote one reached) before anything of the project is created.
 [ "$monorepo" = 0 ] || check_monorepo_targets
 for target in "${targets[@]}"; do prepare_target "$target"; done
+access_check
 if [ "$monorepo" = 1 ]; then
     clone_monorepo "$env_repo"
 else
