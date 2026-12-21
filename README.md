@@ -51,7 +51,7 @@ and change nothing. Run them with `--check` first.
 ├── backup-pulls.log, access.log   developer key requests: backups and access to targets
 ├── access-sessions/<key>/      what was captured in interactive sessions (input, 0600; kept 180 days)
 ├── .ssh/id_ed25519             the git key (read-only): the setup repo and Bitbucket projects
-└── .ssh/github-<owner>.<repo>  a GitHub project deploy key (read-only); host aliases – .ssh/config
+└── .ssh/github-<owner>.<repo>  a GitHub project deploy key (read-only); host aliases (GitHub keys, SSH ports) – .ssh/config
 /etc/setup-server/runner.env    the Bitbucket runner's OAuth credentials (root, 0600)
 /etc/setup-server/metrics.env   the worker's /metrics address, allowed addresses and an optional token (root, 0600)
 /etc/setup-server/ui.env        the web UI's first administrator login (password hash) and Bitbucket tokens (root, 0600)
@@ -233,12 +233,15 @@ and change nothing. Run them with `--check` first.
      belong to the `setup` account. The deploy copies the code there, and setup 2.7.0+ also the environment files the containers mount
      (`config/` etc.). If the files must belong to the directory owner, use `ssh://OWNER@localhost/PATH`
      (then the copying is done and the containers run under that user; it needs the `setup` key and the `docker` group).
-   - **`ssh://USER@SERVER/PATH`** – another server: the `setup` account connects with its key
+   - **`ssh://USER@SERVER[:PORT]/PATH`** – another server: the `setup` account connects with its key
      (`/srv/setup-server/.ssh/id_ed25519`; if it cannot – the script shows the key that has to be put into
      `USER`'s `authorized_keys`, and stops), checks Docker and whether `PATH` is writable, takes over the user's
      `id -u`/`id -g` and creates the Docker context `setup-<name>[-<env>]`. A new host key is written
-     on the first connection (it is shown).
-   - **`files:ssh://USER@SERVER/PATH`** – a server **without Docker** (a client's server): this worker still builds the release
+     on the first connection (it is shown). SSH on another port than 22 (`ssh://USER@SERVER:2022/PATH`): the script adds
+     the host alias `SERVER-port2022` (`HostName`, `Port`) to the account's `.ssh/config` and writes
+     `DEPLOY_SSH=USER@SERVER-port2022`, so the deploy, the Docker context, rsync, backups, developer access and test sessions –
+     all of them run `ssh` as the `setup` account – reach that port without a setting of their own.
+   - **`files:ssh://USER@SERVER[:PORT]/PATH`** – a server **without Docker** (a client's server): this worker still builds the release
      in its Docker build container (and may test it there), but a deploy copies only the code there (rsync over SSH, the
      account's key, as for `ssh://`); nothing runs in containers there. **`PATH` is the shop's code root** – the directory
      its web server serves (e.g. `/home/USER/domains/example.com/public_html/shop`): setup 7.0.0+ copies the code straight
@@ -1455,7 +1458,7 @@ commit, red when setup is not on a release tag.
   page `branch master (3 commits behind origin/master)`), read from the code clone's already fetched `origin/*` branches – the
   server fetches nothing for it, and git runs there without hooks, fsmonitor or system config; unknown, it is left out. *+ Add a project* (`/projects/new`) – the env repo URL, the code repo URL (optional), the name (optional),
   *monorepo* (`--monorepo`), *the account key* (`--shared-key`) and the targets: one for every environment (`target.env`), prod's and
-  stage's own, and further `ENV=target` lines (`local`, `local:/PATH`, `ssh://USER@HOST/PATH`, `files:` in front for files only).
+  stage's own, and further `ENV=target` lines (`local`, `local:/PATH`, `ssh://USER@HOST[:PORT]/PATH`, `files:` in front for files only).
   Each target field has its type in front: *Docker stack* or *Files only* (`--target …=files:…`: a server without Docker, only the
   code goes there); *Change the target* and *Add an environment* have the same choice. A files-only environment carries a quiet
   `files only` chip on the Projects list and on the project page, where *Containers* and *Secret store* read `not used (files
