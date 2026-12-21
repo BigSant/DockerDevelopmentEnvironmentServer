@@ -93,10 +93,20 @@ class OpsCliTest(unittest.TestCase):
                     return None
                 if self.command == "POST" and parsed.path == "/api/v1/test-sessions/ts-aaaaaaaaaaaa/reset-db":
                     return self.send_json(202, {"session": {"id": "ts-aaaaaaaaaaaa", "status": "ready", "step": "reset-db"}})
+                job = {"id": "20261221T000000Z-abcdef", "running": False, "exit": 0, "output": "==> done",
+                       "poll": "/api/v1/jobs/20261221T000000Z-abcdef"}
+                if self.command == "GET" and parsed.path == "/api/v1/server/ssh-key":
+                    return self.send_json(200, {"public_key": "ssh-ed25519 AAAAKey setup@worker", "fingerprint": "SHA256:x"})
+                if self.command == "POST" and parsed.path == "/api/v1/projects":
+                    return self.send_json(202, {"job": {**job, "running": True, "retry_after": 1, "output": ""}})
+                if parsed.path == "/api/v1/jobs/20261221T000000Z-abcdef" or (
+                        parsed.path.startswith("/api/v1/projects/alpha/targets") and self.command in ("POST", "DELETE")):
+                    return self.send_json(200, {"job": job, "project": "alpha"})
                 return self.send_json(404, {"error": "not found", "status": 404})
 
             do_GET = handle_any
             do_POST = handle_any
+            do_DELETE = handle_any
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -111,6 +121,28 @@ class OpsCliTest(unittest.TestCase):
         with patch.dict(os.environ, merged, clear=False), patch("sys.stdout", out), patch("sys.stderr", err):
             code = self.cli.main(list(args))
         return code, out.getvalue(), err.getvalue()
+
+    def test_project_onboarding_commands_send_the_api_bodies_and_follow_the_job(self):
+        code, out, _ = self.run_cli("ssh-key")
+        self.assertEqual((code, out), (0, "ssh-ed25519 AAAAKey setup@worker\n"))
+        with patch.object(self.cli.time, "sleep"):
+            code, out, err = self.run_cli("add-project", "git@bitbucket.org:example-team/alpha-docker.git", "--name", "alpha",
+                                          "--target", "local", "--target", "stage=ssh://deploy@stage.example/srv/alpha",
+                                          "--check")
+        self.assertEqual((code, out), (0, "==> done\n"), err)
+        posted = [r for r in self.requests if r[1] == "/api/v1/projects"][-1]
+        self.assertEqual(posted[3], {"env_repo": "git@bitbucket.org:example-team/alpha-docker.git", "name": "alpha",
+                                     "check": True, "targets": {"all": "local",
+                                                                "stage": "ssh://deploy@stage.example/srv/alpha"}})
+        self.assertEqual(self.requests[-1][:2], ("GET", "/api/v1/jobs/20261221T000000Z-abcdef"), "the job is followed")
+        self.assertEqual(self.run_cli("set-target", "alpha", "stage", "local")[0], 0)
+        self.assertEqual(self.requests[-1][:2] + (self.requests[-1][3],),
+                         ("POST", "/api/v1/projects/alpha/targets", {"environment": "stage", "target": "local", "check": False}))
+        self.assertEqual(self.run_cli("remove-target", "alpha", "stage", "--check")[0], 0)
+        self.assertEqual(self.requests[-1][:2] + (self.requests[-1][3],),
+                         ("DELETE", "/api/v1/projects/alpha/targets/stage", {"check": True}))
+        code, out, _ = self.run_cli("--json", "job", "20261221T000000Z-abcdef")
+        self.assertEqual((code, json.loads(out)["project"]), (0, "alpha"))
 
     def test_repeated_file_selectors_keep_the_earlier_locations(self):
         code, _, err = self.run_cli("run", "ts-aaaaaaaaaaaa", "--files", "specs/x.spec.ts:1",

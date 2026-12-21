@@ -959,6 +959,8 @@ API_ONLY_REQUEST_FIELDS = {
     ('/setup/update', 'check'): 'the web previews every action with its --check before Run',
     ('/server/update', 'check'): 'the web previews every action with its --check before Run',
     ('/projects/{project}/branch', 'check'): 'the web previews every action with its --check before Run',
+    ('/projects', 'check'): 'the web previews every action with its --check before Run',
+    ('/projects/{project}/targets', 'check'): 'the web previews every action with its --check before Run',
 }
 for _key in [key for key, why in API_ONLY_REQUEST_FIELDS.items() if why is None]:
     del API_ONLY_REQUEST_FIELDS[_key]  # target, project and session are fields of the run form: not API-only
@@ -999,6 +1001,10 @@ WEB_COUNTERPARTS = {
     ('GET', '/projects/{project}/targets/{job}'): ('job', '/job/{job}'),
     ('POST', '/projects/{project}/branch'): ('action', '/project/{project}', 'project-branch'),
     ('GET', '/projects/{project}/branch/{job}'): ('job', '/job/{job}'),
+    ('POST', '/projects'): ('action', '/projects/new', 'add-project'),
+    ('POST', '/projects/{project}/targets'): ('action', '/project/{project}', 'project-target'),
+    ('DELETE', '/projects/{project}/targets/{environment}'): ('action', '/project/{project}', 'project-target'),
+    ('GET', '/jobs/{job}'): ('job', '/job/{job}'),
 }
 # A request field whose form field has another name, or is in another action's form of the page: (route, field) -> the
 # form's name, or (action, name).
@@ -1360,18 +1366,19 @@ class WebUiTest(Worker):
         self.assertEqual(self.api_call("/api/v1/nothing", token)[0], 404)
         self.assertEqual(self.api_call("/api/v2", token)[0], 404)
         self.assertEqual(self.api_call("/api/v1/projects/no-such", login=("admin", PASSWORD))[0], 404)
-        # Read-only: anything but GET is 405; a rebound Host is refused.
+        # A read route takes GET only (/projects also POST, an action): 405; a rebound Host is refused.
         for method in ("POST", "PUT", "DELETE", "PATCH"):
             with self.subTest(method=method):
-                status, headers, body = self.api_call("/api/v1/projects", token, method=method)
+                status, headers, body = self.api_call("/api/v1/overview", token, method=method)
                 self.assertEqual((status, headers.get("Allow")), (405, "GET, HEAD"))
+        self.assertEqual(self.api_call("/api/v1/projects", token, method="PUT")[1].get("Allow"), "GET, HEAD, POST")
         self.assertEqual(self.api_call("/api/v1", token, headers={"Host": "attacker.example"})[0], 400)
         # Every request is logged, the token never.
         lines = (self.state / "api-access.log").read_text().splitlines()
         self.assertTrue(any(line.endswith("GET /api/v1/overview 200") and "token=watcher client=127.0.0.1" in line for line in lines), lines)
         self.assertTrue(any(line.endswith("GET /api/v1/projects 403") for line in lines))
         self.assertTrue(any("caller=-" in line and line.endswith("GET /api/v1/projects 401") for line in lines))
-        self.assertTrue(any(line.endswith("DELETE /api/v1/projects 405") for line in lines))
+        self.assertTrue(any(line.endswith("DELETE /api/v1/overview 405") for line in lines))
         self.assertNotIn(token, self.everything_written())
 
     def test_the_api_shows_deploys_backups_and_what_needs_a_look(self):
@@ -1548,7 +1555,8 @@ class WebUiTest(Worker):
         self.assertEqual(sorted(document["paths"]), sorted({"/api/v1" + route for route in routes} | {"/api/v1" + route for _, route in writes}))
         self.assertEqual(sorted(document["paths"]["/api/v1/test-sessions/{session}"]), ["delete", "get"])
         schemas = document["components"]["schemas"]
-        self.assertEqual(list(document["paths"]["/api/v1/projects/{project}/targets"]), ["get"])
+        self.assertEqual(list(document["paths"]["/api/v1/projects/{project}/targets"]), ["get", "post"])
+        self.assertEqual(sorted(document["paths"]["/api/v1/projects"]), ["get", "post"], "a read and an action share a path")
         self.assertNotIn("test", schemas["Targets"]["properties"])
         self.assertNotIn("test", schemas["Targets"]["required"])
         self.assertNotIn("host", schemas["SessionRequest"]["properties"])
@@ -3755,9 +3763,9 @@ class WebUiTest(Worker):
                                              "ssh": None, "path": f"{self.tree.projects}/alpha_shop", "docker_context": "default"}])
         self.assertEqual(self.api_call("/api/v1/projects/nosuch/targets", viewer)[0], 404)
         target = {"environment": "test", "target": "ssh://user@vm.example/srv/tests"}
-        status, headers, _ = self.json_call("POST", "/api/v1/projects/alpha_shop/targets", manager, target)
-        self.assertEqual(status, 405)
-        self.assertEqual(headers["Allow"], "GET")
+        status, _, refused = self.json_call("POST", "/api/v1/projects/alpha_shop/targets", manager, target)
+        self.assertEqual(status, 400, "test hosts are Test settings', not a project's target")
+        self.assertIn("Environment", refused["error"])
         self.assertEqual(self.sudo_calls("add-project"), [])
         preview = self.preview("project-target", project="alpha_shop", environment="stage", target="local")[2]
         status, page = self.confirm(preview)
@@ -3801,6 +3809,90 @@ class WebUiTest(Worker):
         self.assertEqual((shown["job"]["action"], shown["job"]["exit"]), ("project-branch", 0))
         self.assertRegex(self.log.read_text(), rf"project project-branch project=alpha_shop branch=master "
                                                rf"job={answer['job']['id']} status=200\n")
+
+    def test_an_agent_registers_a_project_and_sets_its_targets_through_the_api(self):
+        add = f"-n {self.library}/bin/add-project"
+        viewer = self.admin_token("readers", projects="view")
+        manager = self.admin_token("managers", projects="manage")
+        (self.tree.projects / "alpha_shop/target.stage.env").write_text("DEPLOY_CONTEXT=default\n")
+        # The key Bitbucket and the targets let in first: only its public line.
+        self.assertEqual(self.api_call("/api/v1/server/ssh-key?fresh=1", viewer)[0], 503, "no key yet")
+        public = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey setup@worker1"
+        (self.tree.root / ".ssh").mkdir()
+        (self.tree.root / ".ssh/id_ed25519.pub").write_text(public + "\n")
+        status, _, key = self.api_call("/api/v1/server/ssh-key?fresh=1", viewer)
+        digest = base64.b64encode(hashlib.sha256(base64.b64decode(public.split()[1])).digest()).decode().rstrip("=")
+        self.assertEqual((status, key), (200, {"public_key": public, "fingerprint": f"SHA256:{digest}"}))
+        # A project: the Add a project form's rules, then bin/add-project's --check, then its job.
+        url = "git@bitbucket.org:example-team/gamma-docker.git"
+        for wrong in ({}, {"env_repo": "--help"}, {"env_repo": url, "tests_only": "yes"}, {"env_repo": url, "nosuch": 1},
+                      {"env_repo": url, "tests_only": True, "targets": {"prod": "local"}},
+                      {"env_repo": url, "targets": {"test": "local"}}, {"env_repo": url, "targets": {"prod": "x\nstage=local"}},
+                      {"env_repo": url, "monorepo": True, "code_repo": url}, {"env_repo": url, "name": "Gamma.shop"}):
+            with self.subTest(body=wrong):
+                self.assertEqual(self.json_call("POST", "/api/v1/projects", manager, wrong)[0], 400)
+        self.assertEqual(self.json_call("POST", "/api/v1/projects", viewer, {"env_repo": url})[0], 403)
+        self.assertEqual(self.sudo_calls("add-project"), [], "nothing runs for a refused request")
+        body = {"env_repo": url, "name": "gamma", "targets": {"all": "local", "stage": "ssh://deploy@stage.example/srv/gamma"}}
+        arguments = f"--target local --target stage=ssh://deploy@stage.example/srv/gamma gamma {url}"
+        status, _, checked = self.json_call("POST", "/api/v1/projects", manager, {**body, "check": True})
+        self.assertEqual((status, checked["changed"]), (200, False), checked)
+        self.assertEqual(self.sudo_calls("add-project"), [f"{add} --check {arguments}"])
+        (self.stubs / "exit").write_text("1\n")
+        (self.stubs / "message").write_text("==> Needs attention: the deploy key cannot read github.com/example/gamma yet\n")
+        status, _, refused = self.json_call("POST", "/api/v1/projects", manager, body)
+        self.assertEqual((status, refused["reason"]), (409, "refused"), refused)
+        self.assertIn("Needs attention", refused["error"])
+        (self.stubs / "exit").unlink()
+        (self.stubs / "message").unlink()
+        status, _, answer = self.json_call("POST", "/api/v1/projects", manager, body)
+        self.assertEqual((status, answer["job"]["exit"]), (200, 0), answer)
+        job = answer["job"]["id"]
+        self.assertEqual(answer["job"]["poll"], f"/api/v1/jobs/{job}")
+        self.assertEqual(self.sudo_calls("add-project")[-1], f"{add} {arguments}")
+        # Any job under one route, for whoever may see its action's page.
+        shown = self.api_call(f"/api/v1/jobs/{job}", viewer)[2]
+        self.assertEqual((shown["job"]["action"], shown["job"]["exit"], shown["project"]), ("add-project", 0, "gamma"))
+        self.assertEqual(self.api_call("/api/v1/jobs/20260101T000000Z-abcdef", viewer)[0], 404)
+        self.assertEqual(self.api_call(f"/api/v1/jobs/{job}", self.admin_token("outsiders", overview="view"))[0], 403)
+        # A deploy target of one environment: set, then removed.
+        for wrong in ({"environment": "stage"}, {"environment": "stage", "target": "local", "mode": "files"},
+                      {"environment": "stage", "target": 7}):
+            with self.subTest(body=wrong):
+                self.assertEqual(self.json_call("POST", "/api/v1/projects/alpha_shop/targets", manager, wrong)[0], 400)
+        target = {"environment": "stage", "target": "ssh://deploy@stage.example/srv/alpha"}
+        self.assertEqual(self.json_call("POST", "/api/v1/projects/nosuch/targets", manager, target)[0], 404)
+        status, _, answer = self.json_call("POST", "/api/v1/projects/alpha_shop/targets", manager, target)
+        self.assertEqual((status, answer["job"]["exit"], answer["project"]), (200, 0, "alpha_shop"), answer)
+        self.assertIn("targets", answer)
+        self.assertEqual(answer["job"]["poll"], f"/api/v1/projects/alpha_shop/targets/{answer['job']['id']}")
+        self.assertEqual(self.sudo_calls("add-project")[-1],
+                         f"{add} --target stage=ssh://deploy@stage.example/srv/alpha alpha_shop "
+                         "git@bitbucket.org:example-team/alpha_shop.git")
+        self.assertEqual(self.json_call("DELETE", "/api/v1/projects/alpha_shop/targets/prod", manager, {})[0], 400,
+                         "prod has no target of its own")
+        status, _, checked = self.json_call("DELETE", "/api/v1/projects/alpha_shop/targets/stage", manager, {"check": True})
+        self.assertEqual((status, checked["changed"]), (200, False), checked)
+        status, _, answer = self.json_call("DELETE", "/api/v1/projects/alpha_shop/targets/stage", manager, {})
+        self.assertEqual((status, answer["job"]["exit"]), (200, 0), answer)
+        self.assertEqual(self.sudo_calls("add-project")[-2:], [f"{add} --check --remove-target stage --name alpha_shop",
+                                                               f"{add} --remove-target stage --name alpha_shop"])
+        # A project token changes its own projects only, and names the one it registers.
+        group = self.agents_group(projects="manage")
+        page = self.request("POST", "/tokens/save", {"csrf": self.csrf(), "new": "1", "name": "alpha-agent",
+                                                     f"group:{group}": "1", "projects": "alpha_shop"})[2]
+        scoped = re.search(r"ops_[A-Za-z0-9_-]{43}", page)[0]
+        for path, given in (("/api/v1/projects", {"env_repo": url}), ("/api/v1/projects", body),
+                            ("/api/v1/projects/beta_docker/targets", target)):
+            with self.subTest(path=path, body=given):
+                status, _, refused = self.json_call("POST", path, scoped, given)
+                self.assertEqual((status, refused.get("reason")), (403, "project_scope"), refused)
+        self.assertEqual(self.api_call(f"/api/v1/jobs/{job}", scoped)[0], 403, "another project's job")
+        self.assertEqual(self.api_call(f"/api/v1/jobs/{answer['job']['id']}", scoped)[0], 200, "its own project's job")
+        log = self.log.read_text()
+        self.assertIn(f"project POST /projects name=gamma env_repo={url} (asked)", log)
+        self.assertRegex(log, rf"project add-project project=gamma job={job} status=200\n")
+        self.assertRegex(log, r"project project-target project=alpha_shop environment=stage remove job=\S+ status=200\n")
 
     def test_setup_server_updates_to_the_newest_master_with_one_button(self):
         self.library.mkdir(exist_ok=True)

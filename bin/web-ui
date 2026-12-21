@@ -7878,6 +7878,9 @@ API_ROUTES = (
                              'is new or changed since that answer (a deploy shows again under its id when its outcome changes); '
                              f'without it the newest {DEPLOYS_FIRST}. ?limit= (default {DEPLOYS_LIMIT}, at most {DEPLOYS_MAXIMUM}); '
                              'more says whether another call with the new cursor has more.'),
+    ('/server/ssh-key', 'projects', 'The setup account\'s public SSH key, the one Bitbucket (an access key of the environment '
+                                    'and code repositories) and a deploy target (authorized_keys) let in before POST /projects: '
+                                    '{public_key, fingerprint}. 503 when the host has none yet (bin/prepare-host).'),
 )
 
 
@@ -8242,14 +8245,14 @@ def api_openapi():
             'info': {'title': 'Server OPS API', 'version': '1',
                      'description': 'The status of the worker (deploys, backups, pipelines, pull requests, alarms; read-only), '
                                     'its test environments (sessions, Playwright runs, page snapshots) and the actions they '
-                                    'need (setup and Server OPS updates, a project\'s deploy branch). Timestamps are '
+                                    'need (setup and Server OPS updates, a project\'s registration, targets and deploy branch). Timestamps are '
                                     'ISO 8601 UTC; ages are seconds. No secret is ever returned.'},
             'servers': [{'url': '/'}],
             'security': [{'bearer': []}, {'basic': []}],
             'components': {'securitySchemes': {'bearer': {'type': 'http', 'scheme': 'bearer', 'description': 'an API token ops_…'},
                                                'basic': {'type': 'http', 'scheme': 'basic', 'description': 'a UI user'}},
                            'schemas': dict(TESTENV_SCHEMAS)},
-            'paths': {**paths, **testenv_openapi()}}
+            'paths': {path: {**paths.get(path, {}), **item} for path, item in {**paths, **testenv_openapi()}.items()}}
 
 
 def api_answer(path, query, kind, name, permissions):
@@ -8271,8 +8274,9 @@ def api_answer(path, query, kind, name, permissions):
                                     >= PERMISSION_LEVELS.index(level),
                                     'description': text} for method, route, level, text, _ in TESTENV_ROUTES],
                      'notes': 'Read-only, except the test environments (testenv: manage), the updates of setup and Server OPS (POST '
-                              '/setup/update, /server/update; update: manage) and a project\'s deploy branch '
-                              '(POST /projects/{project}/branch; projects: manage): each runs its --check first, then '
+                              '/setup/update, /server/update; update: manage) and a project\'s registration, targets and '
+                              'deploy branch (POST /projects, /projects/{project}/targets, /projects/{project}/branch; '
+                              'projects: manage): each runs its --check first, then '
                               'the same job the pages run, and is a line of ui-actions.log. Timestamps are ISO 8601 UTC, ages in seconds; "ui" fields are paths of the web UI. '
                               'state: ok, bad (problems lists why) or idle (not deployed from here). ?fresh=1 reads again now '
                               '(the status is cached for a few seconds, Bitbucket for a minute).'}
@@ -8284,7 +8288,7 @@ def api_answer(path, query, kind, name, permissions):
     fresh = query.get('fresh') == ['1']
     if route == '/deploys':
         return api_deploys(query, fresh)
-    data, error = status(fresh=fresh and route in ('/overview', '/projects', '/projects/{project}', '/backups'))
+    data, error = status(fresh=fresh and route in ('/overview', '/projects', '/projects/{project}', '/backups', '/server/ssh-key'))
     if data is None:
         return 503, {'error': f'could not get the status: {error}', 'status': 503}
     now = time.time()
@@ -8293,6 +8297,16 @@ def api_answer(path, query, kind, name, permissions):
         return 200, api_overview(data, now)
     if route == '/backups':
         return 200, api_backups(data, now)
+    if route == '/server/ssh-key':
+        key = data.get('deploy_key')
+        if not key:
+            return 503, {'error': f'the setup account has no SSH key ({ROOT}/.ssh/id_ed25519.pub): run bin/prepare-host',
+                         'status': 503}
+        try:
+            digest = base64.b64encode(hashlib.sha256(base64.b64decode(key.split()[1])).digest()).decode().rstrip('=')
+        except ValueError:  # a line of the right characters that is no base64: the key still shows
+            digest = None
+        return 200, {'public_key': key, 'fingerprint': f'SHA256:{digest}' if digest else None}
     units = data.get('units', {})
     if route == '/projects':
         return 200, {'generated_at': iso(data.get('generated', now)),
@@ -8324,6 +8338,7 @@ TESTENV_ANSWER_LIMIT = 128 * 1024 * 1024
 BACKUP_REFRESH = '/projects/{project}/backups/refresh'
 BACKUP_JOB = BACKUP_REFRESH + '/{job}'
 BACKUP_CONTENT = ('db', 'db-short', 'media', 'files')
+JOB_ROUTE = '/jobs/{job}'  # the section it needs is its job's action's (ACTION_SECTIONS), checked in api_testenv
 TESTENV_ROUTES = (
     ('POST', BACKUP_REFRESH, 'manage', 'Fetch one backup into server storage. Choose an environment and kind '
      '(db for full, db-short for registry, media or files). Media also requires test environment management. '
@@ -8517,6 +8532,28 @@ TESTENV_ROUTES = (
                                                      'still running after 45 s).', (200, 202, 400, 404, 409, 500, 503)),
     ('GET', '/projects/{project}/branch/{job}', 'view', 'A deploy branch change started through the API: {job, branch}.',
      (200, 400, 404, 503)),
+    ('POST', '/projects', 'manage', 'Register a project as the Add a project form does: {env_repo, code_repo?, name?, '
+                                    'tests_only?, monorepo?, shared_key?, targets?: {ENV: TARGET} ("all": the target every '
+                                    'environment shares), check?: true} → bin/add-project. tests_only and targets exclude each '
+                                    'other; a monorepo has no code_repo. GET /server/ssh-key is the key the repositories and '
+                                    'targets must let in first; the check refuses (409) a repository the key cannot read. A '
+                                    'project token gives name, one of its projects. Rerun with the same repositories: the '
+                                    'clones are kept. → 200 {job, project, targets} (202 {job} while it runs after 45 s; '
+                                    'poll GET /jobs/{job}).', (200, 202, 400, 403, 409, 500, 503)),
+    ('POST', '/projects/{project}/targets', 'manage', 'Set one environment\'s own deploy target (target.<env>.env) as the '
+                                                      'project page does: {environment, target, check?: true} → '
+                                                      'bin/add-project --target ENV=TARGET with the project\'s own '
+                                                      'repositories (the clones are kept). Not test: test hosts are set in '
+                                                      'Test settings. → 200 {job, targets} (202 {job} after 45 s).',
+     (200, 202, 400, 403, 404, 409, 500, 503)),
+    ('DELETE', '/projects/{project}/targets/{environment}', 'manage', 'Remove an environment\'s own target: bin/add-project '
+                                                                      '--remove-target; the environment then deploys to the '
+                                                                      'shared target.env, which must exist. Body optional: '
+                                                                      '{check?: true}. → 200 {job, targets}.',
+     (200, 202, 400, 403, 404, 409, 500, 503)),
+    ('GET', '/jobs/{job}', 'view', 'Any action\'s job, whichever route or page started it: {job, project}. Needs "view" of one '
+                                   'of the sections of its action (as its page /job/{job}); a project token sees only its '
+                                   'projects\' jobs.', (200, 400, 403, 404)),
 )
 # The section an API route of this list needs (its level as TESTENV_ROUTES says); every other one: Test environments.
 # These are the server's own actions (admin_request): bin/update, bin/update-setup and bin/add-project as jobs.
@@ -8525,10 +8562,11 @@ ROUTE_SECTIONS = {'/backup-remotes': 'projects', '/backup-remotes/{job}': 'proje
                   '/setup/update': 'update', '/setup/update/{job}': 'update', '/server/update': 'update',
                   '/server/update/{job}': 'update', '/projects/{project}/targets': 'projects',
                   '/projects/{project}/targets/{job}': 'projects', '/projects/{project}/branch': 'projects',
-                  '/projects/{project}/branch/{job}': 'projects'}
+                  '/projects/{project}/branch/{job}': 'projects', '/projects': 'projects',
+                  '/projects/{project}/targets/{environment}': 'projects', JOB_ROUTE: 'projects'}
 TESTENV_JOB = r'\d{8}T\d{6}Z-[0-9a-f]{6}'
 TESTENV_PLACES = {'{session}': TESTENV_SESSION, '{run}': TESTENV_RUN, '{name}': TESTENV_ARTIFACT, '{job}': TESTENV_JOB,
-                  '{project}': API_PROJECT}
+                  '{project}': API_PROJECT, '{environment}': ENVIRONMENT.pattern}
 TESTENV_WAIT_MAX = 600  # GET /runs/{id}?wait=: seconds at most (bin/test-session's WAIT_MAX)
 ARTIFACT_TYPES = {'.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webm': 'video/webm',
                   '.zip': 'application/zip', '.json': 'application/json', '.txt': 'text/plain; charset=utf-8',
@@ -8607,7 +8645,8 @@ def testenv_intent(method, route, places, body):
     """The audit line of a change before it is made (what is asked; never a patch or a storage state)."""
     body = body if isinstance(body, dict) else {}
     keys = ('project', 'db', 'db_kind', 'set', 'env_ref', 'shop_ref', 'shop_revert', 'target', 'environment', 'session', 'client_run_id', 'path',
-            'minutes', 'kind', 'shard', 'rerun_failed', 'rerun_not_run', 'tests_ref', 'specs_ref', 'report', 'tag', 'ref', 'branch')
+            'minutes', 'kind', 'shard', 'rerun_failed', 'rerun_not_run', 'tests_ref', 'specs_ref', 'report', 'tag', 'ref', 'branch',
+            'name', 'env_repo', 'code_repo')
     # A page path without its query string (it may carry a token); nothing else free-form is logged.
     shown = ' '.join(f'{key}={(str(body[key]).split("?")[0] if key == "path" else str(body[key]))[:100]}' for key in keys
                      if isinstance(body.get(key), (str, int)) and not isinstance(body.get(key), bool))
@@ -8934,6 +8973,38 @@ def refresh_backup(project, body, caller, client):
                          'retry_after': ADMIN_RETRY_DEFAULT}}, f'backup project={project} environment={environment} kind={kind}'
 
 
+def api_form(body, strings, flags=(), extra=()):
+    """A request body as the form of the page's action: its strings as they are, its booleans as "yes"; another field or
+    type is refused (400), as a typo should be."""
+    unknown = sorted(set(body) - set(strings) - set(flags) - set(extra) - {'check'})
+    if unknown:
+        raise Invalid(f'unknown field: {", ".join(unknown)[:200]}')
+    form = {}
+    for key in strings:
+        if key in body and not isinstance(body[key], str):
+            raise Invalid(f'{key}: a string')
+        form[key] = body.get(key, '')
+    for key in flags:
+        if key in body and not isinstance(body[key], bool):
+            raise Invalid(f'{key}: true or false')
+        form[key] = 'yes' if body.get(key) else ''
+    return form
+
+
+def api_add_project_plan(body):
+    """POST /projects as the Add a project form: targets {ENV: TARGET} become its "Every environment" field ("all") and
+    its ENV=TARGET lines."""
+    form = api_form(body, ('env_repo', 'code_repo', 'name'), ('tests_only', 'monorepo', 'shared_key'), ('targets',))
+    targets = body.get('targets', {})
+    if not isinstance(targets, dict) or not all(
+            isinstance(scope, str) and (scope == 'all' or ENVIRONMENT.fullmatch(scope)) and
+            isinstance(place, str) and TARGET_PLACE.fullmatch(place) for scope, place in targets.items()):
+        raise Invalid(f'targets: {{ENV: TARGET}}, ENV "all" or an environment (not test), TARGET {TARGET_HINT}')
+    form['target_all'] = targets.get('all', '')
+    form['targets'] = '\n'.join(f'{scope}={place}' for scope, place in targets.items() if scope != 'all')
+    return plan_add_project(form, None), form['name'] or None
+
+
 def admin_request(method, route, places, query, body, caller, client):
     """(HTTP status, JSON, audit text or None) of the server's own actions through the API (ROUTE_SECTIONS): setup to a
     tag (bin/update-setup) or a ref (bin/update --setup-ref), Server OPS itself (bin/update --server-ref), a project's
@@ -8958,6 +9029,13 @@ def admin_request(method, route, places, query, body, caller, client):
             answer['job'] = job_answer(directory, meta, result, running, REMOTE_API + '/{job}')
             code = 202 if running else 200
         return code, answer, f'backup-remote {args[0]} status={code}'
+    if route == JOB_ROUTE:  # api_testenv found it and checked who may read it
+        directory = JOBS / places['{job}']
+        try:
+            meta, result, running = job_state(directory)
+        except (OSError, ValueError, KeyError):
+            return 404, {'error': f'there is no job {places["{job}"]}', 'status': 404}, None
+        return 200, {'job': job_answer(directory, meta, result, running, route, places), 'project': meta.get('project')}, None
     if method == 'GET' and route in ADMIN_JOBS:
         directory = JOBS / places['{job}']
         try:
@@ -9014,6 +9092,9 @@ def admin_request(method, route, places, query, body, caller, client):
                 raise Invalid('ref: a branch of origin (origin/master), a tag or a commit id')
             plan = admin_update_plan('server_ref', ref, 'Server OPS ref')
             what, poll = f'server-update ref={ref}', '/server/update/{job}'
+        elif route == '/projects':
+            plan, project = api_add_project_plan(body)
+            what, poll = f'add-project project={project or "-"}', JOB_ROUTE
         else:
             data, error = status()
             if data is None:
@@ -9021,11 +9102,19 @@ def admin_request(method, route, places, query, body, caller, client):
             entry, failed = admin_project(project)
             if failed:
                 return (*failed, None)
-            branch = body.get('branch')
-            if not isinstance(branch, str):
-                raise Invalid('branch: a branch of origin, e.g. master')
-            plan = plan_project_branch({'project': project, 'branch': branch}, data)
-            what, poll = f'project-branch project={project} branch={branch}', '/projects/{project}/branch/{job}'
+            if route == '/projects/{project}/branch':
+                branch = body.get('branch')
+                if not isinstance(branch, str):
+                    raise Invalid('branch: a branch of origin, e.g. master')
+                plan = plan_project_branch({'project': project, 'branch': branch}, data)
+                what, poll = f'project-branch project={project} branch={branch}', '/projects/{project}/branch/{job}'
+            else:
+                form = {'project': project, 'operation': 'remove', 'environment': places['{environment}'],
+                        **api_form(body, ())} if method == 'DELETE' else \
+                    {'project': project, 'operation': 'set', **api_form(body, ('environment', 'target'))}
+                plan = plan_project_target(form, data)
+                what, poll = (f'project-target project={project} environment={form["environment"]}'
+                              f'{" remove" if method == "DELETE" else ""}', '/projects/{project}/targets/{job}')
     except Invalid as error:
         return 400, {'error': str(error), 'status': 400}, None
     except Unavailable as error:
@@ -9033,7 +9122,7 @@ def admin_request(method, route, places, query, body, caller, client):
     code, answer, directory = admin_job(plan, caller, client, check_only, project)
     if directory is None:
         return code, answer, f'{what}{" check" if check_only else ""} status={code}'
-    if route.startswith('/projects/'):
+    if route.startswith('/projects'):
         meta, result, running = admin_wait(directory, ADMIN_WAIT)
     else:
         meta, result, running = job_state(directory)
@@ -9051,10 +9140,10 @@ def admin_request(method, route, places, query, body, caller, client):
         answer['server_ops'] = server_ops_state()
         answer['note'] = ('bin/update restarts this UI while it runs: for about a second a request gets 502/503/504 or a '
                           'refused connection; retry. The job goes on and its state outlives the restart.')
-    elif not running:
+    elif not running and project:
         entry, failed = admin_project(project)
         if entry is not None:
-            answer.update(project=project, branch=entry.get('branch'))
+            answer.update(api_targets(entry))
     return code, answer, f'{what} job={directory.name} status={code}'
 
 
@@ -9404,6 +9493,20 @@ ADMIN_BODIES = {
         'ref': {'type': 'string', 'default': 'origin/master'}, 'check': {'type': 'boolean'}}},
     '/projects/{project}/branch': {'type': 'object', 'required': ['branch'], 'properties': {
         'branch': {'type': 'string', 'pattern': f'^{REF.pattern}$'}, 'check': {'type': 'boolean'}}},
+    '/projects': {'type': 'object', 'additionalProperties': False, 'required': ['env_repo'], 'properties': {
+        'env_repo': {'type': 'string', 'description': 'the environment repository (git@…, ssh://git@… or https://…)'},
+        'code_repo': {'type': 'string', 'description': 'the shop code repository (none for a monorepo)'},
+        'name': {'type': 'string', 'pattern': f'^{NAME.pattern}$', 'description': 'default: the environment repo\'s slug'},
+        'tests_only': {'type': 'boolean', 'description': 'test sessions only, no deploy target (--tests-only)'},
+        'monorepo': {'type': 'boolean'}, 'shared_key': {'type': 'boolean'},
+        'targets': {'type': 'object', 'additionalProperties': {'type': 'string', 'pattern': f'^{TARGET_PLACE.pattern}$'},
+                    'description': f'environment → target ({TARGET_HINT}); "all": the target every environment shares'},
+        'check': {'type': 'boolean', 'description': 'only the --check'}}},
+    '/projects/{project}/targets': {'type': 'object', 'additionalProperties': False, 'required': ['environment', 'target'],
+                                    'properties': {
+        'environment': {'type': 'string', 'pattern': f'^{ENVIRONMENT.pattern}$'},
+        'target': {'type': 'string', 'pattern': f'^{TARGET_PLACE.pattern}$', 'description': TARGET_HINT},
+        'check': {'type': 'boolean', 'description': 'only the --check'}}},
 }
 
 
@@ -9411,7 +9514,8 @@ def testenv_openapi():
     """The OpenAPI paths of TESTENV_ROUTES."""
     error = {'description': 'error', 'content': {'application/json': {'schema': {'$ref': '#/components/schemas/Error'}}}}
     places = {'{session}': ('session', TESTENV_SESSION), '{run}': ('run', TESTENV_RUN), '{name}': ('name', TESTENV_ARTIFACT),
-              '{job}': ('job', TESTENV_JOB), '{project}': ('project', API_PROJECT)}
+              '{job}': ('job', TESTENV_JOB), '{project}': ('project', API_PROJECT),
+              '{environment}': ('environment', ENVIRONMENT.pattern)}
     envelopes = {'/test-sessions': {'sessions': {'type': 'array', 'items': {'$ref': '#/components/schemas/Session'}}},
                  '/runs': {'runs': {'type': 'array', 'items': {'$ref': '#/components/schemas/Run'}}}}
     paths = {}
@@ -9471,7 +9575,8 @@ def testenv_openapi():
                    {'server_ops': {'type': ['object', 'null'], 'description': 'installed, checkout, commit, tag'},
                     'note': {'type': 'string'}} if route.startswith('/server/') else
                    {'branch': {'type': ['string', 'null'], 'description': 'the deploy branch (origin/HEAD)'}}
-                   if '/branch' in route else {'targets': {'type': 'array'}})}}}}
+                   if '/branch' in route else {'targets': {'type': 'array'}} if route.startswith('/projects') else
+                   {'project': {'type': ['string', 'null']}})}}}}
         elif route.endswith(('/log', '/diagnostics')):
             ok = {'application/json': {'schema': {'type': 'object', 'required': ['log', 'offset', 'next_offset', 'size', 'eof'],
                                                   'properties': {'log': {'type': 'string'}, 'offset': {'type': 'integer'},
@@ -9731,7 +9836,7 @@ def handler(accounts):
 
         def api_get(self, path, query):
             route, _, _ = testenv_route(self.command if self.command != 'HEAD' else 'GET', path)
-            if route is not None:
+            if route or (route == '' and api_route(path) is None):  # GET /projects is a read, POST /projects an action
                 return self.api_testenv(path, query)
             found = self.api_caller()
             if not found:
@@ -9761,6 +9866,20 @@ def handler(accounts):
                 self.api_logged(kind, name, 403)
                 return self.json_reply(403, {'error': 'Remote backups require an unscoped administrator.', 'status': 403})
             section = ROUTE_SECTIONS.get(route, 'testenv')
+            if route == JOB_ROUTE:  # as its page /job/{job}: "view" of one of its action's sections
+                try:
+                    meta = job_state(JOBS / places['{job}'])[0]
+                except (OSError, ValueError, KeyError):
+                    self.api_logged(kind, name, 404)
+                    return self.json_reply(404, {'error': f'there is no job {places["{job}"]}', 'status': 404})
+                scope = self.caller_project_scope(kind, name)
+                if (scope is not None and meta.get('project') not in scope) or \
+                        (meta.get('action') in ADMIN_ACTIONS and not self.backup_admin(kind, name)):
+                    self.api_logged(kind, name, 403)
+                    return self.json_reply(403, {'error': 'this job is outside what the token may see', 'status': 403,
+                                                 **({'reason': 'project_scope'} if scope is not None else {})})
+                section = max(ACTION_SECTIONS.get(meta.get('action'), ('actions',)),
+                              key=lambda key: PERMISSION_LEVELS.index(permissions.get(key, '')))
             if route == BACKUP_JOB:
                 scope = self.caller_project_scope(kind, name)
                 if scope is not None and places['{project}'] not in scope:
@@ -9792,6 +9911,11 @@ def handler(accounts):
                         return self.json_reply(403, {'error': f'token {name} is project-scoped ({", ".join(sorted(scope))}) '
                                                               'and cannot run host-wide updates', 'status': 403,
                                                      'reason': 'project_scope'})
+                    if route == '/projects' and not (isinstance(body, dict) and isinstance(body.get('name'), str)
+                                                     and body['name'] in scope):
+                        self.api_logged(kind, name, 403)
+                        return self.json_reply(403, {'error': f'token {name} is scoped to {", ".join(sorted(scope))}: give '
+                                                              'name, one of them', 'status': 403, 'reason': 'project_scope'})
                     target_project = self.target_project_of(route, places, body)
                     if target_project and target_project not in scope:
                         self.api_logged(kind, name, 403)
@@ -9927,7 +10051,8 @@ def handler(accounts):
             if not found:
                 return
             self.api_logged(*found, 405)
-            methods = sorted({method for method, route, _, _, _ in TESTENV_ROUTES if testenv_route(method, path)[0]}) or ['GET', 'HEAD']
+            methods = sorted({method for method, route, _, _, _ in TESTENV_ROUTES if testenv_route(method, path)[0]} |
+                             ({'GET', 'HEAD'} if api_route(path) else set())) or ['GET', 'HEAD']
             self.json_reply(405, {'error': f'{self.command[:10]} is not allowed here: {", ".join(methods)}', 'status': 405},
                             [('Allow', ', '.join(methods))])
 

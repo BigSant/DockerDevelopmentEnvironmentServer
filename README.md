@@ -1542,9 +1542,9 @@ with an error, there is no "Run"). One action runs at a time; its page refreshes
 
 | Action | What it runs (`L` = `/usr/local/lib/setup-server/bin`) |
 | --- | --- |
-| Add a project (*Projects*) | `sudo -n L/add-project [--shared-key] [--monorepo] --target … [NAME] URL [CODE_URL]` (the target is required for a new project) |
-| Change the target, add an environment (project page) | `sudo -n L/add-project [--monorepo] --target ENV=TARGET NAME URL [CODE_URL]` – the project's own URLs, as the status reads them from its clones; the clones are kept |
-| Remove an environment's own target (project page) | `sudo -n L/add-project --remove-target ENV --name NAME` |
+| Add a project (*Projects*; API: `POST /api/v1/projects`) | `sudo -n L/add-project [--shared-key] [--monorepo] --target … [NAME] URL [CODE_URL]` (the target is required for a new project) |
+| Change the target, add an environment (project page; API: `POST /api/v1/projects/NAME/targets`) | `sudo -n L/add-project [--monorepo] --target ENV=TARGET NAME URL [CODE_URL]` – the project's own URLs, as the status reads them from its clones; the clones are kept |
+| Remove an environment's own target (project page; API: `DELETE /api/v1/projects/NAME/targets/ENV`) | `sudo -n L/add-project --remove-target ENV --name NAME` |
 | Deploy branch (API: `POST /api/v1/projects/NAME/branch`) | `sudo -n L/add-project --deploy-branch BRANCH --name NAME` |
 | Remove project (on the project page) | `sudo -n L/remove-project [--with-backups] NAME` |
 | Remote backups (*Projects → Backups*) | `sudo -n L/backup-remote --manage …` ([destinations, assignments, transfers and settings](#remote-backup-copies)) |
@@ -1782,6 +1782,7 @@ curl -s -H "Authorization: Bearer $OPS_TOKEN" https://ops.local/api/v1/projects 
 | `/api/v1/projects/NAME/pull-requests` | Projects: view | the 10 most recently updated pull requests (open, merged, declined, superseded) of the environment repo and the code repo on Bitbucket, and `latest`: id, title, state, author, branches, merge commit, times, link |
 | `/api/v1/backups` | Projects: view | the *Backups* page as a list: every environment's `mode`, policy, the newest backup of each series, `problems`, `database_settings` (as above), the late or missing first |
 | `/api/v1/deploys` | Projects: view | every deploy of every project environment, oldest first, for polling: `?since=CURSOR` gives only the deploys new or changed since the answer that gave the cursor (see below) |
+| `/api/v1/server/ssh-key` | Projects: view | `{"public_key", "fingerprint"}`: the setup account's public key, which a new project's repositories (a Bitbucket access key) and deploy targets (`authorized_keys`) must let in before `POST /projects`; `503` when the host has none (`bin/prepare-host`) |
 
 **Polling deploys** (`/api/v1/deploys`). The answer is `{"deploys": [...], "cursor": "…", "more", "reset", "gap", "errors"}`;
 send `cursor` back as `?since=` next time. Without `since` it gives the newest 20 (no replay of the history) and a
@@ -1819,8 +1820,8 @@ status – never the token. Past about 10 000 lines (1.5 MB) it keeps the newest
 sudo tail -n 20 /var/lib/setup-server-ui/api-access.log
 ```
 
-The API also manages [remote backup copies](#remote-backup-copies), test environments and the four server actions
-an agent needs for a test cycle without SSH (see "The server's own actions").
+The API also manages [remote backup copies](#remote-backup-copies), test environments and the server actions an agent
+needs to register a project and run its test cycle without SSH (see "The server's own actions").
 
 ### Test environments (sessions, runs, snapshots)
 
@@ -2602,6 +2603,10 @@ schemas):
 | `GET /projects/{name}/targets` | projects: view | `{"project", "targets": [{environment, file, mode, remote, ssh, path, docker_context}], "branch"}` |
 | `POST /projects/{name}/branch` | projects: manage | `{"branch", "check"?}` → `bin/add-project --deploy-branch` after its `--check`: `200 {"job", "check", "branch"}`, `202 {"job"}` past 45 s |
 | `GET /projects/{name}/branch/{job}` | projects: view | `{"job": Job, "branch"}` |
+| `POST /projects` | projects: manage | `{"env_repo", "code_repo"?, "name"?, "tests_only"?, "monorepo"?, "shared_key"?, "targets"?: {ENV: TARGET}, "check"?}` → `bin/add-project` after its `--check`: `200 {"job", "check", "project", "targets"}` (`project` and `targets` when `name` is given), `202 {"job"}` past 45 s |
+| `POST /projects/{name}/targets` | projects: manage | `{"environment", "target", "check"?}` → `bin/add-project --target ENV=TARGET NAME URL [CODE_URL]`: `200 {"job", "check", "targets"}` |
+| `DELETE /projects/{name}/targets/{env}` | projects: manage | body optional `{"check"?}` → `bin/add-project --remove-target ENV --name NAME`: `200 {"job", "check", "targets"}` |
+| `GET /jobs/{job}` | the view of the job action's section | `{"job": Job, "project"}`: any action's job, whichever route or page started it |
 
 **Thin CLI (`bin/ops-cli`):** a zero-dependency Python 3.10 CLI reading `OPS_URL` and `OPS_TOKEN` from flags (`--url`,
 `--token`), environment variables, or `~/.config/setup-server/ops.env` (or `config.json`):
@@ -2621,6 +2626,12 @@ bin/ops-cli artifact run-0123456789ab trace.zip -o trace.zip
 bin/ops-cli reset-db ts-0123456789ab
 bin/ops-cli resume ts-0123456789ab
 bin/ops-cli destroy ts-0123456789ab --wait
+bin/ops-cli ssh-key                                 # the key repositories and deploy targets must let in
+bin/ops-cli add-project git@bitbucket.org:example-team/alpha-docker.git git@bitbucket.org:example-team/alpha.git \
+    --name alpha --tests-only --check               # then again without --check; waits for the job
+bin/ops-cli set-target alpha stage ssh://deploy@stage.example/home/deploy/alpha
+bin/ops-cli remove-target alpha stage --check
+bin/ops-cli job 20261221T101500Z-a1b2c3             # any action's job, waiting while it runs
 ```
 
 The CLI waits for a finished run to release its session slot before returning from `wait`, `run --wait` or
@@ -2733,9 +2744,25 @@ print no secret, and the answers carry only the end of their output.
   master --name NAME` (see "Steps": a fetch, then `git remote set-head origin master`, as the build directory's account).
   `400` for a branch `origin` does not have (its branches listed), `409 deploy_locked` (`capacity`, `Retry-After: 60`)
   while a deploy of the project runs. Test sessions created after it trust and default to that branch.
+- **Register a project** – `GET /server/ssh-key` first: Bitbucket (an access key of the environment and code repositories)
+  and each deploy target must let that key in. Then `POST /projects` with the *Add a project* form's fields as JSON:
+  `env_repo`, `code_repo` (none for a `monorepo`), `name` (default: the environment repo's slug), `tests_only` (test
+  sessions only; no `targets`), `shared_key`, and `targets` – environment → target (`local`, `local:/PATH`,
+  `ssh://USER@SERVER/PATH`, `files:` in front for files only; `"all"`: the shared `target.env`; never `test`, whose hosts
+  are *Test settings*). The form's rules apply (`400` for a wrong or unknown field), then `bin/add-project`'s `--check`,
+  which refuses (`409 refused`, its words in `error` and `check.output`) a repository the key cannot read – a GitHub
+  repository's first run prints the deploy key to add there. Run again with the same repositories: the clones are kept.
+  A project-scoped token must give `name`, one of its projects (else `403 project_scope`). Poll `GET /jobs/{job}`.
+- **A project environment's target** – `POST /projects/{name}/targets {"environment": "stage", "target": "ssh://…"}` →
+  `bin/add-project --target stage=… NAME URL [CODE_URL]` with the project's own repositories, as the project page;
+  `DELETE /projects/{name}/targets/stage` → `--remove-target stage` (`400` when stage has no target of its own or there is
+  no shared `target.env` to fall back to).
+- **Any job** – `GET /jobs/{job}` reads a job of any action (`{"job", "project"}`) for whoever may open its page
+  `/job/{job}` ("view" of one of its action's sections); a project token sees only its projects' jobs, the remote-backup
+  and test-settings jobs need an unscoped administrator.
 
 `{"check": true}` with any of them runs only the check: `200 {"check": {exit, command, output}, "changed": false}`. A
-project's target or branch change is waited for up to 45 s: `200` with the job (and the targets or the branch read
+project's registration, target or branch change is waited for up to 45 s: `200` with the job (and the targets or the branch read
 again) when it ended, `202` with `job.poll` when not. A Job is `{id, action, title, running, exit, started_at,
 finished_at, seconds, output, poll, ui}`, with `retry_after` (seconds; also the `Retry-After` header) while it runs.
 
