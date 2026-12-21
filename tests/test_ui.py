@@ -5065,6 +5065,16 @@ class WebUiTest(Worker):
         public = self.instructions(panel="none", ssl="letsencrypt", port="8081").split('class="steps"')[1]
         self.assertIn("LOCALHOST_PORT=80", public, "a public site without a panel takes 80/443, whatever the port field says")
         self.assertIn("Invalid value in the field &quot;Project port&quot;", self.instructions(port="70000"))
+        ported = self.instructions(panel="none", ssl="letsencrypt", host="192.0.2.10", domain="shop.example",
+                                   ssh_port="2022").split('class="steps"')[1]
+        for text in ("to any port 2022", "--target prod=ssh://deploy@192.0.2.10:2022/home/deploy/docker/prod",
+                     "ssh-keygen -lF [192.0.2.10]:2022", "target=prod%3Dssh%3A%2F%2Fdeploy%40192.0.2.10%3A2022%2F"):
+            with self.subTest(text=text):
+                self.assertIn(text, ported)
+        self.assertIn("Invalid value in the field &quot;SSH port&quot;", self.instructions(ssh_port="70000"))
+        web_ui = load_web_ui()
+        self.assertTrue(web_ui.TARGET.fullmatch("stage=files:ssh://deploy@192.0.2.10:2022/home/deploy/www"))
+        self.assertFalse(web_ui.TARGET.fullmatch("stage=ssh://deploy@192.0.2.10:/home/deploy/www"))
 
     def test_the_example_walks_through_adding_a_project(self):
         self.assertIn('href="/instructions/example"', self.instructions())
