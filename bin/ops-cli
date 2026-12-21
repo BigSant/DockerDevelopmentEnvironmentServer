@@ -821,6 +821,40 @@ def cmd_remove_project(url, token, options):
     return follow_job(url, token, answer, options.json)
 
 
+def cmd_variables(url, token, options):
+    _, answer = api_request(url, token, 'GET', f'/projects/{urllib.parse.quote(options.project)}/variables',
+                            query={'environment': options.env})
+    if options.json:
+        dump_json(answer)
+    else:
+        for item in answer.get('variables', []):
+            print(item['key'] + (' (secured)' if item.get('secured') else ''))
+    return 0
+
+
+def cmd_set_variable(url, token, options):
+    """The value comes on stdin (one line, its newline dropped), never on the command line."""
+    value = sys.stdin.readline().rstrip('\n')
+    body = {'variables': {options.name: {'value': value, 'secured': not options.plain}}, 'check': options.check,
+            **({'environment': options.env} if options.env else {})}
+    _, answer = api_request(url, token, 'POST', f'/projects/{urllib.parse.quote(options.project)}/variables', body=body)
+    dump_json(answer)
+    return 0
+
+
+def cmd_pipeline(url, token, options):
+    variables = dict(item.split('=', 1) for item in options.var)
+    body = {'pipeline': options.pipeline, 'check': options.check, **({'variables': variables} if variables else {}),
+            **{key: getattr(options, key) for key in ('branch', 'ref') if getattr(options, key)},
+            **{key: True for key in ('images', 'backup', 'full') if getattr(options, key)}}
+    _, answer = api_request(url, token, 'POST', f'/projects/{urllib.parse.quote(options.project)}/pipelines', body=body)
+    if options.json or options.check:
+        dump_json(answer)
+    else:
+        print(f'#{answer["pipeline"]["number"]} {answer["pipeline"]["url"]}')
+    return 0
+
+
 def cmd_job(url, token, options):
     _, answer = api_request(url, token, 'GET', f'/jobs/{urllib.parse.quote(options.id)}')
     return follow_job(url, token, answer, options.json)
@@ -991,7 +1025,26 @@ def build_parser():
     ch = sub.add_parser('check-hosts', help='Check the saved test hosts (administrators)')
     ch.add_argument('--project')
     ch.set_defaults(func=cmd_read('/test-hosts/check'))
-    for action in (ap, st_, rt, bi, ar, rr, bp, rp):
+    va = sub.add_parser('variables', help="Names of a project's Bitbucket variables (never values)")
+    va.add_argument('project')
+    va.add_argument('--env', help='A deployment environment (stage, prod); none: the repository variables')
+    va.set_defaults(func=cmd_variables)
+    sv = sub.add_parser('set-variable', help='Set one Bitbucket variable; its value on stdin')
+    sv.add_argument('project')
+    sv.add_argument('name')
+    sv.add_argument('--env', help='A deployment environment (stage, prod); none: a repository variable')
+    sv.add_argument('--plain', action='store_true', help='Not secured (e.g. BUILD_ROOT, DOMAIN)')
+    sv.set_defaults(func=cmd_set_variable)
+    pl = sub.add_parser('pipeline', help="Start a custom pipeline of the project's environment repository")
+    pl.add_argument('project')
+    pl.add_argument('pipeline', help='deploy-stage, deploy-production, backup-now, ...')
+    pl.add_argument('--branch')
+    pl.add_argument('--ref')
+    pl.add_argument('--var', action='append', default=[], metavar='NAME=VALUE', help='A project variable (repeatable)')
+    for option in ('--images', '--backup', '--full'):
+        pl.add_argument(option, action='store_true')
+    pl.set_defaults(func=cmd_pipeline)
+    for action in (ap, st_, rt, bi, ar, rr, bp, rp, sv, pl):
         action.add_argument('--check', action='store_true', help='Only run the check; change nothing')
     jb = sub.add_parser('job', help='Show a server action job, waiting while it runs')
     jb.add_argument('id', help='Job id')
