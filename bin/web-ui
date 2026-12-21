@@ -8354,6 +8354,7 @@ IMPORT_SETTING = os.environ.get('API_BACKUP_IMPORT_MAX_BYTES', '').strip()  # ui
 IMPORT_LIMIT = int(IMPORT_SETTING) if IMPORT_SETTING.isdigit() and int(IMPORT_SETTING) else 20 * 2 ** 30
 IMPORT_RESERVE = 2 ** 30  # free disk an upload leaves beside itself
 IMPORT_STALE = 2 * 86400  # an upload older than this (its job long ended or killed) is removed by the next one
+TEST_HOSTS_CHECK = '/test-hosts/check'  # an administrator's, as its page /testenv/settings/check
 JOB_ROUTE = '/jobs/{job}'  # the section it needs is its job's action's (ACTION_SECTIONS), checked in api_testenv
 TESTENV_ROUTES = (
     ('POST', BACKUP_REFRESH, 'manage', 'Fetch one backup into server storage. Choose an environment and kind '
@@ -8577,6 +8578,53 @@ TESTENV_ROUTES = (
                                       'answer, then the job stores it as fresh-<env>-<time>Z.sql.gz and removes the upload. '
                                       '413 too large, 415 not gzip, 507 no room. → 200 {job, backup} (202 {job} after 45 s).',
      (200, 202, 400, 403, 404, 409, 413, 415, 500, 503, 507)),
+    ('POST', '/projects/{project}/backup-policy', 'manage', 'How often each backup series of one project environment is '
+                                                            'made, as the project page\'s Backup policy: {environment, '
+                                                            'db-short: daily|weekly|off, db-full: daily|weekly|monthly|off, '
+                                                            'files: daily|weekly|off, check?: true} (all three) → '
+                                                            'bin/backup-projects --set. → 200 {job, check}.',
+     (200, 202, 400, 403, 404, 409, 500, 503)),
+    ('DELETE', '/projects/{project}', 'manage', 'Remove a project as the project page does: {confirm: "<its name>", '
+                                                'with_backups?: true (the DB backups and the deploy history go too), '
+                                                'check?: true} → bin/remove-project, which refuses while a container uses '
+                                                'the build directory. The check shows the size and the backups. → 200 {job}.',
+     (200, 202, 400, 403, 404, 409, 500, 503)),
+    ('GET', '/runners', 'view', 'The runners of this host, as the Runners page: {github: [{scope, name, url, agent_id, version, '
+                                'busy}], bitbucket: [{name, unit, runner_uuid, scope, repository_uuid, installed}]}. No OAuth '
+                                'value or token.', (200, 403, 503)),
+    ('POST', '/runners', 'manage', 'Install a runner as the Add a runner page: {provider: bitbucket (default) | github, dialog '
+                                   '(the Bitbucket Add runner dialog text, or the GitHub ./config.sh line: passed on stdin, '
+                                   'never stored, logged or returned), name?, instance? (GitHub 2–9), tarball?, sha256?, '
+                                   'check?: true} → bin/install-runner. An unscoped token only. → 202 {job}.',
+     (200, 202, 400, 403, 409, 500, 503)),
+    ('DELETE', '/runners/{runner}', 'manage', 'Remove a runner: a Bitbucket runner\'s name (default: the first one) or a '
+                                              'GitHub runner\'s scope; body optional {dialog? (GitHub\'s Remove command, '
+                                              'on stdin: it unregisters it there too), check?: true} → bin/install-runner '
+                                              '--remove. An unscoped token only. → 202 {job}.',
+     (200, 202, 400, 403, 409, 500, 503)),
+    ('GET', TEST_HOSTS_CHECK, 'manage', 'Check the saved test hosts as Test settings → Check saved hosts (bin/test-session '
+                                        'check-host): ?project= for one project\'s. An unscoped administrator\'s only.',
+     (200, 400, 403, 503)),
+    ('POST', '/projects/{project}/pipelines', 'manage', 'Start a custom pipeline of the project\'s environment repository on '
+                                                        'Bitbucket, as its page\'s Pipelines forms, with Server OPS\'s own '
+                                                        'Bitbucket token: {pipeline (deploy-stage, deploy-production, '
+                                                        'backup-now, …), branch? (default the deploy branch), ref?, images?, '
+                                                        'backup?, rollback?, cache?, full?, variables?: {NAME: value} (the '
+                                                        'ones its bitbucket-pipelines.yml declares), check?: true (only the '
+                                                        'request it would send)}. → 200 {pipeline: {number, url}}; 502 with '
+                                                        'Bitbucket\'s words. Follow it with GET /projects/{project}/pipelines.',
+     (200, 400, 403, 404, 502, 503)),
+    ('GET', '/projects/{project}/variables', 'view', 'The names of the Bitbucket variables of the environment repository: '
+                                                     '?environment=stage (its deployment environment: stage → Staging, '
+                                                     'prod → Production, else the one of that name) or none (the repository '
+                                                     'variables) → {project, environment, variables: [{key, secured}]}. '
+                                                     'Never a value.', (200, 400, 403, 404, 502, 503)),
+    ('POST', '/projects/{project}/variables', 'manage', 'Set Bitbucket variables of the environment repository: {environment? '
+                                                        '(none: repository variables, e.g. BUILD_ROOT), variables: {NAME: '
+                                                        '{value, secured? (default true)}}, check?: true (which would be '
+                                                        'created and which updated)} – each created, or updated when its '
+                                                        'name exists. The values are sent to Bitbucket only: never logged or '
+                                                        'returned. → 200 {created, updated}.', (200, 400, 403, 404, 502, 503)),
     ('GET', '/jobs/{job}', 'view', 'Any action\'s job, whichever route or page started it: {job, project}. Needs "view" of one '
                                    'of the sections of its action (as its page /job/{job}); a project token sees only its '
                                    'projects\' jobs.', (200, 400, 403, 404)),
@@ -8590,10 +8638,12 @@ ROUTE_SECTIONS = {'/backup-remotes': 'projects', '/backup-remotes/{job}': 'proje
                   '/projects/{project}/targets/{job}': 'projects', '/projects/{project}/branch': 'projects',
                   '/projects/{project}/branch/{job}': 'projects', '/projects': 'projects',
                   '/projects/{project}/targets/{environment}': 'projects', JOB_ROUTE: 'projects',
-                  BACKUP_IMPORT: 'projects'}
+                  BACKUP_IMPORT: 'projects', '/projects/{project}': 'projects',
+                  '/projects/{project}/backup-policy': 'projects', '/runners': 'runners', '/runners/{runner}': 'runners',
+                  '/projects/{project}/pipelines': 'projects', '/projects/{project}/variables': 'projects'}
 TESTENV_JOB = r'\d{8}T\d{6}Z-[0-9a-f]{6}'
 TESTENV_PLACES = {'{session}': TESTENV_SESSION, '{run}': TESTENV_RUN, '{name}': TESTENV_ARTIFACT, '{job}': TESTENV_JOB,
-                  '{project}': API_PROJECT, '{environment}': ENVIRONMENT.pattern}
+                  '{project}': API_PROJECT, '{environment}': ENVIRONMENT.pattern, '{runner}': SCOPE.pattern}
 TESTENV_WAIT_MAX = 600  # GET /runs/{id}?wait=: seconds at most (bin/test-session's WAIT_MAX)
 ARTIFACT_TYPES = {'.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webm': 'video/webm',
                   '.zip': 'application/zip', '.json': 'application/json', '.txt': 'text/plain; charset=utf-8',
@@ -8673,7 +8723,7 @@ def testenv_intent(method, route, places, body):
     body = body if isinstance(body, dict) else {}
     keys = ('project', 'db', 'db_kind', 'set', 'env_ref', 'shop_ref', 'shop_revert', 'target', 'environment', 'session', 'client_run_id', 'path',
             'minutes', 'kind', 'shard', 'rerun_failed', 'rerun_not_run', 'tests_ref', 'specs_ref', 'report', 'tag', 'ref', 'branch',
-            'name', 'env_repo', 'code_repo', 'time', 'size_bytes')
+            'name', 'env_repo', 'code_repo', 'time', 'size_bytes', 'provider', 'db-short', 'db-full', 'files', 'pipeline')
     # A page path without its query string (it may carry a token); nothing else free-form is logged.
     shown = ' '.join(f'{key}={(str(body[key]).split("?")[0] if key == "path" else str(body[key]))[:100]}' for key in keys
                      if isinstance(body.get(key), (str, int)) and not isinstance(body.get(key), bool))
@@ -8687,6 +8737,9 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
     """(HTTP status, JSON, audit text or None) of one test-environment request (its permission already checked). A
     caller with "view" only sees of a run that used storage states its status and numbers (--manage is not passed)."""
     session, run = places.get('{session}'), places.get('{run}')
+    if route == TEST_HOSTS_CHECK:
+        project = query.get('project', [''])[0]
+        return (*test_session_helper(['check-host', *([('--project', project)] if project else [])]), None)
     if method == 'GET':
         level = ['--manage'] if manage else []
         if route == '/test-sessions':
@@ -9032,6 +9085,111 @@ def api_add_project_plan(body):
     return plan_add_project(form, None), form['name'] or None
 
 
+# A project environment's Bitbucket deployment environment: setup's names first (Staging, Production), then its own.
+BITBUCKET_ENVIRONMENTS = {'prod': ('production', 'prod'), 'stage': ('staging', 'stage')}
+BITBUCKET_KEY = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,99}')
+
+
+def bitbucket_target(project):
+    """((workspace, slug), token variable, token) of a project's environment repository on Bitbucket, or (None,
+    (HTTP status, JSON))."""
+    entry, failed = admin_project(project)
+    if failed:
+        return None, failed
+    repository = bitbucket_repository(entry.get('repository') or '')
+    if repository is None:
+        return None, (400, {'error': f'{project}\'s environment repository is not on Bitbucket', 'status': 400})
+    variable, token = token_for(project)
+    if not token:
+        return None, (503, {'error': f'no Bitbucket token ({TOKEN_VARIABLE} in ui.env)', 'status': 503})
+    return (repository, variable, token), None
+
+
+def bitbucket_variables(repository, token, environment):
+    """(path of the variables, [{uuid, key, secured}], error): the repository's or one deployment environment's."""
+    base = f'/repositories/{quote(repository[0])}/{quote(repository[1])}'
+    path = base + '/pipelines_config/variables'
+    if environment:
+        code, data, error = bitbucket('GET', base + '/environments?pagelen=100', token)
+        if error or not isinstance(data, dict):
+            return None, None, error or f'HTTP {code}'
+        names = BITBUCKET_ENVIRONMENTS.get(environment, (environment,))
+        found = next((item for item in data.get('values', []) if isinstance(item, dict) and isinstance(item.get('uuid'), str)
+                      and (str(item.get('name', '')).lower() in names or item.get('slug') in names)), None)
+        if found is None:
+            return None, None, f'the repository has no deployment environment {" or ".join(names)}'
+        path = f'{base}/deployments_config/environments/{quote(found["uuid"])}/variables'
+    # shortcut: one page of 100 variables, read the next pages when a repository has more.
+    code, data, error = bitbucket('GET', path + '?pagelen=100', token)
+    if error or not isinstance(data, dict):
+        return None, None, error or f'HTTP {code}'
+    return path, [{'uuid': item.get('uuid'), 'key': item.get('key'), 'secured': bool(item.get('secured'))}
+                  for item in data.get('values', []) if isinstance(item, dict) and isinstance(item.get('key'), str)], None
+
+
+def bitbucket_action(method, route, project, query, body, check_only):
+    """(HTTP status, JSON, audit text or None) of the Bitbucket routes: a pipeline started as the page's form starts it,
+    the variables' names read, variables set. Sent at once with the UI's Bitbucket token (no job: one request each)."""
+    target, failed = bitbucket_target(project)
+    if failed:
+        return (*failed, None)
+    repository, variable, token = target
+    if route == '/projects/{project}/pipelines':
+        form = {'project': project, **api_form(body, ('pipeline', 'branch', 'ref'),
+                                               ('images', 'backup', 'rollback', 'cache', 'full'), ('variables',))}
+        given = body.get('variables', {})
+        if not isinstance(given, dict) or not all(isinstance(key, str) and isinstance(text, str) and '\n' not in key + text
+                                                  for key, text in given.items()):
+            raise Invalid('variables: {NAME: value}, one line each')
+        form['variables'] = '\n'.join(f'{key}={text}' for key, text in given.items())
+        data, error = status()
+        plan = plan_pipeline(form, data)
+        request = {'method': 'POST', 'path': plan.path, 'body': plan.body}
+        what = f'pipeline {plan.pipeline} branch={plan.branch} ' + ' '.join(f'{key}={text}' for key, text in plan.variables)
+        if check_only:
+            return 200, {'check': {'request': request}, 'changed': False}, f'{what} check'
+        code, data, error = bitbucket('POST', plan.path, token, plan.body)
+        CACHE.forget(('pipelines', project))
+        if error:
+            return 502, {'error': f'Bitbucket refused it: {error}', 'status': 502, 'request': request}, f'{what} -> {error}'
+        number = data.get('build_number') if isinstance(data, dict) else None
+        url = f'{BITBUCKET_WEB}/{quote(repository[0])}/{quote(repository[1])}/pipelines/results/{int(number or 0)}'
+        return 200, {'pipeline': {'number': number, 'url': url}, 'request': request}, f'{what} (token {variable}) -> #{number}'
+    environment = (query.get('environment', [''])[0] if method == 'GET' else body.get('environment', '')) or ''
+    if not isinstance(environment, str) or (environment and not ENVIRONMENT.fullmatch(environment)):
+        raise Invalid('environment: stage, prod or another environment name (none: the repository variables)')
+    path, known, error = bitbucket_variables(repository, token, environment)
+    if error:
+        return 502, {'error': f'Bitbucket: {error}', 'status': 502}, None
+    if method == 'GET':
+        return 200, {'project': project, 'environment': environment or None,
+                     'variables': sorted(({'key': item['key'], 'secured': item['secured']} for item in known),
+                                         key=lambda item: item['key'])}, None
+    api_form(body, (), extra=('environment', 'variables'))
+    given = body.get('variables')
+    if not isinstance(given, dict) or not 0 < len(given) <= 100 or not all(
+            BITBUCKET_KEY.fullmatch(key) and isinstance(item, dict) and isinstance(item.get('value'), str)
+            and len(item['value']) <= 65536 and isinstance(item.get('secured', True), bool) and set(item) <= {'value', 'secured'}
+            for key, item in given.items()):
+        raise Invalid('variables: {NAME: {value, secured?}}, 1–100, NAME letters, digits and _')
+    existing = {item['key']: item for item in known}
+    created, updated = sorted(set(given) - set(existing)), sorted(set(given) & set(existing))
+    what = f'variables environment={environment or "-"} created={",".join(created) or "-"} updated={",".join(updated) or "-"}'
+    if check_only:
+        return 200, {'check': {'create': created, 'update': updated}, 'changed': False}, f'{what} check'
+    done = {'created': [], 'updated': []}
+    for key, item in sorted(given.items()):
+        payload = {'key': key, 'value': item['value'], 'secured': item.get('secured', True)}
+        if key in existing:
+            code, _, error = bitbucket('PUT', f'{path}/{quote(existing[key]["uuid"] or "")}', token, payload)
+        else:
+            code, _, error = bitbucket('POST', path, token, payload)
+        if error:
+            return 502, {'error': f'Bitbucket refused {key}: {error}', 'status': 502, **done}, f'{what} -> {key}: {error}'
+        done['updated' if key in existing else 'created'].append(key)
+    return 200, done, what
+
+
 def admin_request(method, route, places, query, body, caller, client):
     """(HTTP status, JSON, audit text or None) of the server's own actions through the API (ROUTE_SECTIONS): setup to a
     tag (bin/update-setup) or a ref (bin/update --setup-ref), Server OPS itself (bin/update --server-ref), a project's
@@ -9088,6 +9246,14 @@ def admin_request(method, route, places, query, body, caller, client):
             answer.update(api_targets(entry) if route.startswith('/projects/{project}/targets') else
                           {'project': project, 'branch': entry.get('branch')})
         return 200, answer, None
+    if method == 'GET' and route == '/runners':
+        data, error = status(fresh=query.get('fresh') == ['1'])
+        if data is None:
+            return 503, {'error': f'could not get the status: {error}', 'status': 503}, None
+        return 200, {'github': [{'scope': scope, **details} for scope, details in
+                                sorted((data.get('github_runner_details') or {}).items())],
+                     'bitbucket': [{'name': runner, **details} for runner, details in
+                                   sorted((data.get('bitbucket_runner_details') or {}).items())]}, None
     if method == 'GET' and route == '/projects/{project}/targets':
         entry, failed = admin_project(project, fresh=query.get('fresh') == ['1'])
         return (*(failed or (200, api_targets(entry))), None)
@@ -9095,6 +9261,11 @@ def admin_request(method, route, places, query, body, caller, client):
     check_only = body.get('check', False)
     if not isinstance(check_only, bool):
         return 400, {'error': 'check: true or false', 'status': 400}, None
+    if route in ('/projects/{project}/pipelines', '/projects/{project}/variables'):
+        try:
+            return bitbucket_action(method, route, project, query, body, check_only)
+        except Invalid as error:
+            return 400, {'error': str(error), 'status': 400}, None
     try:
         if route == '/setup/update':
             tag, ref = body.get('tag'), body.get('ref')
@@ -9128,6 +9299,20 @@ def admin_request(method, route, places, query, body, caller, client):
                         timeout=3 * 3600)
             plan.cleanup, plan.back = [body['file']], (f'/project/{quote(project)}', 'projects')
             what, poll = f'backup-import project={project} environment={body["environment"]}', JOB_ROUTE
+        elif route == '/runners':  # the dialog goes on stdin only (Plan.stdin), as from the page
+            form = api_form(body, ('provider', 'name', 'instance', 'tarball', 'sha256', 'dialog'))
+            form.update(provider=form['provider'] or 'bitbucket', runner_name=form.pop('name'))
+            plan = plan_install_runner(form, None)
+            what, poll = f'install-runner provider={form["provider"]} name={form["runner_name"] or "-"}', JOB_ROUTE
+        elif route == '/runners/{runner}':
+            data, error = status()
+            if data is None:
+                return 503, {'error': f'could not get the status: {error}', 'status': 503}, None
+            runner = places['{runner}']
+            provider = 'github' if runner in data.get('github_runners', []) else 'bitbucket'
+            plan = plan_remove_runner({'provider': provider, 'scope': runner, 'runner_name': runner,
+                                       **api_form(body, ('dialog',))}, data)
+            what, poll = f'remove-runner provider={provider} runner={runner}', JOB_ROUTE
         elif route == '/projects':
             plan, project = api_add_project_plan(body)
             what, poll = f'add-project project={project or "-"}', JOB_ROUTE
@@ -9138,7 +9323,16 @@ def admin_request(method, route, places, query, body, caller, client):
             entry, failed = admin_project(project)
             if failed:
                 return (*failed, None)
-            if route == '/projects/{project}/branch':
+            if route == '/projects/{project}/backup-policy':
+                plan = plan_backup_policy({'project': project, **api_form(body, ('environment', *BACKUP_POLICY))}, data)
+                what, poll = f'backup-policy project={project} environment={body.get("environment")}', JOB_ROUTE
+            elif route == '/projects/{project}':
+                form = api_form(body, ('confirm',), ('with_backups',))
+                if form['confirm'] != project:
+                    raise Invalid(f'confirm: the project\'s name ({project}), to say which one goes')
+                plan = plan_remove_project({'name': project, 'with_backups': form['with_backups']}, data)
+                what, poll = f'remove-project project={project}{" with-backups" if form["with_backups"] else ""}', JOB_ROUTE
+            elif route == '/projects/{project}/branch':
                 branch = body.get('branch')
                 if not isinstance(branch, str):
                     raise Invalid('branch: a branch of origin, e.g. master')
@@ -9540,6 +9734,32 @@ ADMIN_BODIES = {
         'targets': {'type': 'object', 'additionalProperties': {'type': 'string', 'pattern': f'^{TARGET_PLACE.pattern}$'},
                     'description': f'environment → target ({TARGET_HINT}); "all": the target every environment shares'},
         'check': {'type': 'boolean', 'description': 'only the --check'}}},
+    '/projects/{project}/backup-policy': {'type': 'object', 'additionalProperties': False,
+                                          'required': ['environment', *BACKUP_POLICY], 'properties': {
+        'environment': {'type': 'string', 'pattern': f'^{ENVIRONMENT.pattern}$'},
+        **{series: {'type': 'string', 'enum': list(choices)} for series, choices in BACKUP_POLICY.items()},
+        'check': {'type': 'boolean', 'description': 'only the --check'}}},
+    '/projects/{project}/pipelines': {'type': 'object', 'additionalProperties': False, 'required': ['pipeline'], 'properties': {
+        'pipeline': {'type': 'string', 'description': 'a custom pipeline: ' + ', '.join(PIPELINES) + ', deploy-<env>, rollback-<env>'},
+        'branch': {'type': 'string', 'pattern': f'^{REF.pattern}$'}, 'ref': {'type': 'string', 'pattern': f'^{REF.pattern}$'},
+        **{key: {'type': 'boolean'} for key in ('images', 'backup', 'rollback', 'cache', 'full')},
+        'variables': {'type': 'object', 'additionalProperties': {'type': 'string'},
+                      'description': 'project variables its bitbucket-pipelines.yml declares'},
+        'check': {'type': 'boolean', 'description': 'only the request it would send'}}},
+    '/projects/{project}/variables': {'type': 'object', 'additionalProperties': False, 'required': ['variables'], 'properties': {
+        'environment': {'type': 'string', 'pattern': f'^{ENVIRONMENT.pattern}$',
+                        'description': 'its deployment environment; none: the repository variables'},
+        'variables': {'type': 'object', 'additionalProperties': {
+            'type': 'object', 'additionalProperties': False, 'required': ['value'],
+            'properties': {'value': {'type': 'string', 'maxLength': 65536}, 'secured': {'type': 'boolean', 'default': True}}}},
+        'check': {'type': 'boolean', 'description': 'only which would be created and which updated'}}},
+    '/runners': {'type': 'object', 'additionalProperties': False, 'required': ['dialog'], 'properties': {
+        'provider': {'type': 'string', 'enum': ['bitbucket', 'github'], 'default': 'bitbucket'},
+        'dialog': {'type': 'string', 'maxLength': 65536, 'description': 'the Bitbucket dialog text or the GitHub ./config.sh '
+                                                                       'line: on stdin only, never stored or returned'},
+        'name': {'type': 'string'}, 'instance': {'type': 'string', 'pattern': '^[2-9]$'},
+        'tarball': {'type': 'string'}, 'sha256': {'type': 'string', 'pattern': '^[0-9a-f]{64}$'},
+        'check': {'type': 'boolean', 'description': 'only the --check'}}},
     '/projects/{project}/targets': {'type': 'object', 'additionalProperties': False, 'required': ['environment', 'target'],
                                     'properties': {
         'environment': {'type': 'string', 'pattern': f'^{ENVIRONMENT.pattern}$'},
@@ -9553,7 +9773,7 @@ def testenv_openapi():
     error = {'description': 'error', 'content': {'application/json': {'schema': {'$ref': '#/components/schemas/Error'}}}}
     places = {'{session}': ('session', TESTENV_SESSION), '{run}': ('run', TESTENV_RUN), '{name}': ('name', TESTENV_ARTIFACT),
               '{job}': ('job', TESTENV_JOB), '{project}': ('project', API_PROJECT),
-              '{environment}': ('environment', ENVIRONMENT.pattern)}
+              '{environment}': ('environment', ENVIRONMENT.pattern), '{runner}': ('runner', SCOPE.pattern)}
     envelopes = {'/test-sessions': {'sessions': {'type': 'array', 'items': {'$ref': '#/components/schemas/Session'}}},
                  '/runs': {'runs': {'type': 'array', 'items': {'$ref': '#/components/schemas/Run'}}}}
     paths = {}
@@ -9569,6 +9789,12 @@ def testenv_openapi():
             parameters.append({'name': 'wait', 'in': 'query', 'required': False,
                                'description': 'a long poll: answer when the run is final or after this many seconds',
                                'schema': {'type': 'integer', 'minimum': 0, 'maximum': TESTENV_WAIT_MAX}})
+        if route == '/projects/{project}/variables' and method == 'GET':
+            parameters.append({'name': 'environment', 'in': 'query', 'required': False,
+                               'schema': {'type': 'string', 'pattern': f'^{ENVIRONMENT.pattern}$'}})
+        if route == TEST_HOSTS_CHECK:
+            parameters.append({'name': 'project', 'in': 'query', 'required': False,
+                               'schema': {'type': 'string', 'pattern': f'^{API_PROJECT}$'}})
         if route == BACKUP_IMPORT:
             parameters += [{'name': 'environment', 'in': 'query', 'required': True,
                             'schema': {'type': 'string', 'pattern': f'^{ENVIRONMENT.pattern}$'}},
@@ -9602,6 +9828,10 @@ def testenv_openapi():
                                                                                          'cases {id: {title, kind, outcome, '
                                                                                          'annotations, file, line, error, '
                                                                                          'project, started}}'}}}}}
+        elif route == '/runners' and method == 'GET':
+            ok = {'application/json': {'schema': {'type': 'object', 'required': ['github', 'bitbucket'], 'properties': {
+                'github': {'type': 'array', 'items': {'type': 'object'}},
+                'bitbucket': {'type': 'array', 'items': {'type': 'object'}}}}}}
         elif route == '/projects/{project}/targets' and method == 'GET':
             ok = {'application/json': {'schema': {'$ref': '#/components/schemas/Targets'}}}
         elif route in (BACKUP_REFRESH, BACKUP_JOB):
@@ -9909,9 +10139,10 @@ def handler(accounts):
                 return
             kind, name = found
             permissions = self.caller_permissions(kind, name)
-            if route.startswith(REMOTE_API) and not self.backup_admin(kind, name):
+            if (route.startswith(REMOTE_API) or route == TEST_HOSTS_CHECK) and not self.backup_admin(kind, name):
                 self.api_logged(kind, name, 403)
-                return self.json_reply(403, {'error': 'Remote backups require an unscoped administrator.', 'status': 403})
+                return self.json_reply(403, {'error': f'{"Remote backups" if route.startswith(REMOTE_API) else "The test hosts"} '
+                                                      'require an unscoped administrator.', 'status': 403})
             section = ROUTE_SECTIONS.get(route, 'testenv')
             if route == JOB_ROUTE:  # as its page /job/{job}: "view" of one of its action's sections
                 try:
@@ -9957,10 +10188,10 @@ def handler(accounts):
                     return self.json_reply(400, {'error': 'the body is not JSON (or nested too deeply)', 'status': 400})
                 scope = self.caller_project_scope(kind, name)
                 if scope is not None:
-                    if route in ('/setup/update', '/server/update'):
+                    if route in ('/setup/update', '/server/update') or route.startswith('/runners'):
                         self.api_logged(kind, name, 403)
                         return self.json_reply(403, {'error': f'token {name} is project-scoped ({", ".join(sorted(scope))}) '
-                                                              'and cannot run host-wide updates', 'status': 403,
+                                                              'and cannot run host-wide actions', 'status': 403,
                                                      'reason': 'project_scope'})
                     if route == '/projects' and not (isinstance(body, dict) and isinstance(body.get('name'), str)
                                                      and body['name'] in scope):
@@ -9982,7 +10213,8 @@ def handler(accounts):
                         '--format=zip', *(['--manage'] if manage else [])]
                 return self.api_stream(kind, name, argv, f'{places["{session}"]}-report.zip')
             caller = f'{"token" if kind in ("token", "env_token") else kind}:{name}'
-            audit_kind = ('setup' if route.startswith('/setup/') else 'server' if route.startswith('/server/') else 'project') \
+            audit_kind = ('setup' if route.startswith('/setup/') else 'server' if route.startswith('/server/') else
+                          'runners' if route.startswith('/runners') else 'project') \
                 if route in ROUTE_SECTIONS else 'testenv'
             if method != 'GET':
                 try:
