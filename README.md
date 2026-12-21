@@ -2623,6 +2623,9 @@ schemas):
 | `POST /runners` | runners: manage, unscoped | `{"provider"?, "dialog", "name"?, "instance"?, "tarball"?, "sha256"?, "check"?}` → `bin/install-runner`, the dialog on stdin only |
 | `DELETE /runners/{runner}` | runners: manage, unscoped | `{"dialog"?, "check"?}` → `bin/install-runner --remove` (a Bitbucket runner's name or a GitHub runner's scope) |
 | `GET /test-hosts/check[?project=]` | an unscoped administrator | `bin/test-session check-host`: the saved test hosts, as *Test settings → Check saved hosts* |
+| `POST /projects/{name}/pipelines` | projects: manage | `{"pipeline", "branch"?, "ref"?, "images"?, "backup"?, "rollback"?, "cache"?, "full"?, "variables"?: {NAME: value}, "check"?}` → the project page's pipeline request to Bitbucket with Server OPS's token: `200 {"pipeline": {number, url}, "request"}`, `502` with Bitbucket's words |
+| `GET /projects/{name}/variables[?environment=ENV]` | projects: view | `{"project", "environment", "variables": [{key, secured}]}`: the names of the deployment environment's (stage → Staging, prod → Production) or the repository's variables, never a value |
+| `POST /projects/{name}/variables` | projects: manage | `{"environment"?, "variables": {NAME: {"value", "secured"?}}, "check"?}` → each created or updated on Bitbucket: `200 {"created", "updated"}` |
 | `GET /jobs/{job}` | the view of the job action's section | `{"job": Job, "project"}`: any action's job, whichever route or page started it |
 
 **Thin CLI (`bin/ops-cli`):** a zero-dependency Python 3.10 CLI reading `OPS_URL` and `OPS_TOKEN` from flags (`--url`,
@@ -2656,6 +2659,10 @@ bin/ops-cli runners
 bin/ops-cli add-runner < dialog.txt                 # the Bitbucket Add runner dialog (or --provider github)
 bin/ops-cli remove-runner second --check
 bin/ops-cli check-hosts [--project alpha]
+bin/ops-cli variables alpha --env stage             # names and secured, never values
+printf '%s\n' "$DB_PASSWORD" | bin/ops-cli set-variable alpha DATABASE_PASSWORD --env stage
+bin/ops-cli set-variable alpha BUILD_ROOT --plain <<< /srv/setup-server/projects/alpha
+bin/ops-cli pipeline alpha deploy-stage --ref v1.2.0 --images
 ```
 
 The CLI waits for a finished run to release its session slot before returning from `wait`, `run --wait` or
@@ -2802,6 +2809,16 @@ print no secret, and the answers carry only the end of their output.
   line as `dialog`, which goes on stdin and is never stored, logged or returned; `DELETE /runners/{runner}`). Runners are
   the host's: a project-scoped token gets `403 project_scope`. `GET /test-hosts/check` checks the saved test hosts and,
   as its page, needs an unscoped administrator.
+- **Bitbucket, without a token of the agent's own** – Server OPS's Bitbucket token (`BITBUCKET_ACCESS_TOKEN…` in ui.env,
+  the one the pipelines are read with; starting a pipeline and editing variables need the token's Pipelines permissions
+  for that – Bitbucket's refusal comes back as `502` with its words) also starts a project's pipelines and fills its variables. `POST /projects/{name}/pipelines` is
+  the project page's pipeline form as JSON (the same checks against its `bitbucket-pipelines.yml`), sent at once – no job;
+  `check: true` shows the request instead. `GET /projects/{name}/variables?environment=stage` lists the names of the
+  `Staging` deployment variables (`prod`: `Production`; another environment: the deployment environment of that name;
+  none: the repository variables such as `BUILD_ROOT`), with `secured`, never a value; `POST` with
+  `{"environment": "stage", "variables": {"DATABASE_PASSWORD": {"value": "…"}}}` creates each one or updates the one of
+  that name (`secured` unless `"secured": false`). The values go to Bitbucket only: not into a log, a job or an answer.
+  Compare the names with setup's `make deploy-variables ENV=stage names=1` in the environment repo.
 - **Any job** – `GET /jobs/{job}` reads a job of any action (`{"job", "project"}`) for whoever may open its page
   `/job/{job}` ("view" of one of its action's sections); a project token sees only its projects' jobs, the remote-backup
   and test-settings jobs need an unscoped administrator.

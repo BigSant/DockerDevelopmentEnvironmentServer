@@ -102,6 +102,10 @@ class OpsCliTest(unittest.TestCase):
                     return self.send_json(202, {"job": {**job, "running": True, "retry_after": 1, "output": ""}})
                 if parsed.path == "/api/v1/projects/alpha/backups/import":
                     return self.send_json(200, {"job": job, "backup": {"environment": "stage", "size_bytes": len(body)}})
+                if parsed.path == "/api/v1/projects/alpha/variables":
+                    return self.send_json(200, {"variables": [{"key": "DOMAIN", "secured": False}], "created": []})
+                if parsed.path == "/api/v1/projects/alpha/pipelines":
+                    return self.send_json(200, {"pipeline": {"number": 42, "url": "https://bitbucket.example/42"}})
                 if parsed.path in ("/api/v1/runners", "/api/v1/runners/second", "/api/v1/projects/alpha",
                                    "/api/v1/projects/alpha/backup-policy", "/api/v1/test-hosts/check"):
                     return self.send_json(200, {"job": job, "github": [], "bitbucket": [], "hosts": []})
@@ -175,6 +179,16 @@ class OpsCliTest(unittest.TestCase):
         self.assertEqual(self.run_cli("check-hosts", "--project", "alpha")[0], 0)
         self.assertEqual(self.requests[-1][:3], ("GET", "/api/v1/test-hosts/check", {"project": ["alpha"]}))
         self.assertEqual(self.run_cli("runners")[0], 0)
+        with patch("sys.stdin", io.StringIO("s3cret\n")):
+            self.assertEqual(self.run_cli("set-variable", "alpha", "DATABASE_PASSWORD", "--env", "stage")[0], 0)
+        self.assertEqual(self.requests[-1][3], {"variables": {"DATABASE_PASSWORD": {"value": "s3cret", "secured": True}},
+                                                "check": False, "environment": "stage"})
+        code, out, _ = self.run_cli("variables", "alpha")
+        self.assertEqual((code, out), (0, "DOMAIN\n"))
+        code, out, _ = self.run_cli("pipeline", "alpha", "deploy-stage", "--ref", "v1.2", "--images", "--var", "CACHE=yes")
+        self.assertEqual((code, out), (0, "#42 https://bitbucket.example/42\n"))
+        self.assertEqual(self.requests[-1][3], {"pipeline": "deploy-stage", "check": False, "variables": {"CACHE": "yes"},
+                                                "ref": "v1.2", "images": True})
 
     def test_repeated_file_selectors_keep_the_earlier_locations(self):
         code, _, err = self.run_cli("run", "ts-aaaaaaaaaaaa", "--files", "specs/x.spec.ts:1",

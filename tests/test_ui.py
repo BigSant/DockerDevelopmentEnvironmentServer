@@ -918,6 +918,12 @@ class FakeBitbucket(ThreadingHTTPServer):
                         {"id": 11, "title": "Old idea", "state": "DECLINED", "author": {"display_name": "Tomas"},
                          "source": {"branch": {"name": "feature/old"}}, "destination": {"branch": {"name": "main"}},
                          "created_on": "2026-09-01T08:00:00.000000+00:00", "updated_on": "2026-09-02T08:00:00.000000+00:00"}]})
+                if "/environments?" in handler.path:
+                    return handler.answer(200, {"values": [{"uuid": "{env-stage}", "name": "Staging", "slug": "staging"}]})
+                if "/variables?" in handler.path:
+                    return handler.answer(200, {"values": [{"uuid": "{var-domain}", "key": "DOMAIN", "secured": False,
+                                                            "value": "stage.example"},
+                                                           {"uuid": "{var-password}", "key": "DATABASE_PASSWORD", "secured": True}]})
                 handler.answer(200, {"values": [{"build_number": 41, "state": {"name": "COMPLETED", "result": {"name": "SUCCESSFUL"}},
                                                  "target": {"ref_name": "main", "selector": {"type": "custom", "pattern": "deploy-production"}},
                                                  "created_on": "2026-10-11T09:00:00.000000+00:00",
@@ -929,6 +935,11 @@ class FakeBitbucket(ThreadingHTTPServer):
                 if "/moved_repo/" in handler.path:
                     return handler.answer(302, headers=[("Location", f"http://127.0.0.1:{self.server_port}/elsewhere")])
                 handler.answer(201, {"build_number": 42, "uuid": "{run}"})
+
+            def do_PUT(handler):
+                body = json.loads(handler.rfile.read(int(handler.headers["Content-Length"])))
+                self.requests.append(("PUT", handler.path, dict(handler.headers), body))
+                handler.answer(200, {"uuid": "{var}"})
 
             def log_message(handler, *arguments):
                 pass
@@ -946,6 +957,8 @@ API_ONLY_ROUTES = {
                                                       'separate backup and media forms with different retention policies.',
     ('POST', '/projects/{project}/backups/import'): 'an upload of a dump of many GB is an agent\'s; on the host it is '
                                                      'sudo bin/backup-import FILE',
+    ('GET', '/projects/{project}/variables'): 'Bitbucket\'s own Deployments and Repository variables pages show them',
+    ('POST', '/projects/{project}/variables'): 'Bitbucket\'s own Deployments and Repository variables pages set them',
     ('POST', '/runs/cancel'): 'cancels by an agent\'s client_run_id, also before its run exists (a tombstone); a person '
                               'cancels the run itself: Cancel on its page (POST /runs/{run}/cancel)',
 }
@@ -966,6 +979,7 @@ API_ONLY_REQUEST_FIELDS = {
     ('/projects/{project}/targets', 'check'): 'the web previews every action with its --check before Run',
     ('/projects/{project}/backup-policy', 'check'): 'the web previews every action with its --check before Run',
     ('/runners', 'check'): 'the web previews every action with its --check before Run',
+    ('/projects/{project}/pipelines', 'check'): 'the web previews the request before Run',
 }
 for _key in [key for key, why in API_ONLY_REQUEST_FIELDS.items() if why is None]:
     del API_ONLY_REQUEST_FIELDS[_key]  # target, project and session are fields of the run form: not API-only
@@ -1016,6 +1030,7 @@ WEB_COUNTERPARTS = {
     ('POST', '/runners'): ('action', '/runners/new', 'install-runner'),
     ('DELETE', '/runners/{runner}'): ('action', '/runners/github/bigsant', 'remove-runner'),
     ('GET', '/test-hosts/check'): ('link', '/testenv/settings', '/testenv/settings/check'),
+    ('POST', '/projects/{project}/pipelines'): ('action', '/project/{project}', 'pipeline'),
 }
 # A request field whose form field has another name, or is in another action's form of the page: (route, field) -> the
 # form's name, or (action, name).
@@ -3998,6 +4013,47 @@ class WebUiTest(Worker):
         log = self.log.read_text()
         self.assertIn("project DELETE /projects/{project} project=alpha_shop (asked)", log)
         self.assertRegex(log, r"runners install-runner provider=bitbucket name=second job=\S+ status=20[02]\n")
+
+    def test_an_agent_sets_bitbucket_variables_and_starts_a_pipeline_through_the_api(self):
+        viewer = self.admin_token("readers", projects="view")
+        manager = self.admin_token("managers", projects="manage")
+        # Variable names only, never a value; the deployment environment is setup's Staging for stage.
+        status, _, listed = self.api_call("/api/v1/projects/alpha_shop/variables?environment=stage", viewer)
+        self.assertEqual((status, listed["variables"]), (200, [{"key": "DATABASE_PASSWORD", "secured": True},
+                                                                {"key": "DOMAIN", "secured": False}]), listed)
+        self.assertNotIn("stage.example", json.dumps(listed))
+        self.assertIn("/deployments_config/environments/%7Benv-stage%7D/variables", self.api.requests[-1][1])
+        self.assertEqual(self.api_call("/api/v1/projects/alpha_shop/variables?environment=test", viewer)[0], 400)
+        secret = "new-db-password-value-123"
+        body = {"environment": "stage", "variables": {"DATABASE_PASSWORD": {"value": secret},
+                                                      "PHP_MEMORY": {"value": "512M", "secured": False}}}
+        for wrong in ({"environment": "stage"}, {"variables": {"BAD-NAME": {"value": "x"}}},
+                      {"variables": {"X": {"value": 7}}}, {"variables": {"X": {"value": "x", "extra": 1}}}):
+            with self.subTest(body=wrong):
+                self.assertEqual(self.json_call("POST", "/api/v1/projects/alpha_shop/variables", manager, wrong)[0], 400)
+        self.assertEqual(self.json_call("POST", "/api/v1/projects/alpha_shop/variables", viewer, body)[0], 403)
+        sent = len(self.api.requests)
+        status, _, checked = self.json_call("POST", "/api/v1/projects/alpha_shop/variables", manager, {**body, "check": True})
+        self.assertEqual((status, checked["check"]), (200, {"create": ["PHP_MEMORY"], "update": ["DATABASE_PASSWORD"]}))
+        self.assertFalse([r for r in self.api.requests[sent:] if r[0] != "GET"], "a check changes nothing")
+        status, _, done = self.json_call("POST", "/api/v1/projects/alpha_shop/variables", manager, body)
+        self.assertEqual((status, done), (200, {"created": ["PHP_MEMORY"], "updated": ["DATABASE_PASSWORD"]}), done)
+        changes = [(r[0], r[1].split("/variables")[-1], r[3]) for r in self.api.requests[sent:] if r[0] != "GET"]
+        self.assertEqual(changes, [("PUT", "/%7Bvar-password%7D", {"key": "DATABASE_PASSWORD", "value": secret, "secured": True}),
+                                   ("POST", "", {"key": "PHP_MEMORY", "value": "512M", "secured": False})])
+        self.assertEqual(self.api.requests[-1][2]["Authorization"], f"Bearer {PROJECT_TOKEN}")
+        self.assertNotIn(secret, self.everything_written(), "a value is never logged")
+        # A pipeline, as the project page's form starts it.
+        status, _, checked = self.json_call("POST", "/api/v1/projects/alpha_shop/pipelines", manager,
+                                            {"pipeline": "backup-now", "full": True, "check": True})
+        self.assertEqual((status, checked["check"]["request"]["body"]["variables"]), (200, [{"key": "FULL", "value": "yes"}]))
+        self.assertEqual(self.json_call("POST", "/api/v1/projects/alpha_shop/pipelines", manager, {"pipeline": "nosuch"})[0], 400)
+        status, _, started = self.json_call("POST", "/api/v1/projects/alpha_shop/pipelines", manager, {"pipeline": "backup-now"})
+        self.assertEqual((status, started["pipeline"]["number"]), (200, 42), started)
+        self.assertTrue(started["pipeline"]["url"].endswith("/example-team/alpha_shop/pipelines/results/42"))
+        self.assertEqual(self.api.requests[-1][3]["target"]["selector"]["pattern"], "backup-now")
+        self.assertEqual(self.api_call("/api/v1/projects/alpha_shop/pipelines", viewer)[0], 200, "GET stays the read")
+        self.assertRegex(self.log.read_text(), r"project pipeline backup-now branch=\S+ +\(token \S+\) -> #42\n")
 
     def test_setup_server_updates_to_the_newest_master_with_one_button(self):
         self.library.mkdir(exist_ok=True)
