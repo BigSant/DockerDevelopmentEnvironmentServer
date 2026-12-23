@@ -661,8 +661,10 @@ cat | "$client" --defaults-extra-file=/dev/stdin --connect-timeout=15 --batch --
 TARGET_DUMP = TARGET_PATH + '''if command -v mariadb-dump >/dev/null 2>&1; then
     dump=mariadb-dump options=
 else
-    dump=mysqldump options=--set-gtid-purged=OFF
+    dump=mysqldump options=
     help=$(mysqldump --help 2>/dev/null)
+    # MariaDB 10.3 and older have only a mysqldump, which knows --gtid but not this option.
+    case $help in *set-gtid-purged*) options=--set-gtid-purged=OFF ;; esac
     case $help in *get-server-public-key*) options="$options --get-server-public-key" ;; esac
     case $help in *column-statistics*) options="$options --column-statistics=0" ;; esac
 fi
