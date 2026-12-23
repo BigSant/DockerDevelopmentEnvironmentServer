@@ -607,8 +607,9 @@ and change nothing. Run them with `--check` first.
    ```
 
    **Backup permissions** – for each project environment separately, like access (step 8): `db` – download backups
-   (registry and full, `make db-pull [full=1]`), `fresh` – also order a new one now (`make db-pull fresh=1`; loads
-   the project's DB). The web UI calls them "download" and "download + fresh". `--pull PROJECT[:ENV]=LEVEL` (without `:ENV` – stage and prod, repeated or comma-separated), `--pull-all
+   (registry and full, `make db-pull [full=1]`; files, `make files-pull`; the media set, `make media-pull`), `fresh` –
+   also order a new one now (`make db-pull fresh=1`; loads the project's DB). The web UI calls them "download" and
+   "download + fresh". `--pull PROJECT[:ENV]=LEVEL` (without `:ENV` – stage and prod, repeated or comma-separated), `--pull-all
    none|db|fresh` – all projects, including new ones; a project environment's permission can only raise it. A new key without them
    gets no backups. For an existing key, whatever is not given stays (the key, networks, the `--pull` and `--grant` lists, `--pull-all`);
    `--no-pulls`, `--no-grants` clear the list. Most convenient – the UI's *Access* → key → the "Backups" card (in bulk
@@ -627,12 +628,13 @@ and change nothing. Run them with `--check` first.
 
    | Request | Response |
    | --- | --- |
-   | `latest <project> <stage\|prod> [full\|files]` | the newest backup's name: without `full` – a registry backup (nightly, "fresh", pre-deploy), with `full` – a full one (weekly or "fresh" full), with `files` – a file backup (`files-<env>-…Z.tar.gz`, "File backups") |
-   | `info <project> <stage\|prod> [full\|files]` | the same plus the size in bytes: `<file> <size>` (for download progress) |
+   | `latest <project> <stage\|prod> [full\|files\|media]` | the newest backup's name: without `full` – a registry backup (nightly, "fresh", pre-deploy), with `full` – a full one (weekly or "fresh" full), with `files` – a file backup (`files-<env>-…Z.tar.gz`, "File backups"), with `media` – the environment's media set (`media-<env>-<the time it was made>Z.tar.gz`, "Media sets of an environment") |
+   | `info <project> <stage\|prod> [full\|files\|media]` | the same plus the size in bytes: `<file> <size>` (for download progress) |
    | `get <project> <stage\|prod> <file>` | the contents of that backup |
    | `fresh <project> <stage\|prod> [full\|files]` | only for a key with the `fresh` permission for that environment: runs `setup-server-backup --fresh [--full\|--files]` as the `setup` account, sends progress to stderr (`progress backup BYTES EXPECTED`), at the end – `<file> <size>` |
 
    File backups (setup `make files-pull`) are guarded by the same permissions: `db` – download, `fresh` – order a new one.
+   The media set (setup `make media-pull`) needs `db`; a new one is made on the project's Tests page, not here.
    "Fresh" loads the project's DB, so it is not done twice: if a backup of the same kind (registry, full or files)
    is younger than 30 min., that one is returned; if a backup is being made at that moment, it waits for it to finish (lock). It needs
    the installed `/usr/local/sbin/setup-server-backup` (`sudo bin/install-backups`). Every request (including rejected ones)
@@ -1951,6 +1953,8 @@ is read over its `DEPLOY_SSH` from its code root, as its files backups; one neve
 `env/<env>.env`) gets the file written from `env/<env>.env.example` for the copy and removed after it, exactly as a
 files backup before the first deploy does (bin/backup-projects' own code, under setup's deploy lock); without the
 example it fails saying so. A files target needs setup 7.0.0+ (its `DEPLOY_PATH` is the code root).
+A developer whose key may download the environment's backups gets the set too, for a test copy of their own: setup's
+`make media-pull [from=<env>]` (see "Steps", step 7).
 
 **Automatic test host selection**
 

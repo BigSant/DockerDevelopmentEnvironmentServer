@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hand a developer the newest database or files backup of one project environment, over SSH.
+"""Hand a developer the newest database or files backup of one project environment, or its media set, over SSH.
 
 The forced command of a developer key in the setup account's authorized_keys (bin/add-backup-key writes
 `from="<VPN>",command="setup-server-backup-pull --key <name> --pull-all none|db|fresh [--pull PROJECT:ENV=db|fresh …]",
@@ -7,8 +7,9 @@ restrict <key>`, or setup-server-access passes the same words on): the key runs 
 project environments it is granted: db downloads their backups, fresh also asks for a new one; --pull-all is every
 project's (new ones too), a --pull raises one environment above it. A key written before these grants (no --pull
 and no --pull-all) keeps what it had: every project, fresh with --allow-fresh. SSH_ORIGINAL_COMMAND is one of
-  latest PROJECT ENV [full|files]  print the file name of the newest backup of ENV (stage, prod or a STAGE_ENVIRONMENTS one)
-  info PROJECT ENV [full|files]    print "<file name> <size in bytes>" of that backup
+  latest PROJECT ENV [full|files|media]  print the file name of the newest backup of ENV (stage, prod or a
+                                   STAGE_ENVIRONMENTS one)
+  info PROJECT ENV [full|files|media]  print "<file name> <size in bytes>" of that backup
   get PROJECT ENV FILE             write that backup to stdout
   fresh PROJECT ENV [full|files]   make a new backup now (keys granted fresh only), streaming its progress on
                                    stderr ("progress backup BYTES EXPECTED"), then print "<file name> <size>"
@@ -18,7 +19,8 @@ nightly ones (worker-<env>-…Z.sql.gz), "fresh" ones (fresh-<env>-…Z) and the
 full ones (fresh-full-<env>-…Z). With `files` the files BACKUP_FILE_PATHS lists (files-<env>-…Z.tar.gz, setup's
 make files-pull); the same grants: db downloads them, fresh asks for new ones. A fresh backup runs
 /usr/local/sbin/setup-server-backup (bin/backup-projects) as this account; one younger than 30 minutes with the
-same content is handed out instead of a new one.
+same content is handed out instead of a new one. With `media` the environment's media set (media-<env>-…Z.tar.gz, the
+time it was made; setup's make media-pull), which bin/test-session makes and keeps; db downloads it too.
 Every answer is logged with the key's name.
 """
 
@@ -32,6 +34,7 @@ import sys
 import time
 
 ROOT = Path(os.environ.get('SETUP_SERVER_ROOT', '/srv/setup-server'))
+CONFIG = Path(os.environ.get('SETUP_SERVER_CONFIG', '/etc/setup-server'))
 PROJECTS = ROOT / 'projects'
 LOG = ROOT / 'backup-pulls.log'
 BACKUP_COMMAND = os.environ.get('SETUP_SERVER_BACKUP_COMMAND', '/usr/local/sbin/setup-server-backup')
@@ -50,6 +53,24 @@ PULL = re.compile(r'([a-z0-9][a-z0-9_-]{0,63}):([a-z][a-z0-9]{1,15})=(db|fresh)'
 
 class Refused(Exception):
     """A request this command does not answer."""
+
+
+# configured and WORK are identical in bin/test-session (tests/test_metrics.py), which keeps the media sets there.
+def configured(key):
+    """A path setting of $CONFIG/test-sessions.env (KEY=/absolute/path), else None."""
+    try:
+        text = (CONFIG / 'test-sessions.env').read_text()
+    except OSError:
+        return None
+    found = None
+    for line in text.splitlines():
+        match = re.fullmatch(rf'\s*{key}\s*=\s*(/[A-Za-z0-9._/-]{{1,200}})\s*', line)
+        if match and '..' not in match[1].split('/'):
+            found = match[1]
+    return found
+
+
+WORK = Path(configured('TEST_WORK_DIRECTORY') or ROOT)
 
 
 # ENVIRONMENTS, ENVIRONMENT and server_environments are identical in bin/backup-projects, bin/backup-pull,
@@ -109,13 +130,26 @@ def backups(project, environment, content=None):
     return sorted(found, key=lambda path: (path.stat().st_mtime, path.name), reverse=True)
 
 
+def media_set(project, environment):
+    """{name: path} of the environment's media set, empty without one. There is one, replaced by the next, so the name
+    it goes by here has the time it was made, as the backups' names do."""
+    project_directory(project, environment)
+    path = WORK / 'media-sets' / project / f'{environment}.tar.gz'
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+        return {}
+    made = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(path.stat().st_mtime))
+    return {f'media-{environment}-{made}.tar.gz': path}
+
+
 def content(words):
-    """The optional last word of latest/info/fresh: nothing (the registry backups), full or files."""
+    """The optional last word of latest/info/fresh: nothing (the registry backups), full, files or (not fresh) media."""
     if len(words) == 3:
         return 'registry'
-    if words[3:] in (['full'], ['files']):
+    if words[0] == 'fresh' and words[3] == 'media':
+        raise Refused("a new media set is made on the project's Tests page")
+    if words[3] in ('full', 'files', 'media'):
         return words[3]
-    raise Refused('the last word may only be full or files')
+    raise Refused('the last word may only be full, files or media')
 
 
 class Grants:
@@ -193,25 +227,29 @@ def answer(key, request, grants):
         grants.need(words[1], words[2], 'fresh' if words[0] == 'fresh' else 'db')
     if len(words) in (3, 4) and words[0] in ('latest', 'info'):
         kind = content(words)
-        found = backups(words[1], words[2], kind)
+        found = media_set(words[1], words[2]) if kind == 'media' else \
+            {path.name: path for path in backups(words[1], words[2], kind)}
         if not found:
-            raise Refused(f'no {words[2]} {"" if kind == "registry" else kind + " "}backup of {words[1]} yet')
-        size = found[0].stat().st_size
-        print(found[0].name if words[0] == 'latest' else f'{found[0].name} {size}', flush=True)
-        return found[0].name
+            what = {'registry': 'backup', 'media': 'media set'}.get(kind, f'{kind} backup')
+            raise Refused(f'no {words[2]} {what} of {words[1]} yet')
+        name, path = next(iter(found.items()))
+        size = path.stat().st_size
+        print(name if words[0] == 'latest' else f'{name} {size}', flush=True)
+        return name
     if len(words) in (3, 4) and words[0] == 'fresh':
         path = fresh(words[1], words[2], content(words))
         print(f'{path.name} {path.stat().st_size}', flush=True)
         return f'fresh {path.name}'
     if len(words) == 4 and words[0] == 'get':
-        found = {path.name: path for path in backups(words[1], words[2])}
+        found = {path.name: path for path in backups(words[1], words[2])} | media_set(words[1], words[2])
         if words[3] not in found:
             raise Refused('no such backup')
         with found[words[3]].open('rb') as source:
             shutil.copyfileobj(source, sys.stdout.buffer, 1024 * 1024)
         sys.stdout.buffer.flush()
         return f'sent {found[words[3]].stat().st_size} bytes'
-    raise Refused('expected: latest|info PROJECT ENV [full|files] | get PROJECT ENV FILE | fresh PROJECT ENV [full|files]')
+    raise Refused('expected: latest|info PROJECT ENV [full|files|media] | get PROJECT ENV FILE | '
+                  'fresh PROJECT ENV [full|files]')
 
 
 def main(arguments):

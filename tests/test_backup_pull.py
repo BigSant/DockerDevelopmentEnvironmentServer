@@ -45,7 +45,8 @@ class BackupPullTest(unittest.TestCase):
     def pull(self, request, key="tomas", fresh=False, command=None, options=()):
         """A key written before the backup grants (no options: every project; fresh with --allow-fresh), or with
         the options bin/add-backup-key writes now."""
-        environment = {**os.environ, "SETUP_SERVER_ROOT": str(self.root), "SSH_ORIGINAL_COMMAND": request,
+        environment = {**os.environ, "SETUP_SERVER_ROOT": str(self.root), "SETUP_SERVER_CONFIG": str(self.root / "etc"),
+                       "SSH_ORIGINAL_COMMAND": request,
                        "SSH_CONNECTION": "10.8.0.20 50000 10.8.0.14 22",
                        "SETUP_SERVER_BACKUP_COMMAND": str(command or self.root / "missing-backup-command")}
         return subprocess.run([sys.executable, str(ROOT / "bin/backup-pull"), "--key", key,
@@ -71,7 +72,7 @@ class BackupPullTest(unittest.TestCase):
         self.assertEqual(self.pull("latest shop stage full").returncode, 65)
         self.assertIn(b"no stage full backup of shop yet", self.pull("latest shop stage full").stderr)
         self.assertEqual(self.pull("latest shop prod everything").returncode, 65)
-        self.assertIn(b"may only be full or files", self.pull("latest shop prod everything").stderr)
+        self.assertIn(b"may only be full, files or media", self.pull("latest shop prod everything").stderr)
 
     def test_files_backups_are_a_content_of_their_own_with_the_same_grants(self):
         older, newest = self.backups / "files-prod-20261010T033000Z.tar.gz", self.backups / "files-prod-20261011T033000Z.tar.gz"
@@ -94,6 +95,37 @@ class BackupPullTest(unittest.TestCase):
         self.assertEqual(made.returncode, 0, made.stderr)
         self.assertEqual(made.stdout.decode().strip(), "files-prod-20261013T150000Z.tar.gz 3")
         self.assertEqual((self.root / "calls").read_text(), "--fresh --files --progress shop prod\n")
+
+    def test_the_media_set_of_the_environment_is_pulled_with_the_same_grants(self):
+        sets = self.root / "media-sets/shop"
+        sets.mkdir(parents=True)
+        for name in ("prod.tar.gz", "dev.tar.gz", "prod.tar.gz.json"):
+            (sets / name).write_bytes(name.encode())
+            os.utime(sets / name, (1_760_000_000, 1_760_000_000))
+        granted, named = ["--pull-all", "none", "--pull", "shop:prod=db"], "media-prod-20251009T085320Z.tar.gz"
+        self.assertEqual(self.pull("latest shop prod media", options=granted).stdout.decode().strip(), named)
+        self.assertEqual(self.pull("info shop prod media", options=granted).stdout.decode().strip(), f"{named} 11")
+        self.assertEqual(self.pull(f"get shop prod {named}", options=granted).stdout, b"prod.tar.gz")
+        self.assertNotIn(b"media-", self.pull("info shop prod").stdout + self.pull("info shop prod files").stdout)
+        (sets / "stage.tar.gz").symlink_to(sets / "prod.tar.gz")
+        for request, options, message in (("info shop stage media", granted, b"may not download backups of shop stage"),
+                                          (f"get shop stage {named}", (), b"no such backup"),
+                                          ("info shop stage media", (), b"no stage media set of shop yet"),
+                                          ("info shop dev media", (), b"has no environment dev"),
+                                          ("info ../media-sets/shop prod media", (), b"expected a project name"),
+                                          ("get shop prod media-prod-20251009T085319Z.tar.gz", (), b"no such backup"),
+                                          ("fresh shop prod media", ["--pull-all", "fresh"], b"on the project's Tests page")):
+            with self.subTest(request=request, options=options):
+                refused = self.pull(request, options=options, command=self.backup_command("exit 9\n"))
+                self.assertEqual((refused.returncode, refused.stdout), (65, b""))
+                self.assertIn(message, refused.stderr)
+        # The test sessions' own directory, when the server has one: the sets are there.
+        (self.root / "etc").mkdir()
+        (self.root / "etc/test-sessions.env").write_text(f"TEST_WORK_DIRECTORY={self.root / 'work'}\n")
+        self.assertIn(b"no prod media set of shop yet", self.pull("info shop prod media").stderr)
+        (self.root / "work").mkdir()
+        (self.root / "media-sets").rename(self.root / "work/media-sets")
+        self.assertEqual(self.pull("latest shop prod media").stdout.decode().strip(), named)
 
     def test_fresh_needs_the_key_permission_and_streams_the_progress(self):
         command = self.backup_command(
@@ -220,7 +252,8 @@ class AddBackupKeyTest(unittest.TestCase):
                          f'from="10.8.0.0/24",command="{command} --key tomas --pull-all none",restrict {KEY.rsplit(" ", 1)[0]} tomas')
         self.assertIn("tomas downloads no backups", output, "a new key gets nothing it was not given")
         self.assertEqual(keys.stat().st_mode & 0o777, 0o600)
-        self.assertIn(f"'SETUP_SERVER_ROOT', '{self.root / 'home'}'", command.read_text(), "sshd starts it without our environment")
+        for default in (f"'SETUP_SERVER_ROOT', '{self.root / 'home'}'", f"'SETUP_SERVER_CONFIG', '{self.root / 'etc'}'"):
+            self.assertIn(default, command.read_text(), "sshd starts it without our environment")
         # Again with another network and backups: replaced, not added; the other key stays.
         self.run_as_root(str(self.key), "--name", "tomas", "--from", "10.8.0.0/24,10.9.0.5", "--pull", "shop=db",
                          "--pull", "other:prod=fresh")
