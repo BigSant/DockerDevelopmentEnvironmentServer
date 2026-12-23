@@ -416,12 +416,13 @@ class SessionWorkflowTest(unittest.TestCase):
         with patch.object(self.cli.time, "sleep"):
             code, out, err = self.invoke("--json", "create", "alpha", "--db", "dataset:dev", "--env-ref", "main",
                                          "--shop-ref", "beta", "--ttl-minutes", "90", "--client-run-id", "demo-1",
-                                         "--mock-memory-mb", "1536", "--wait-for-memory", "--wait", api=respond)
+                                         "--memory-mb", "6000", "--mock-memory-mb", "1536", "--wait-for-memory", "--wait", api=respond)
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out), {"session": session, "created": True})
         self.assertEqual(self.requests, [("POST", "/test-sessions", {"project": "alpha", "db": "dataset:dev",
                                          "env_ref": "main", "shop_ref": "beta", "ttl_minutes": 90,
-                                         "client_run_id": "demo-1", "wait_for_memory": True, "mock_memory_mb": 1536}),
+                                         "client_run_id": "demo-1", "wait_for_memory": True, "memory_mb": 6000,
+                                         "mock_memory_mb": 1536}),
                                         ("GET", f"/test-sessions/{self.ids[0]}", None),
                                         ("GET", f"/test-sessions/{self.ids[0]}", None)])
 

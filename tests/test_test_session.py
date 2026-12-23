@@ -839,6 +839,78 @@ class GateTest(Base):
         self.assertEqual(self.ts.creation_limits('local', promoted['mock_memory_mb']), raised)
         self.assertEqual(self.ts.host_settings('local'), default)
 
+    def test_memory_mb_is_shared_among_the_parts_above_their_floors(self):
+        low, high = self.ts.SESSION_MEMORY_RANGE
+        for bad in (low - 1, high + 1, True, "5000", 0):
+            self.refused(400, self.ts.create, self.options(memory_mb=bad))
+        self.refused(400, self.ts.create, self.options(memory_mb=low, mock_memory_mb=1536))
+        self.assertEqual(self.ts.least_session_memory(1536), low + 1280)
+        self.config("TEST_PHP_MEMORY_MB=1024\nTEST_DATABASE_MEMORY_MB=1664\nTEST_MAILPIT_MEMORY_MB=512\n"
+                    "TEST_MOCK_MEMORY_MB=512\nTEST_RUN_MEMORY_MB=2048\nTEST_TMPFS=on\n")
+        default = self.ts.host_settings("local")
+        self.assertEqual(self.ts.creation_limits("local"), default, "nothing asked: the host's settings")
+        plain = {**default, "TEST_TMPFS": "off"}
+        self.assertEqual(self.ts.creation_limits("local", None, self.ts.session_memory_mb(plain)), plain)
+        for total, mock in ((low, None), (4001, None), (5000, None), (low + 1280, 1536), (9000, 64), (high, None)):
+            with self.subTest(total=total, mock=mock):
+                limits = self.ts.creation_limits("local", mock, total)
+                self.assertEqual(self.ts.session_memory_mb(limits), total)
+                for key, floor in self.ts.SESSION_MEMORY_FLOORS.items():
+                    self.assertGreaterEqual(limits[key], floor)
+                self.assertGreaterEqual(limits["TEST_MOCK_MEMORY_MB"], mock or 0)
+        text = self.ts.session_env(self.ts.creation_limits("local", None, 5000), self.root / "content")
+        written = sum(int(value) for value in re.findall(r"^[A-Z]+_MEMORY=(\d+)m$", text, re.M))
+        self.assertEqual(written + 512, 5000, "with setup's fixed 512 MB doctrine runner")
+        self.assertNotIn("TEST_TMPFS", text)
+        # A host whose own settings are under the floors gives what it has; the total still holds.
+        self.config("TEST_PHP_MEMORY_MB=128\nTEST_DATABASE_MEMORY_MB=128\n")
+        self.assertEqual(self.ts.session_memory_mb(self.ts.creation_limits("local", None, 5000)), 5000)
+
+    def test_a_small_session_starts_where_a_usual_one_does_not_and_keeps_its_size(self):
+        self.config("TEST_PHP_MEMORY_MB=1024\nTEST_DATABASE_MEMORY_MB=1664\nTEST_RUN_MEMORY_MB=2048\n")
+        memory = self.root / "proc/meminfo"
+        memory.write_text(f"MemAvailable: {7100 * 1024} kB\n")
+        self.assertEqual(self.refused(409, self.ts.create, self.options())["reason"], "memory")
+        self.assertEqual(self.refused(409, self.ts.create, self.options(memory_mb=5100))["needed_mb"], 5100 + 2048)
+        created = self.ts.creation_limits("local", 700, 5000)
+        session, _ = self.ready_session(memory_mb=5000, mock_memory_mb=700)
+        self.assertEqual(session["status"], "ready", session.get("error"))
+        self.assertEqual((session["memory_mb"], session["requested_memory_mb"]), (5000, 5000))
+        written = (self.ts.session_app(session) / "env/test.env").read_text()
+        for name, size in self.ts.session_memory(created).items():
+            if name != "DOCTRINE":
+                self.assertIn(f"{name}_MEMORY={size}m\n", written)
+        self.assertIn(f"PLAYWRIGHT_MEMORY={created['TEST_RUN_MEMORY_MB']}m\n", written)
+
+    def test_a_small_session_waits_and_is_promoted_with_the_size_it_asked_for(self):
+        memory = self.root / "proc/meminfo"
+        memory.write_text("MemAvailable: 1000000 kB\n")
+        item, _ = self.ts.create(self.options(memory_mb=4200, wait_for_memory=True))
+        self.assertEqual((item["status"], item["memory_mb"], item["needed_mb"]), ("pending_memory", 4200, 4200 + 2048))
+        memory.write_text(f"MemAvailable: {6300 * 1024} kB\n")
+        self.ts.reconcile_pending_sessions(None)
+        promoted = self.ts.find_session(item["id"])
+        self.assertEqual((promoted["status"], promoted["memory_mb"]), ("creating", 4200))
+
+    def test_the_runs_of_a_small_session_take_its_playwright_memory_and_one_automatic_worker(self):
+        self.config("TEST_PHP_MEMORY_MB=4096\nTEST_PHP_CPUS=4\nTEST_RUN_MEMORY_MB=2048\n")
+        capacity = (30000, 90000, 0, 8)
+        usual = self.session()
+        small = {**usual, "requested_memory_mb": 4500, "playwright_memory_mb": 1100}
+        large = {**usual, "requested_memory_mb": 20000, "playwright_memory_mb": 5000}
+        size = lambda session, workers: self.ts.run_sizing({"workers": workers}, session,
+                                                           self.ts.running_limits(session), capacity)
+        with patch.object(self.ts, "session_php_profile", return_value={
+                "max_workers_by_pm": 8, "max_workers_by_cpu": 8, "php_cpus": 4, "php_memory_mb": 4096,
+                "estimated_max_children": 16, "php_reserved_mb": 0, "php_memory_limit_mb": 256}):
+            self.assertEqual(size(usual, "auto")[:2], (3, 2048 + 2 * 512))
+            workers, megabytes, _, why, _ = size(small, "auto")
+            self.assertEqual((workers, megabytes), (1, 1100))
+            self.assertIn("memory_mb 4500", why["memory_cap"])
+            self.assertEqual(size(small, 2)[:2], (2, 1100 + 512), "asked for explicitly: on top, behind the gate")
+            self.assertEqual(size(large, "auto")[:2], (3, 5000 + 2 * 512))
+        self.assertEqual(self.ts.running_limits(usual), self.ts.host_settings("local"))
+
     def test_the_operator_sets_the_memory_of_every_session_service_and_the_gate_counts_it(self):
         text = self.ts.session_env(self.ts.settings(), self.root / "content")
         for line in ("MAILPIT_MEMORY=256m\n", "MOCK_MEMORY=1024m\n", "PHP_MEMORY=512m\n", "DATABASE_MEMORY=768m\n"):

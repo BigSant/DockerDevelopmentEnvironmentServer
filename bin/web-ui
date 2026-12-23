@@ -1691,6 +1691,9 @@ def pinned_shop_comparison(body):
                for key in ('shop_ref', 'shop_revert'))
 
 
+SESSION_MEMORY_RANGE = (3968, 32768)  # bin/test-session's: the least and the most memory_mb of a session
+
+
 def plan_testenv_create(form, status):
     if 'host' in form or 'target' in form:
         raise Invalid('The server selects a test host automatically.')
@@ -1717,6 +1720,12 @@ def plan_testenv_create(form, status):
     ttl = value(form, 'ttl', re.compile(r'[0-9]{1,4}'), 'TTL (minutes)')
     if ttl:
         body['ttl_minutes'] = int(ttl)
+    memory = value(form, 'memory_mb', re.compile(r'[0-9]{1,5}'), 'Session memory (MB)')
+    if memory:
+        low, high = SESSION_MEMORY_RANGE
+        if not low <= int(memory) <= high:
+            raise Invalid(f'Session memory must be between {low} and {high} MB.')
+        body['memory_mb'] = int(memory)
     minimum = value(form, 'mock_memory_mb', re.compile(r'[0-9]{1,4}'), 'Minimum mock memory (MB)')
     if minimum:
         if not 64 <= int(minimum) <= 2048:
@@ -6407,7 +6416,7 @@ class Page:
                 ('Expires', self.testenv_expiry(session)),
                 ('URL', e(session.get('url') or '—') + (f' <span class="muted">{e(session.get("reachable"))}</span>'
                                                          if session.get('url') else '')),
-                ('Memory', (f'{int(memory)} MB counted, Playwright {int(session.get("playwright_memory_mb") or 0)} MB'
+                ('Memory', (f'{int(memory)} MB {"requested" if session.get("requested_memory_mb") else "counted"}, Playwright {int(session.get("playwright_memory_mb") or 0)} MB'
                             + (f', PHP {int(session["php_memory_mb"])} MB / {session["php_cpus"]:g} CPU'
                                if isinstance(session.get('php_memory_mb'), int) and isinstance(session.get('php_cpus'), (int, float)) else '')
                             + (f' · CACHE_MODE={e(session["cache_mode"])}' if session.get('cache_mode') else '')
@@ -6687,6 +6696,9 @@ class Page:
                           self.text_field('shop_revert', 'Reverse a fix in this test copy (optional)',
                                           'Use full commit IDs here and in Shop ref') +
                           self.text_field('ttl', 'TTL in minutes (optional)', '120') +
+                          self.text_field('memory_mb', 'Session memory in MB (optional)',
+                                          f'{SESSION_MEMORY_RANGE[0]}–{SESSION_MEMORY_RANGE[1]} in all, e.g. 5000 for '
+                                          'light tests on a small host; blank = the host setting') +
                           self.text_field('mock_memory_mb', 'Minimum mock memory in MB (optional)',
                                           '64–2048, leave blank for the host setting') +
                           '<label class="check"><input type="checkbox" name="wait_for_memory" value="yes"> wait for '
@@ -6828,6 +6840,8 @@ class Page:
                 parts.append(f'{e(chosen["available_mb"])} MB available')
             if chosen.get('php_cap'):
                 parts.append(f'{e(chosen["php_cap"])}')
+            if chosen.get('memory_cap'):
+                parts.append(f'{e(chosen["memory_cap"])}')
             if chosen.get('gate'):
                 parts.append(f'{e(chosen["gate"])}')
             rows.append(('Workers auto', ' · '.join(parts)))
@@ -8364,7 +8378,7 @@ TESTENV_ROUTES = (
     ('GET', '/test-sessions', 'view', 'Every test session and its assigned host. A project can have live sessions on different hosts.',
      (200, 503)),
     ('POST', '/test-sessions', 'manage', 'Create a test session: {project, db?: "dataset:<name>" | "backup:<env>" (default: the project\'s TEST_DB_DEFAULT), env_ref?, shop_ref?, shop_revert?, '
-                                          'db_kind?: "db" (full) or "db-short" (registry), ttl_minutes?, client_run_id?, wait_for_memory?, mock_memory_mb?} → 202 {session}. The server chooses '
+                                          'db_kind?: "db" (full) or "db-short" (registry), ttl_minutes?, client_run_id?, wait_for_memory?, memory_mb?, mock_memory_mb?} → 202 {session}. The server chooses '
                                           'a host from TEST_HOSTS automatically. A project can run one live session per host. The host-side '
                                           'tree is always a trusted commit (env_ref when trusted, else the deploy branch); an '
                                           'untrusted env_ref gives only its tests/playwright and config/playwright. 409 with '
@@ -8828,6 +8842,11 @@ def testenv_request(method, route, places, query, body, caller, manage=True):
             if not isinstance(body['ttl_minutes'], int) or isinstance(body['ttl_minutes'], bool):
                 return 400, {'error': 'ttl_minutes: an integer', 'status': 400}, None
             arguments.append(('--ttl', str(body['ttl_minutes'])))
+        if body.get('memory_mb') is not None:
+            value, (low, high) = body['memory_mb'], SESSION_MEMORY_RANGE
+            if type(value) is not int or not low <= value <= high:
+                return 400, {'error': f'memory_mb: an integer from {low} to {high}', 'status': 400}, None
+            arguments.append(('--memory-mb', str(value)))
         if body.get('mock_memory_mb') is not None:
             value = body['mock_memory_mb']
             if type(value) is not int or not 64 <= value <= 2048:
@@ -9519,6 +9538,8 @@ TESTENV_SCHEMAS = {
         'poisoned_at': {'type': ['string', 'null'], 'format': 'date-time'},
         'poisoned_by': {'type': ['string', 'null'], 'description': 'the run id that triggered the isolation sentinel failure'},
         'poisoned_reason': {'type': ['string', 'null'], 'description': 'the isolation sentinel failure reason'},
+        'requested_memory_mb': {'type': ['integer', 'null'], 'description': 'the memory_mb the session was created with; '
+                                                                            'null: its host\'s settings'},
         'mock_memory_mb': {'type': ['integer', 'null'], 'description': 'mock memory reserved at admission'},
         'wait_for_memory': {'type': ['boolean', 'null']},
         'pending_memory_reason': {'type': ['string', 'null'], 'description': 'why the session is waiting in pending_memory'},
@@ -9666,6 +9687,10 @@ TESTENV_SCHEMAS = {
         'shop_revert': {'type': 'string', 'pattern': '^[0-9a-f]{40}$',
                         'description': 'Reverse one ancestor of a pinned shop_ref in the test copy only (first parent for merges).'},
         'ttl_minutes': {'type': 'integer', 'minimum': 1}, 'client_run_id': {'type': 'string', 'pattern': '^[A-Za-z0-9._:-]{1,100}$'},
+        'memory_mb': {'type': 'integer', 'minimum': SESSION_MEMORY_RANGE[0], 'maximum': SESSION_MEMORY_RANGE[1],
+                      'description': 'memory of the whole session, its Playwright container included, shared among its '
+                                     'containers (default: the host\'s settings); a smaller session fits a smaller host '
+                                     'and its workers "auto" is 1'},
         'mock_memory_mb': {'type': 'integer', 'minimum': 64, 'maximum': 2048,
                            'description': 'minimum mock container memory for this session'},
         'wait_for_memory': {'type': 'boolean', 'description': 'queue the session in pending_memory instead of returning 409 memory when RAM is full'}}},

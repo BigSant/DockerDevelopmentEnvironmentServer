@@ -2119,6 +2119,17 @@ the configured values. For a request-heavy suite, add `--mock-memory-mb 1536` to
 (API field `mock_memory_mb`, 64–2048 MB). The create form accepts the same optional minimum for that copy. A higher host setting still
 wins. Placement, pending-session admission and the generated environment count the reservation. Existing
 sessions and other projects keep their limits. The session response reports the reserved `mock_memory_mb`.
+**A session's own size (`memory_mb`).** `POST /test-sessions` with `"memory_mb": 5000`, `ops-cli create --memory-mb 5000` or
+the create form's *Session memory* sets the memory of the whole session, its Playwright container included (3968–32768
+MB), in place of the host's settings, so light tests can run on a host too small for a session of the usual size. Each
+part keeps a floor (PHP 512 MB, database 768, web server 192, proxy and cron 64, mailpit 128, mock 256 or the request's
+`mock_memory_mb`, Playwright 1024; the fixed services as always) and the rest is shared in the proportions of the host's
+settings. A larger `mock_memory_mb` raises the least total by as much. The host still needs `memory_mb` plus
+`TEST_SESSION_RESERVE_MB` available. The server goes on selecting the host. `TEST_TMPFS` is off in such a session. Runs take the
+session's Playwright memory; `workers: "auto"` is 1 when the session is smaller than its host's own size, while a number
+of workers asked for explicitly still adds `TEST_RUN_WORKER_MEMORY_MB` for each one beyond the first, on top of
+`memory_mb`, checked when the run starts. The analysis kinds (`phpstan`, `psalm-taint`) keep their own larger tool
+memory. The answer shows `requested_memory_mb`; without it a session is sized as before.
 For new sessions, `TEST_DATABASE_QUERY_RESERVE_MB` (default 1280) leaves room inside the
 database limit for temporary tables, queries and connections. The runner subtracts this target from the limit,
 keeps at least 256 MB for the pool when space allows and caps the result at half the limit. It rounds
