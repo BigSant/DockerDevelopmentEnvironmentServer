@@ -1634,6 +1634,8 @@ class WebUiTest(Worker):
             self.assertIn("automatically", answer["error"])
         for bad in (True, "1024", 63, 2049):
             self.assertEqual(post("/api/v1/test-sessions", {"project": "alpha", "mock_memory_mb": bad})[0], 400)
+        for bad in (True, "5000", 3967, 32769):
+            self.assertEqual(post("/api/v1/test-sessions", {"project": "alpha", "memory_mb": bad})[0], 400)
         self.assertEqual(post("/api/v1/test-sessions?host=local", {"project": "alpha_shop"})[0], 400)
         self.assertEqual(self.sudo_calls("test-session create"), [])
         for bad in (None, "files", "full", "--manage", 42):
@@ -2300,7 +2302,7 @@ class WebUiTest(Worker):
         (self.root / "config/test-sessions.env").write_text("TEST_SESSIONS_SHARE_PRODUCTION_HOST=accept-risk\n"
                                                            "TEST_HOSTS=ssh://user@vm.example/srv/tests local\n")
         form = {"action": "testenv-create", "project": "alpha_shop", "dataset": "dev", "ttl": "30",
-                "mock_memory_mb": "1536"}
+                "mock_memory_mb": "1536", "memory_mb": "5300"}
         web_ui = load_web_ui()
         self.assertEqual(web_ui.plan_testenv_create({"project": "alpha_shop", "db": "backup:stage"}, None).body["db"], "backup:stage")
         self.assertNotIn("db", web_ui.plan_testenv_create({"project": "alpha_shop"}, None).body)
@@ -2310,6 +2312,7 @@ class WebUiTest(Worker):
         for bad, message in (({"project": "--help"}, "Project"), ({"dataset": "../x"}, "Data set"),
                              ({"host": "local"}, "automatically"),
                              ({"mock_memory_mb": "2049"}, "Minimum mock memory"),
+                             ({"memory_mb": "3967"}, "Session memory"),
                              ({"env_ref": "a..b"}, "Environment ref"), ({"ttl": "x"}, "TTL")):
             with self.subTest(bad=bad):
                 status, _, body = self.request("POST", "/preview", {**form, **bad, "csrf": self.csrf()})
@@ -2320,12 +2323,15 @@ class WebUiTest(Worker):
         self.assertIn("POST /api/v1/test-sessions", body)
         self.assertIn("&quot;db&quot;: &quot;dataset:dev&quot;", body)
         self.assertIn("&quot;mock_memory_mb&quot;: 1536", body)
+        self.assertIn("&quot;memory_mb&quot;: 5300", body)
         self.assertEqual(self.sudo_calls("test-session create"), [], "nothing is asked before Run")
         pending = re.search(r'name="pending" value="([^"]+)"', body)[1]
         status, headers, body = self.request("POST", "/run", {"csrf": self.csrf(), "pending": pending})
         self.assertEqual(status, 303, body)
         self.assertRegex(headers["Location"], r"^/testenv/project/alpha_shop\?session=ts-[a-f0-9]{12}$")
         self.assertTrue(self.sudo_calls("test-session create"))
+        self.assertIn("--memory-mb=5300", str(self.sudo_calls("test-session create")))
+        self.assertIn("5300 MB requested", self.request("GET", headers["Location"])[2])
         audit = self.log.read_text()
         self.assertIn("user=user:admin client=127.0.0.1 testenv POST /test-sessions project=alpha_shop db=dataset:dev (asked)", audit)
         self.assertIn("create project=alpha_shop db=dataset:dev id=ts-", audit)

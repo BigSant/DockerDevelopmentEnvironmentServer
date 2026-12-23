@@ -156,7 +156,7 @@ def cmd_session_change(url, token, options):
                                                        for rev in (options.shop_ref, options.shop_revert)):
             raise RuntimeError('--shop-revert requires full commit ids for both --shop-ref and --shop-revert')
         body = {key: getattr(options, key) for key in ('project', 'db', 'db_kind', 'env_ref', 'shop_ref', 'shop_revert',
-                                                       'ttl_minutes', 'mock_memory_mb')
+                                                       'ttl_minutes', 'memory_mb', 'mock_memory_mb')
                 if getattr(options, key) is not None}
         body['client_run_id'] = options.client_run_id if options.client_run_id is not None else 'ops-' + secrets.token_hex(12)
         if options.wait_for_memory:
@@ -894,6 +894,8 @@ def build_parser():
     create.add_argument('--shop-revert', help='Reverse this commit in the test copy only (pin --shop-ref to a commit)')
     create.add_argument('--ttl-minutes', type=int, help='Session lifetime in minutes')
     create.add_argument('--client-run-id', help='Idempotency key (default: generate a fresh key)')
+    create.add_argument('--memory-mb', type=int, help='Memory of the whole session, e.g. 5000 for a small host '
+                                                      '(3968-32768 MB; default: the host setting)')
     create.add_argument('--mock-memory-mb', type=int, help='Minimum mock memory for this session (64-2048 MB)')
     create.add_argument('--wait-for-memory', action='store_true', help='Queue the session if RAM is full')
     destroy = sub.add_parser('destroy', help='Destroy a session, cancelling its pending and active runs')

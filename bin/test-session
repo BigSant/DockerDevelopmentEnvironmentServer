@@ -196,6 +196,13 @@ SERVICE_MEMORY_MB = (64, 65536)  # the range of a TEST_<SERVICE>_MEMORY_MB
 DEFAULTS.update({key: SESSION_MEMORY_MB[service] for key, service in SESSION_MEMORY_SETTINGS.items()})
 DEFAULTS.update({key: int(SESSION_CPUS[service]) if key in WHOLE_CPU_SETTINGS else float(SESSION_CPUS[service])
                  for key, service in SESSION_CPU_SETTINGS.items()})
+# A session created with memory_mb: the least each part keeps (never more than the host's own setting), the total's bounds.
+# The floors are what light tests with one worker need; they are not a promise that every suite fits in them.
+SESSION_MEMORY_FLOORS = {'TEST_PHP_MEMORY_MB': 512, 'TEST_DATABASE_MEMORY_MB': 768, 'TEST_WEBSERVER_MEMORY_MB': 192,
+                         'TEST_PROXY_MEMORY_MB': 64, 'TEST_CRON_MEMORY_MB': 64, 'TEST_MAILPIT_MEMORY_MB': 128,
+                         'TEST_MOCK_MEMORY_MB': 256, 'TEST_RUN_MEMORY_MB': 1024}
+SESSION_MEMORY_FIXED = sum(size for service, size in SESSION_MEMORY_MB.items() if service not in SESSION_SERVICE_SETTINGS)
+SESSION_MEMORY_RANGE = (SESSION_MEMORY_FIXED + sum(SESSION_MEMORY_FLOORS.values()), 32768)
 DOM_LIMIT = 200_000
 TERMINAL = ('passed', 'failed', 'error', 'cancelled', 'done', 'timed_out')
 RUN_STOP_GRACE = 60  # seconds Playwright gets after SIGINT to write its reports before it is killed
@@ -442,6 +449,23 @@ def tmpfs_memory_mb(limits):
     php-fpm and cron."""
     database, cache = tmpfs_sizes(limits)
     return (database + TMPFS_DATABASE_TMP_MB if database else 0) + 2 * cache
+
+
+def least_session_memory(mock_memory_mb=None):
+    """The smallest memory_mb a session can be created with; a mock minimum above its floor adds to it."""
+    return SESSION_MEMORY_RANGE[0] + max(0, (mock_memory_mb or 0) - SESSION_MEMORY_FLOORS['TEST_MOCK_MEMORY_MB'])
+
+
+def shared_memory(limits, total, mock_memory_mb=None):
+    """limits with total MB for the whole session (its services and its Playwright container): every part keeps its
+    floor, the rest is shared as the host's own settings share theirs. Without tmpfs, which takes memory on top."""
+    low = {key: min(floor, int(limits[key])) for key, floor in SESSION_MEMORY_FLOORS.items()}
+    low['TEST_MOCK_MEMORY_MB'] = max(low['TEST_MOCK_MEMORY_MB'], mock_memory_mb or 0)
+    above = {key: int(limits[key]) - size for key, size in low.items()}
+    spare, span = total - SESSION_MEMORY_FIXED - sum(low.values()), sum(above.values())
+    shares = {key: size + (spare * above[key] // span if span else 0) for key, size in low.items()}
+    shares['TEST_RUN_MEMORY_MB'] += total - SESSION_MEMORY_FIXED - sum(shares.values())  # what rounding left
+    return {**limits, **shares, 'TEST_TMPFS': 'off'}
 
 
 def setting_problem(key, text):
@@ -2533,7 +2557,7 @@ def public_session(data):
                                             'tests_commit', 'tests_source', 'shop_ref', 'shop_ref_used', 'shop_commit',
                                             'shop_source', 'shop_revert', 'shop_tree',
                                             'shop_dropped', 'step', 'error', 'created_by', 'destroyed_by', 'active_run', 'domain',
-                                            'client_run_id', 'memory_mb', 'mock_memory_mb', 'playwright_memory_mb', 'php_memory_mb', 'php_cpus',
+                                            'client_run_id', 'memory_mb', 'requested_memory_mb', 'mock_memory_mb', 'playwright_memory_mb', 'php_memory_mb', 'php_cpus',
                                             'cache_mode', 'tmpfs', 'host_problem',
                                             'egress', 'egress_source', 'fetch_note', 'media', 'setup', 'setup_rebuilt',
                                             'framework', 'framework_commit', 'framework_pinned', 'diagnostics', 'cleanup', 'ttl_minutes', 'auto_extensions', 'db_resets',
@@ -2674,6 +2698,12 @@ def create(options):
     requested_mock = getattr(options, 'mock_memory_mb', None)
     if requested_mock is not None and (type(requested_mock) is not int or not 64 <= requested_mock <= 2048):
         raise Refusal(400, 'mock_memory_mb: an integer from 64 to 2048')
+    requested_memory = getattr(options, 'memory_mb', None)
+    if requested_memory is not None:
+        least = least_session_memory(requested_mock)
+        if type(requested_memory) is not int or not least <= requested_memory <= SESSION_MEMORY_RANGE[1]:
+            raise Refusal(400, f'memory_mb: an integer from {least} to {SESSION_MEMORY_RANGE[1]}'
+                               + (f' with mock_memory_mb {requested_mock}' if least > SESSION_MEMORY_RANGE[0] else ''))
     limits = settings()
     root = build_root(options.project)
     if not options.db:
@@ -2739,7 +2769,7 @@ def create(options):
         if deploy_running(root):
             raise Refusal(409, f'a deploy of {options.project} is running; try again when it has finished', 'deploy_locked')
         remote, limits, pending_memory = choose_host(
-            free, probes, records, getattr(options, 'wait_for_memory', False), requested_mock)
+            free, probes, records, getattr(options, 'wait_for_memory', False), requested_mock, requested_memory)
         identifier = 'ts-' + secrets.token_hex(6)
         project = options.project
         # A pool may shrink while sessions still own their original directories.
@@ -2774,6 +2804,9 @@ def create(options):
                 'audit': [audit_entry('create', options.by, status=status)]}
         if pending_memory:
             data['queued_at_ns'] = time.time_ns()
+        if requested_memory:
+            data['requested_memory_mb'] = requested_memory
+        if pending_memory or requested_memory:
             data['requested_mock_memory_mb'] = requested_mock
         write_json(directory / 'session.json', data)
         if not pending_memory:
@@ -2813,11 +2846,20 @@ def free_hosts(project, client, hosts, records):
     return None, free
 
 
-def creation_limits(host, mock_memory_mb=None):
-    """Use the same mock reservation for admission, queue promotion and the generated environment."""
+def creation_limits(host, mock_memory_mb=None, memory_mb=None):
+    """Use the same memory request and mock reservation for admission, queue promotion and the generated environment."""
     limits = host_settings(host)
     if mock_memory_mb:
         limits['TEST_MOCK_MEMORY_MB'] = max(limits['TEST_MOCK_MEMORY_MB'], mock_memory_mb)
+    return shared_memory(limits, memory_mb, mock_memory_mb) if memory_mb else limits
+
+
+def running_limits(session):
+    """The settings of a session's host for its runs, with the Playwright memory the session was created with when it
+    asked for its own memory_mb."""
+    limits = host_settings(session.get('host'))
+    if session.get('requested_memory_mb') and session.get('playwright_memory_mb'):
+        limits['TEST_RUN_MEMORY_MB'] = int(session['playwright_memory_mb'])
     return limits
 
 
@@ -2828,7 +2870,7 @@ def session_placement(remote, limits):
             'php_cpus': float(session_cpus(limits)['PHP']), 'cache_mode': cache_mode(limits), 'tmpfs': tmpfs_mode(limits)}
 
 
-def choose_host(free, probes, records, wait, mock_memory_mb=None):
+def choose_host(free, probes, records, wait, mock_memory_mb=None, memory_mb=None):
     """Account for sessions admitted since the probe. Prefer instant starts, then spare slots per unit of load."""
     choices, errors = [], []
     for name, remote in free.items():
@@ -2838,7 +2880,7 @@ def choose_host(free, probes, records, wait, mock_memory_mb=None):
         if isinstance(result, Refusal):
             errors.append(result)
             continue
-        limits = creation_limits(name, mock_memory_mb)
+        limits = creation_limits(name, mock_memory_mb, memory_mb)
         memory, disk, load, cores = result
         resident = [item for item in records if session_host(item) == name and live_session(item)]
         creating = [item for item in resident if item['status'] == 'creating']
@@ -3192,7 +3234,9 @@ def create_worker(identifier):
             held = update_hold()
     RECORDER['record'] = session_recorder(project, identifier)
     HOST.update(data.get('remote') or {})  # its whole life on the host it was created for
-    limits = creation_limits(data.get('host'), data.get('mock_memory_mb'))
+    requested = data.get('requested_memory_mb')
+    limits = creation_limits(data.get('host'), data.get('requested_mock_memory_mb' if requested else 'mock_memory_mb'),
+                             requested)
     root = build_root(project)
     tree, content = directory / 'repo', directory / 'content'
     found = DATASET.fullmatch(data['db'])
@@ -5489,9 +5533,14 @@ def auto_workers(data, session, limits=None, available=None):
             reasons.append(f'PHP_CPUS={profile["php_cpus"]:g} (max {profile["max_workers_by_cpu"]})')
         php_cap = f'capped {chosen} -> {php_limit}: ' + '; '.join(reasons)
         chosen = php_limit
+    requested, memory_cap = session.get('requested_memory_mb'), None
+    if requested and chosen > 1 and requested < session_memory_mb(host_settings(session.get('host'))):
+        memory_cap = f'capped {chosen} -> 1: the session was created with memory_mb {requested}, under its host\'s own size'
+        chosen = 1
     return chosen, {'base': base, 'base_for': wide or 'project specs', 'less': less or None, 'available_mb': available,
                     'php_cpus': profile['php_cpus'], 'php_memory_mb': profile['php_memory_mb'],
-                    'estimated_max_children': profile['estimated_max_children'], 'php_cap': php_cap, 'chosen': chosen}
+                    'estimated_max_children': profile['estimated_max_children'], 'php_cap': php_cap,
+                    'memory_cap': memory_cap, 'chosen': chosen}
 
 
 def analysis_memory_mb(session, kind, limits):
@@ -5632,7 +5681,7 @@ def start_queued(session_id, new=None):
         if head.get('queue_note') != held:
             update_run(head['id'], ('queued',), queue_note=held)
         return None
-    limits = host_settings(session.get('host'))
+    limits = running_limits(session)
     cap = busy_cap(session, limits)
     if cap:
         each, _ = run_estimate(session_runs(session_id)[2], limits)
@@ -6359,7 +6408,7 @@ def run_worker(identifier):
         if data['target'] == 'test':
             session = usable_session(data['session'], data['project'], end_old=False)
             HOST.update(session.get('remote') or {})  # the session's host: its make, Docker and results are there
-            limits = host_settings(session.get('host'))
+            limits = running_limits(session)
             app = session_app(session)
             results = app / '.generated/test/data/playwright'
             clear_results(results)
@@ -6840,7 +6889,7 @@ def out_of_memory(outcome, megabytes, running=()):
     with the tests that were running then (oom_tests) when the report shows them."""
     text = (f'the test container ran out of its {megabytes} MB (TEST_RUN_MEMORY_MB): the kernel killed Playwright or a '
             'browser' + (f' while {"; ".join(running)} ran' if running else '') +
-            '; run fewer workers or raise TEST_RUN_MEMORY_MB')
+            '; run fewer workers or raise TEST_RUN_MEMORY_MB (a session created with memory_mb: ask for more)')
     outcome = dict(outcome, oom=True, **({'oom_tests': list(running)} if running else {}))
     if outcome.get('status') == 'passed':
         outcome['status'] = 'error'
@@ -8016,7 +8065,7 @@ def pending_placement(current, hosts, probes):
     _, free = free_hosts(current['project'], None, hosts, others)
     ahead = [item for item in others if item['status'] != 'pending_memory' or pending_order(item) < pending_order(current)]
     mock = current.get('requested_mock_memory_mb', current.get('mock_memory_mb'))
-    remote, limits, _ = choose_host(free, probes, ahead, False, mock)
+    remote, limits, _ = choose_host(free, probes, ahead, False, mock, current.get('requested_memory_mb'))
     return remote, limits
 
 
@@ -8522,6 +8571,8 @@ def parser(internal):
     found.add_argument('--lines', type=int)
     found.add_argument('--by', default='-')
     found.add_argument('--manage', action='store_true', help='the caller has "Test environments: manage"')
+    found.add_argument('--memory-mb', type=int, help='memory of the whole session, its Playwright container included '
+                                                     f'({SESSION_MEMORY_RANGE[0]}-{SESSION_MEMORY_RANGE[1]} MB)')
     found.add_argument('--mock-memory-mb', type=int, help='minimum mock memory for this session (64-2048 MB)')
     found.add_argument('--wait-for-memory', action='store_true', help='queue session as pending_memory when memory is full')
     if internal:
@@ -8576,7 +8627,7 @@ def normalized(options):
     given = [options.command]
     for key in ('project', 'db', 'env_ref', 'shop_ref', 'shop_revert', 'id', 'session', 'name', 'client_run_id', 'ttl', 'minutes', 'by',
                 'offset', 'limit', 'at', 'status', 'test_id', 'artifacts_offset', 'artifacts_limit', 'wait', 'format',
-                'timing_sort', 'timing_offset', 'since', 'level', 'lines', 'mock_memory_mb'):
+                'timing_sort', 'timing_offset', 'since', 'level', 'lines', 'memory_mb', 'mock_memory_mb'):
         value = getattr(options, key)
         if value is not None:
             given.append(f'--{key.replace("_", "-")}={value}')
