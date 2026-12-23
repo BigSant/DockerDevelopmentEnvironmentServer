@@ -1932,7 +1932,8 @@ refresh's state and log beside it; a mirror there makes the next refresh copy on
 timer: **refresh it** from the project's Tests page (*Media set dev* – its age, size, files and counts, *Refresh from
 LIVE*; testenv: manage) or `POST /api/v1/media-sets/refresh`, after the data set changes or when it is old (over 30 days
 is shown red). A refresh runs in the background (at most an hour; one at a time per set); a failure keeps the set before
-it and says why. Every session of that data set made afterwards gets it in its shop copy.
+it and says why: setup's error and the last lines of rsync itself (which file, and why; at most 4, secrets hidden as in
+the shop logs). Every session of that data set made afterwards gets it in its shop copy.
 
 **Media sets of an environment: a backup session's images.** A project whose test database is a server backup
 (`TEST_DB_DEFAULT=backup:stage`, `db: backup:<env>`) has no data set to choose images by. Its media set is the one

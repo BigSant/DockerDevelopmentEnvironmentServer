@@ -2792,6 +2792,30 @@ printf '{"set": "%s", "from": "%s", "files": 3, "bytes": 1234, "images": 2, "lan
                          "The media set would hold 2.0 GB, over MEDIA_SET_MB (1.5 GB); nothing written")
         self.assertEqual(self.ts.media_failure_reason(log, log.stat().st_size), "")
 
+    def test_a_failed_refresh_shows_rsyncs_last_lines_without_secrets(self):
+        self.make_script()
+        make = self.root / "fakebin/make"
+        token = "k3" * 30
+        lines = [*(f'rsync: [sender] send_files failed to open "/srv/shop/img/{number}.jpg": Permission denied (13)'
+                   for number in range(1, 5)),
+                 'rsync: [sender] link_stat "/srv/shop/upload/a?token=s3cretvalue&password=hunter22" failed: No such file (2)',
+                 f'rsync: [sender] link_stat "/srv/shop/{token}" failed: ' + "x" * 900,
+                 "rsync error: some files/attrs were not transferred (see previous errors) (code 23) at main.c(1865)",
+                 "Error: rsync from deploy@192.0.2.1:/srv/shop failed (exit 23); no media set written"]
+        make.write_text("#!/bin/sh\ncat <<'END'\n" + "\n".join(lines) + "\nEND\nexit 2\n")
+        self.ts.media_refresh("alpha", "dev", "user:ann", True)
+        self.ts.media_worker("alpha", "dev", "user:ann")
+        error = self.ts.media_view("alpha", "dev")["refresh"]["error"]
+        self.assertIn("make media-set failed (exit 2): rsync from deploy@192.0.2.1:/srv/shop failed (exit 23); no media set "
+                      'written / rsync: [sender] send_files failed to open "/srv/shop/img/4.jpg": Permission denied (13) / ', error)
+        self.assertIn("(code 23)", error)
+        self.assertNotIn("img/3.jpg", error, "the last lines only")
+        self.assertNotIn("x" * 300, error, "each line is cut")
+        stored = (self.ts.MEDIA / "alpha/dev.state.json").read_text()
+        for secret in ("s3cretvalue", "hunter22", token):
+            self.assertNotIn(secret, error)
+            self.assertNotIn(secret, stored)
+
     def test_a_refresh_that_died_says_so(self):
         self.ts.media_refresh("alpha", "dev", "user:ann", True)  # the fake detach starts nothing
         shown = self.ts.media_view("alpha", "dev")
