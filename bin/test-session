@@ -8241,6 +8241,7 @@ def prune_runs(budget):
 MEDIA = WORK / 'media-sets'
 MEDIA_FROM = 'prod'
 MEDIA_TIMEOUT = 3600
+MEDIA_RSYNC_LINES = 4
 MEDIA_CAPABILITY = 'media-set-v1'
 MEDIA_ENV_CAPABILITY = 'media-set-v2'
 
@@ -8366,7 +8367,8 @@ def media_refresh(project, name, by, manage):
 
 def media_failure_reason(log, start):
     """What make media-set said when it failed, for the refresh's error (the API and the UI show no log): setup's last
-    "Error: ..." line, else the last line of its own output that is not make's "*** ... Error N" summary."""
+    "Error: ..." line with rsync's own last lines (which file, and why), else the last line of its own output that is not
+    make's "*** ... Error N" summary. Without secrets: redacted before a line is cut."""
     try:
         with open(log, 'rb') as handle:
             handle.seek(start)
@@ -8376,8 +8378,10 @@ def media_failure_reason(log, start):
     lines = [line.strip() for line in lines if line.strip() and not re.match(r'\d{4}-\d\d-\d\dT[\d:]+Z ', line)
              and not re.match(r'make(\[\d+\])?: \*\*\*', line)]
     errors = [line[len('Error:'):].strip() for line in lines if line.startswith('Error:')]
-    reason = errors[-1] if errors else (lines[-1] if lines else '')
-    return reason[:400]
+    if not errors:
+        return shop_log_line(lines[-1])[:400] if lines else ''
+    rsync = [line for line in lines if re.match(r'rsync(?: error)?: ', line)][-MEDIA_RSYNC_LINES:]
+    return ' / '.join([shop_log_line(errors[-1])[:400], *(shop_log_line(line)[:300] for line in rsync)])
 
 
 def media_worker(project, name, by):
