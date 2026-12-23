@@ -71,7 +71,7 @@ exec sh -c "$*"
 
 # Client stubs: the option file must come first; its password must be the stored one, else access is denied.
 CLIENT_STUB = r"""
-[ "${1:-}" = --help ] && { echo '  --column-statistics'; exit 0; }
+[ "${1:-}" = --help ] && { echo '  --set-gtid-purged[=name]'; echo '  --column-statistics'; exit 0; }
 echo "$(basename "$0") $*" >> "$CLIENT_LOG"
 case "$1" in --defaults-extra-file=*) options=$(cat "${1#--defaults-extra-file=}") ;; *) echo "no option file" >&2; exit 9 ;; esac
 printf 'options %s\n' "$(printf '%s' "$options" | grep '^password=')" >> "$CLIENT_LOG"
@@ -84,6 +84,12 @@ MYSQLDUMP_STUB = CLIENT_STUB + r"""case " $* " in
     *) printf -- '-- MySQL dump\nCREATE TABLE `t` (id int);\nINSERT INTO `t` VALUES (1);\n-- Dump completed on 2026-10-09\n' ;;
 esac
 """
+# MariaDB 10.3's mysqldump (no mariadb-dump beside it): its help names --gtid, and MySQL's own options are unknown to it.
+MARIADB_MYSQLDUMP_STUB = r"""
+[ "${1:-}" = --help ] && { echo '  --gtid              Used together with --master-data=1 or --dump-slave=1'; exit 0; }
+for option in "$@"; do case "$option" in --set-gtid-purged*|--column-statistics*|--get-server-public-key*)
+    option=${option#--}; echo "mysqldump: unknown variable '$option'" >&2; exit 7 ;; esac; done
+""" + MYSQLDUMP_STUB
 
 # setup's database modules, as far as bin/backup-projects uses them: its registry passes over the stand-in project.
 SETUP_DATABASE_BACKUP = r"""import json, os
@@ -732,6 +738,16 @@ class BackupProjectsTest(BackupFixture):
         # Stored settings declare the environment before its first deploy (no env/stage.env yet).
         (shop / "env/stage.env").unlink()
         self.assertIn("would back up shop stage", self.run_script("backup-projects", "--check").stdout)
+
+    def test_a_mariadb_mysqldump_gets_no_mysql_only_options(self):
+        shop = self.files_target_fixture()
+        self.stub("mysqldump", MARIADB_MYSQLDUMP_STUB)
+        self.assertEqual(self.store().returncode, 0)
+        result = self.run_script("backup-projects")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        dump = gzip.decompress((shop / ".generated/backups/worker-stage-20261009T013000Z.sql.gz").read_bytes()).decode()
+        self.assertIn("INSERT INTO `t` VALUES (1);", dump)
+        self.assertIn("mysqldump --defaults-extra-file=/dev/stdin --single-transaction", self.client_log.read_text())
 
     def test_a_setup_without_make_files_backup_is_named_and_nothing_runs(self):
         self.setup_checkout(files=False)

@@ -453,8 +453,8 @@ and change nothing. Run them with `--check` first.
    checkout `make` uses) against the env repo's `database/table-registry.txt` and setup's profile defaults – every table's
    data except the registry's `skip` ones, then their structure only (`CREATE TABLE IF NOT EXISTS`, setup's `keep_existing`) –
    with the target's table list read through the same SSH; the dump options are setup's (`--single-transaction --quick
-   --hex-blob --routines --events --triggers --no-tablespaces`, `--set-gtid-purged=OFF` for MySQL), so it imports like a
-   `make db-backup` one (`db=backup:<env>` test sessions and `make db-pull` take it as any other). The DB full backup
+   --hex-blob --routines --events --triggers --no-tablespaces`, and `--set-gtid-purged=OFF` when the target's `mysqldump`
+   knows it: MySQL's does, MariaDB's does not), so it imports like a `make db-backup` one (`db=backup:<env>` test sessions and `make db-pull` take it as any other). The DB full backup
    (`db-full`) dumps every table's data. Tables the registry does not classify are dumped with their data and named in a
    warning; classify them (e.g. `ps16_* legacy empty skip` for leftover tables of an older shop). Setup has no setting that
    leaves a table out of a dump altogether.
