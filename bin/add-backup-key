@@ -52,12 +52,15 @@ KEY = re.compile(r'(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-e
 
 
 def command_copy(source):
-    """bin/<source> with this host's root (and sbin) as its defaults: sshd starts it without our environment."""
+    """bin/<source> with this host's root and configuration (and sbin) as its defaults: sshd starts it without our
+    environment."""
     text = (HERE / source).read_text()
     default = "os.environ.get('SETUP_SERVER_ROOT', '/srv/setup-server')"
     if default not in text:
         raise SystemExit(f'bin/{source} no longer has the default of SETUP_SERVER_ROOT')
     text = text.replace(default, f"os.environ.get('SETUP_SERVER_ROOT', '{ROOT}')")
+    text = text.replace("os.environ.get('SETUP_SERVER_CONFIG', '/etc/setup-server')",
+                        f"os.environ.get('SETUP_SERVER_CONFIG', '{CONFIG}')")
     return text.replace("'/usr/local/sbin/setup-server-backup-pull'", repr(str(COMMAND)))
 
 

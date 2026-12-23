@@ -168,6 +168,16 @@ class SharedHelpersTest(unittest.TestCase):
                 with self.subTest(command=command, name=name):
                     self.assertEqual(definitions.get(name), found["backup-projects"][name])
 
+    def test_the_pull_command_finds_the_media_sets_where_the_test_sessions_keep_them(self):
+        saved = self.SHARED
+        self.SHARED = ("configured", "WORK")
+        try:
+            sessions, pull = self.definitions("test-session"), self.definitions("backup-pull")
+        finally:
+            self.SHARED = saved
+        self.assertEqual(sorted(sessions), ["WORK", "configured"])
+        self.assertEqual(pull, sessions)
+
     def test_the_tool_access_command_finds_build_roots_as_the_backups(self):
         saved = self.SHARED
         self.SHARED = ("environment_directory", "NAME")
